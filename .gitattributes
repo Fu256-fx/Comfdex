@@ -6,3 +6,5 @@
 *.yml text eol=lf
 *.png binary
 *.wav binary
+# Preserve the upstream author's exact bytes and audited SHA256.
+src/vendor/natural-color/algorithm.js -text

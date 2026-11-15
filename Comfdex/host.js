@@ -7489,7 +7489,7 @@ function parseApiServiceImport(text) {
 
 // ../src/release.json
 var release_default = {
-  version: "0.0.27",
+  version: "0.0.28",
   repository: "Fu256-fx/Comfdex"
 };
 

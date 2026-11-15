@@ -86,7 +86,7 @@ try {
     );
     if (width === 400)
       await page.screenshot({
-        path: fileURLToPath(new URL("插件更新_0.0.27.png", output)),
+        path: fileURLToPath(new URL(`插件更新_${version}.png`, output)),
         animations: "disabled",
       });
   }
