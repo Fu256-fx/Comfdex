@@ -1,0 +1,43 @@
+# 发布新版
+
+GitHub 仓库：https://github.com/Fu256-fx/Comfdex
+
+用户端查询仓库的最新正式 Release，不读取开发分支。用户无需 Git 或 GitHub Token。
+
+## 日常发布
+
+在项目根目录打开 PowerShell。以 0.0.28 为例：
+
+```powershell
+node '辅助工具（可删除）/version.mjs' 0.0.28
+```
+
+修改 `docs/release-notes.md`，写明新版改动与安装提示。进入开发工具目录执行：
+
+```powershell
+cd '辅助工具（可删除）'
+npm.cmd ci
+npm.cmd run typecheck
+npm.cmd run build
+npm.cmd test
+npm.cmd run verify:updates
+npm.cmd run package:plugins
+cd ..
+git add .
+git commit -m "Release 0.0.28"
+git push origin main
+git tag v0.0.28
+git push origin v0.0.28
+```
+
+GitHub Actions 会检查标签与版本是否一致、构建并验证插件，再创建正式 Release，附上 `Comfdex-0.0.28-PLUGINS.zip` 和同名 `.sha256` 文件。检查 Actions 成功后，用户点击插件「设置 → 更新 → 检查更新」即可发现新版。
+
+`src/release.json` 是界面与宿主共用的版本及更新仓库配置。版本脚本同时更新 manifest、开发包和锁文件，构建前会检查一致性。不要只修改界面文字或上传 GitHub 自动生成的源码压缩包充当安装包。
+
+## 发布注意
+
+- 只使用 `v主版本.次版本.补丁版本` 的正式版本标签，如 `v0.0.28`。开发版不要标记为正式发布。
+- 安装包文件名必须与版本匹配；没有对应安装包时，插件只提供发布页入口。
+- 仓库中保留源码与第三方许可。ComfyUI 模型、用户配置、Key、缓存、开发备份及测试截图不上传。
+- 用户下载后手动安装。UXP 插件不会在 Photoshop 运行时覆盖自身文件。
+- 若 Actions 失败，先查看失败日志并修复。不要把失败构建当作已经发布的新版。

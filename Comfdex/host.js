@@ -1,0 +1,8387 @@
+var __create = Object.create;
+var __defProp = Object.defineProperty;
+var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __getProtoOf = Object.getPrototypeOf;
+var __hasOwnProp = Object.prototype.hasOwnProperty;
+var __defNormalProp = (obj, key, value) => key in obj ? __defProp(obj, key, { enumerable: true, configurable: true, writable: true, value }) : obj[key] = value;
+var __commonJS = (cb, mod) => function __require() {
+  return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
+};
+var __copyProps = (to, from, except, desc) => {
+  if (from && typeof from === "object" || typeof from === "function") {
+    for (let key of __getOwnPropNames(from))
+      if (!__hasOwnProp.call(to, key) && key !== except)
+        __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+  }
+  return to;
+};
+var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+  // If the importer is in node compatibility mode or this is not an ESM
+  // file that has been converted to a CommonJS file using a Babel-
+  // compatible transform (i.e. "__esModule" has not been set), then set
+  // "default" to the CommonJS "module.exports" for node compatibility.
+  isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+  mod
+));
+var __publicField = (obj, key, value) => __defNormalProp(obj, typeof key !== "symbol" ? key + "" : key, value);
+
+// ../src/vendor/natural-color/algorithm.js
+var require_algorithm = __commonJS({
+  "../src/vendor/natural-color/algorithm.js"(exports, module2) {
+    var MIN_STABLE_SAMPLES = 350;
+    var MIN_EDGE_SAMPLES = 120;
+    function selectNth(values, nth) {
+      let left = 0, right = values.length - 1;
+      while (left < right) {
+        const pivot = values[left + right >>> 1];
+        let low = left, high = right;
+        while (low <= high) {
+          while (values[low] < pivot) low++;
+          while (values[high] > pivot) high--;
+          if (low <= high) {
+            const value = values[low];
+            values[low] = values[high];
+            values[high] = value;
+            low++;
+            high--;
+          }
+        }
+        if (nth <= high) right = high;
+        else if (nth >= low) left = low;
+        else break;
+      }
+      return values[nth];
+    }
+    function median(values) {
+      if (!values.length) return 0;
+      const middle = Math.floor(values.length / 2);
+      const upper = selectNth(values, middle);
+      return values.length % 2 ? upper : (selectNth(values, middle - 1) + upper) / 2;
+    }
+    function percentile(values, fraction) {
+      if (!values.length) return 0;
+      return percentileInPlace(values.slice(), fraction);
+    }
+    function percentileInPlace(sorted, fraction) {
+      if (!sorted.length) return 0;
+      const position = clamp(fraction, 0, 1) * (sorted.length - 1);
+      const lower = Math.floor(position);
+      const upper = Math.ceil(position);
+      const lowerValue = selectNth(sorted, lower);
+      if (lower === upper) return lowerValue;
+      const upperValue = selectNth(sorted, upper);
+      const weight = position - lower;
+      return lowerValue * (1 - weight) + upperValue * weight;
+    }
+    function clamp(value, min, max2) {
+      return Math.max(min, Math.min(max2, value));
+    }
+    function luminance(r, g, b) {
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+    function rgbLuminance(rgb) {
+      return luminance(rgb[0], rgb[1], rgb[2]);
+    }
+    function createTextureCache(pixels) {
+      const { data, width, height, components } = pixels;
+      const values = new Float64Array(width * height);
+      for (let pixel = 0; pixel < values.length; pixel++) {
+        const i = pixel * components, r = data[i], g = data[i + 1], b = data[i + 2];
+        const alpha = components > 3 ? data[i + 3] : 255;
+        values[pixel] = alpha >= 220 && Math.min(r, g, b) >= 10 && Math.max(r, g, b) <= 245 ? luminance(r, g, b) : NaN;
+      }
+      return { values, width, height };
+    }
+    function cachedTextureContrast(cache, x, y, radius = 1) {
+      const { values, width, height } = cache;
+      if (x < radius || y < radius || x >= width - radius || y >= height - radius) return null;
+      const i = y * width + x, stride = radius * width;
+      const center = values[i], left = values[i - radius], right = values[i + radius];
+      const top = values[i - stride], bottom = values[i + stride];
+      const surroundings = (left + right + top + bottom) / 4;
+      const value = Math.abs(center - surroundings);
+      return Number.isNaN(value) ? null : value;
+    }
+    function texturePixelIsUsable(data, components, width, height, x, y) {
+      if (x < 0 || y < 0 || x >= width || y >= height) return false;
+      const index = (y * width + x) * components;
+      const red = data[index];
+      const green = data[index + 1];
+      const blue = data[index + 2];
+      const alpha = components > 3 ? data[index + 3] : 255;
+      const minimum = Math.min(red, green, blue);
+      const maximum = Math.max(red, green, blue);
+      return alpha >= 220 && minimum >= 10 && maximum <= 245;
+    }
+    function localTextureContrast(data, components, width, height, x, y, radius = 1) {
+      if (x < radius || y < radius || x >= width - radius || y >= height - radius) {
+        return null;
+      }
+      if (!texturePixelIsUsable(data, components, width, height, x, y) || !texturePixelIsUsable(data, components, width, height, x - radius, y) || !texturePixelIsUsable(data, components, width, height, x + radius, y) || !texturePixelIsUsable(data, components, width, height, x, y - radius) || !texturePixelIsUsable(data, components, width, height, x, y + radius)) {
+        return null;
+      }
+      const index = (y * width + x) * components;
+      const left = index - radius * components, right = index + radius * components;
+      const top = index - radius * width * components, bottom = index + radius * width * components;
+      const center = luminance(data[index], data[index + 1], data[index + 2]);
+      const surroundings = (luminance(data[left], data[left + 1], data[left + 2]) + luminance(data[right], data[right + 1], data[right + 2]) + luminance(data[top], data[top + 1], data[top + 2]) + luminance(data[bottom], data[bottom + 1], data[bottom + 2])) / 4;
+      return Math.abs(center - surroundings);
+    }
+    function fitLine(pairs) {
+      let sumX = 0;
+      let sumY = 0;
+      let sumXX = 0;
+      let sumXY = 0;
+      for (const pair of pairs) {
+        sumX += pair.x;
+        sumY += pair.y;
+        sumXX += pair.x * pair.x;
+        sumXY += pair.x * pair.y;
+      }
+      const n = pairs.length;
+      const denominator = n * sumXX - sumX * sumX;
+      if (Math.abs(denominator) < 1e-6) {
+        return { slope: 1, intercept: median(pairs.map((p) => p.y - p.x)) };
+      }
+      const slope = (n * sumXY - sumX * sumY) / denominator;
+      const intercept = (sumY - slope * sumX) / n;
+      return {
+        slope: clamp(slope, 0.82, 1.18),
+        intercept: clamp(intercept, -28, 28)
+      };
+    }
+    function fitSampleLine(samples, channel = null) {
+      let sumX = 0, sumY = 0, sumXX = 0, sumXY = 0;
+      for (const sample of samples) {
+        const x = channel === null ? luminance(...sample.target) : sample.target[channel];
+        const y = channel === null ? luminance(...sample.ref) : sample.ref[channel];
+        sumX += x;
+        sumY += y;
+        sumXX += x * x;
+        sumXY += x * y;
+      }
+      const n = samples.length, denominator = n * sumXX - sumX * sumX;
+      if (Math.abs(denominator) < 1e-6) {
+        return { slope: 1, intercept: median(samples.map((sample) => channel === null ? luminance(...sample.ref) - luminance(...sample.target) : sample.ref[channel] - sample.target[channel])) };
+      }
+      const slope = (n * sumXY - sumX * sumY) / denominator;
+      const intercept = (sumY - slope * sumX) / n;
+      return { slope: clamp(slope, 0.82, 1.18), intercept: clamp(intercept, -28, 28) };
+    }
+    function buildCurve(model) {
+      const inputs = [0, 64, 128, 192, 255];
+      const outputs = inputs.map(
+        (x) => clamp(Math.round(model.slope * x + model.intercept), 0, 255)
+      );
+      for (let i = 1; i < outputs.length; i += 1) {
+        outputs[i] = Math.max(outputs[i], outputs[i - 1]);
+      }
+      return inputs.map((horizontal, index) => ({
+        horizontal,
+        vertical: outputs[index]
+      }));
+    }
+    function blendModels(globalModel, edgeModel, edgeWeight) {
+      if (!edgeModel) return globalModel;
+      return {
+        slope: globalModel.slope * (1 - edgeWeight) + edgeModel.slope * edgeWeight,
+        intercept: globalModel.intercept * (1 - edgeWeight) + edgeModel.intercept * edgeWeight
+      };
+    }
+    function rgbCorrectionToColorBalance(corrections) {
+      const [red, green, blue] = corrections;
+      return [
+        red - (green + blue) / 2,
+        green - (red + blue) / 2,
+        blue - (red + green) / 2
+      ];
+    }
+    function summarizeZone(samples, predicate) {
+      const selected = samples.filter(
+        (sample) => predicate(luminance(...sample.target)) && !sample.isEdge && isSafeColorReferenceSample(sample)
+      );
+      if (selected.length < 64) return null;
+      const cells = /* @__PURE__ */ new Map();
+      selected.forEach((sample) => {
+        const hasPosition = Number.isFinite(sample.x) && Number.isFinite(sample.y) && Number.isFinite(sample.width) && Number.isFinite(sample.height);
+        const key = hasPosition ? `${Math.min(3, Math.floor(sample.x / sample.width * 4))}:${Math.min(
+          3,
+          Math.floor(sample.y / sample.height * 4)
+        )}` : "all";
+        if (!cells.has(key)) cells.set(key, []);
+        cells.get(key).push(rgbCorrectionToColorBalance(sample.delta));
+      });
+      let perCell = [...cells.values()].filter((values) => values.length >= 16).map(
+        (values) => [0, 1, 2].map((axis) => median(values.map((value) => value[axis])))
+      );
+      const minimumCells = selected.some((sample) => Number.isFinite(sample.x)) ? 2 : 1;
+      if (perCell.length < minimumCells) {
+        const allAxes = selected.map(
+          (sample) => rgbCorrectionToColorBalance(sample.delta)
+        );
+        perCell = [
+          [0, 1, 2].map(
+            (axis) => median(allAxes.map((values) => values[axis]))
+          )
+        ];
+      }
+      const levels = [0, 1, 2].map(
+        (axis) => median(perCell.map((values) => values[axis]))
+      );
+      const dispersion = median(
+        perCell.map(
+          (values) => Math.max(...values.map((value, axis) => Math.abs(value - levels[axis])))
+        )
+      );
+      const agreement = clamp(1 - dispersion / 22, 0, 1);
+      if (agreement < 0.3) return null;
+      const safeGain = clamp(0.4 + agreement * 0.6, 0.4, 1);
+      return levels.map((value) => value * safeGain);
+    }
+    function isSafeColorReferenceSample(sample) {
+      const chroma = (rgb) => Math.max(...rgb) - Math.min(...rgb);
+      const referenceLuma = luminance(...sample.ref);
+      const targetLuma = luminance(...sample.target);
+      const textures = [sample.referenceTexture, sample.targetTexture];
+      const hasMeasuredTexture = textures.every(Number.isFinite);
+      const textureIsSafe = !hasMeasuredTexture || Math.max(...textures) <= 32 && Math.abs(sample.referenceTexture - sample.targetTexture) <= 18;
+      return referenceLuma >= 42 && referenceLuma <= 210 && targetLuma >= 42 && targetLuma <= 210 && Math.abs(referenceLuma - targetLuma) <= 30 && chroma(sample.ref) <= 62 && chroma(sample.target) <= 62 && textureIsSafe;
+    }
+    function blendLevels(globalLevels, edgeLevels, edgeWeight) {
+      if (!edgeLevels) return globalLevels;
+      return globalLevels.map(
+        (value, axis) => value * (1 - edgeWeight) + edgeLevels[axis] * edgeWeight
+      );
+    }
+    function finalizeColorBalanceLevels(levels) {
+      const gain = 0.65;
+      return levels.map(
+        (value) => clamp(Math.round(value * gain), -8, 8)
+      );
+    }
+    function toPhotoshopBalanceLevels2(levels) {
+      return levels.slice(0, 3);
+    }
+    function projectSamplesThroughPrecisionColor(samples, models) {
+      return samples.map((sample) => {
+        const target = sample.target;
+        const ref = [
+          clamp(models[0].slope * target[0] + models[0].intercept, 0, 255),
+          clamp(models[1].slope * target[1] + models[1].intercept, 0, 255),
+          clamp(models[2].slope * target[2] + models[2].intercept, 0, 255)
+        ];
+        return {
+          ref,
+          target: sample.target,
+          referenceTexture: sample.referenceTexture,
+          targetTexture: sample.targetTexture,
+          referenceTextureWide: sample.referenceTextureWide,
+          targetTextureWide: sample.targetTextureWide
+        };
+      });
+    }
+    function buildActionColorBalanceFromPrecisionModels(models, stableSamples = []) {
+      const midtoneSamples = stableSamples.filter((sample) => {
+        const luma = rgbLuminance(sample.target);
+        return !sample.isEdge && luma >= 70 && luma <= 190;
+      });
+      const usable = midtoneSamples.length >= 64 ? midtoneSamples : stableSamples;
+      if (!usable.length) {
+        return {
+          shadows: [0, 0, 0],
+          midtones: [0, 0, 0],
+          highlights: [0, 0, 0],
+          source: "no-samples"
+        };
+      }
+      const targetMidtone = [0, 1, 2].map(
+        (channel) => median(usable.map((sample) => sample.target[channel]))
+      );
+      const precisionMidtone = targetMidtone.map(
+        (value, channel) => clamp(
+          models[channel].slope * value + models[channel].intercept,
+          0,
+          255
+        )
+      );
+      const levels = finalizeColorBalanceLevels(
+        rgbCorrectionToColorBalance(
+          precisionMidtone.map((value, channel) => value - targetMidtone[channel])
+        )
+      );
+      return {
+        shadows: [0, 0, 0],
+        midtones: levels,
+        highlights: [0, 0, 0],
+        source: "precision-midtone"
+      };
+    }
+    function buildColorBalance(models, stableSamples = [], edgeSamples = [], edgeWeight = 0) {
+      function zone(predicate) {
+        const globalLevels = summarizeZone(stableSamples, predicate);
+        if (!globalLevels) return [0, 0, 0];
+        const edgeLevels = summarizeZone(edgeSamples, predicate);
+        return finalizeColorBalanceLevels(
+          blendLevels(globalLevels, edgeLevels, edgeWeight)
+        );
+      }
+      return {
+        shadows: zone((luma) => luma <= 100),
+        midtones: zone((luma) => luma >= 70 && luma <= 190),
+        highlights: zone((luma) => luma >= 160)
+      };
+    }
+    function resampleSnapshotRegion(snapshot, bounds2, outputWidth, outputHeight) {
+      if (!snapshot || !snapshot.data || snapshot.components < 3 || snapshot.width < 1 || snapshot.height < 1 || snapshot.documentWidth < 1 || snapshot.documentHeight < 1) {
+        throw new Error("\u5F53\u524D\u663E\u793A\u753B\u9762\u7684\u53C2\u8003\u5FEB\u7167\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u8BB0\u5F55\u3002");
+      }
+      const output = new Uint8Array(
+        outputWidth * outputHeight * snapshot.components
+      );
+      const sourceWidth = snapshot.width;
+      const sourceHeight = snapshot.height;
+      const components = snapshot.components;
+      const xOffsets = new Int32Array(outputWidth * 2);
+      const xWeights = new Float64Array(outputWidth);
+      for (let x = 0; x < outputWidth; x++) {
+        const documentX = bounds2.left + (x + 0.5) / outputWidth * bounds2.width;
+        const sourceX = clamp(documentX / snapshot.documentWidth * sourceWidth - 0.5, 0, sourceWidth - 1);
+        const x0 = Math.floor(sourceX);
+        xOffsets[x * 2] = x0 * components;
+        xOffsets[x * 2 + 1] = Math.min(sourceWidth - 1, x0 + 1) * components;
+        xWeights[x] = sourceX - x0;
+      }
+      for (let y = 0; y < outputHeight; y += 1) {
+        const documentY = bounds2.top + (y + 0.5) / outputHeight * bounds2.height;
+        const sourceY = clamp(
+          documentY / snapshot.documentHeight * sourceHeight - 0.5,
+          0,
+          sourceHeight - 1
+        );
+        const y0 = Math.floor(sourceY);
+        const y1 = Math.min(sourceHeight - 1, y0 + 1);
+        const fy = sourceY - y0;
+        const row0 = y0 * sourceWidth * components, row1 = y1 * sourceWidth * components;
+        for (let x = 0; x < outputWidth; x += 1) {
+          const x0 = xOffsets[x * 2], x1 = xOffsets[x * 2 + 1], fx = xWeights[x];
+          const outputIndex = (y * outputWidth + x) * components;
+          for (let channel = 0; channel < components; channel += 1) {
+            const topLeft = snapshot.data[row0 + x0 + channel];
+            const topRight = snapshot.data[row0 + x1 + channel];
+            const bottomLeft = snapshot.data[row1 + x0 + channel];
+            const bottomRight = snapshot.data[row1 + x1 + channel];
+            const top = topLeft * (1 - fx) + topRight * fx;
+            const bottom = bottomLeft * (1 - fx) + bottomRight * fx;
+            output[outputIndex + channel] = Math.round(
+              top * (1 - fy) + bottom * fy
+            );
+          }
+        }
+      }
+      return {
+        data: output,
+        width: outputWidth,
+        height: outputHeight,
+        components
+      };
+    }
+    function buildToneCurve(stableSamples, model) {
+      const inputs = [0, 48, 96, 144, 192, 255];
+      const targetLuma = new Float64Array(stableSamples.length);
+      const deltas = new Float64Array(stableSamples.length);
+      for (let index = 0; index < stableSamples.length; index++) {
+        const sample = stableSamples[index];
+        const target = luminance(...sample.target);
+        const reference = luminance(...sample.ref);
+        targetLuma[index] = target;
+        deltas[index] = reference - target;
+      }
+      const outputs = inputs.map((input) => {
+        const local = [];
+        for (let index = 0; index < targetLuma.length; index++) {
+          if (Math.abs(targetLuma[index] - input) <= 28) local.push(deltas[index]);
+        }
+        const predicted = local.length >= 40 ? input + median(local) : model.slope * input + model.intercept;
+        return clamp(
+          Math.round(clamp(predicted - input, -38, 38) + input),
+          0,
+          255
+        );
+      });
+      for (let index = 1; index < outputs.length; index += 1) {
+        outputs[index] = Math.max(outputs[index], outputs[index - 1]);
+      }
+      return inputs.map((horizontal, index) => ({
+        horizontal,
+        vertical: outputs[index]
+      }));
+    }
+    function buildToneAdjustment(stableSamples, edgeSamples = [], edgeWeight = 0) {
+      const globalModel = fitSampleLine(stableSamples);
+      const edgeModel = edgeSamples.length ? fitSampleLine(edgeSamples) : null;
+      const model = blendModels(globalModel, edgeModel, edgeWeight);
+      const globalCurve = buildToneCurve(stableSamples, globalModel);
+      const edgeCurve = edgeModel ? buildToneCurve(edgeSamples, edgeModel) : null;
+      const curve = edgeCurve ? globalCurve.map((point, index) => ({
+        horizontal: point.horizontal,
+        vertical: Math.round(
+          point.vertical * (1 - edgeWeight) + edgeCurve[index].vertical * edgeWeight
+        )
+      })) : globalCurve;
+      const targetMidtone = 128;
+      const correctedMidtone = model.slope * targetMidtone + model.intercept;
+      const brightness = clamp(
+        Math.round(correctedMidtone - targetMidtone),
+        -35,
+        35
+      );
+      const contrast = clamp(
+        Math.round((model.slope - 1) * 100),
+        -25,
+        25
+      );
+      const residualSamples = edgeSamples.length ? edgeSamples : stableSamples;
+      const residual = median(
+        residualSamples.map(
+          (sample) => Math.abs(
+            luminance(...sample.ref) - (model.slope * luminance(...sample.target) + model.intercept)
+          )
+        )
+      );
+      return {
+        brightness,
+        contrast,
+        curve,
+        model,
+        residual
+      };
+    }
+    function estimateBrightnessContrast(samples) {
+      const targetLuma = samples.map((sample) => rgbLuminance(sample.target));
+      const referenceLuma = samples.map((sample) => rgbLuminance(sample.ref));
+      const targetP10 = percentileInPlace(targetLuma, 0.1);
+      const targetP50 = percentileInPlace(targetLuma, 0.5);
+      const targetP90 = percentileInPlace(targetLuma, 0.9);
+      const referenceP10 = percentileInPlace(referenceLuma, 0.1);
+      const referenceP50 = percentileInPlace(referenceLuma, 0.5);
+      const referenceP90 = percentileInPlace(referenceLuma, 0.9);
+      const targetRange = Math.max(12, targetP90 - targetP10);
+      const referenceRange = Math.max(12, referenceP90 - referenceP10);
+      const rangeRatio = clamp(referenceRange / targetRange, 0.72, 1.32);
+      return {
+        brightness: clamp((referenceP50 - targetP50) * 1.35, -55, 55),
+        contrast: clamp((rangeRatio - 1) * 125, -35, 35),
+        targetP10,
+        targetP50,
+        targetP90,
+        referenceP10,
+        referenceP50,
+        referenceP90,
+        rangeRatio
+      };
+    }
+    function estimateTextureContrast(samples, referenceKey = "referenceTexture", targetKey = "targetTexture") {
+      const logRatios = [];
+      for (const sample of samples) {
+        const targetTexture = sample[targetKey] || 0;
+        const referenceTexture = sample[referenceKey] || 0;
+        if (targetTexture < 1.5 || referenceTexture < 1.5 || targetTexture > 42 || referenceTexture > 42) {
+          continue;
+        }
+        const ratio2 = referenceTexture / targetTexture;
+        if (ratio2 >= 0.65 && ratio2 <= 1.6) {
+          logRatios.push(Math.log(ratio2));
+        }
+      }
+      if (logRatios.length < 260) return null;
+      const center = median(logRatios);
+      for (let i = 0; i < logRatios.length; i++) logRatios[i] = Math.abs(logRatios[i] - center);
+      const dispersion = median(logRatios);
+      const ratio = clamp(Math.exp(center), 0.72, 1.35);
+      return {
+        count: logRatios.length,
+        ratio,
+        contrast: clamp((ratio - 1) * 170, -45, 45),
+        confidence: clamp(
+          Math.min(1, logRatios.length / 1400) * (1 - dispersion / 0.3),
+          0,
+          1
+        )
+      };
+    }
+    function blendTextureContrast(globalTexture, edgeTexture, edgeWeight) {
+      if (!globalTexture) return edgeTexture;
+      if (!edgeTexture) return globalTexture;
+      const ratio = Math.exp(
+        Math.log(globalTexture.ratio) * (1 - edgeWeight) + Math.log(edgeTexture.ratio) * edgeWeight
+      );
+      return {
+        count: Math.round(
+          globalTexture.count * (1 - edgeWeight) + edgeTexture.count * edgeWeight
+        ),
+        ratio,
+        contrast: clamp((ratio - 1) * 170, -45, 45),
+        confidence: globalTexture.confidence * (1 - edgeWeight) + edgeTexture.confidence * edgeWeight
+      };
+    }
+    function combineTextureScales(fine, wide) {
+      if (!fine) return wide;
+      if (!wide) return fine;
+      const ratio = Math.exp(
+        Math.log(fine.ratio) * 0.6 + Math.log(wide.ratio) * 0.4
+      );
+      return {
+        count: Math.round(fine.count * 0.6 + wide.count * 0.4),
+        ratio,
+        contrast: clamp((ratio - 1) * 170, -45, 45),
+        confidence: fine.confidence * 0.6 + wide.confidence * 0.4
+      };
+    }
+    function evaluateToneCurve(curve, input) {
+      const x = clamp(input, 0, 255);
+      for (let index = 1; index < curve.length; index += 1) {
+        const right = curve[index];
+        const left = curve[index - 1];
+        if (x <= right.horizontal) {
+          const span = Math.max(1, right.horizontal - left.horizontal);
+          const amount = (x - left.horizontal) / span;
+          return left.vertical + (right.vertical - left.vertical) * amount;
+        }
+      }
+      return curve[curve.length - 1].vertical;
+    }
+    function fitBrightnessContrastToToneCurve(samples, toneCurve, baselineBrightness, baselineContrast) {
+      const candidateSamples = samples.filter((sample) => {
+        const target = rgbLuminance(sample.target);
+        const chroma = Math.max(...sample.target) - Math.min(...sample.target);
+        return target >= 20 && target <= 225 && chroma <= 72;
+      });
+      const usable = candidateSamples.length >= 240 ? candidateSamples : samples;
+      const stride = Math.max(1, Math.floor(usable.length / 1800));
+      const fitSamples = [];
+      for (let index = 0; index < usable.length; index += stride) {
+        const input = rgbLuminance(usable[index].target);
+        fitSamples.push({ input, target: evaluateToneCurve(toneCurve, input) });
+      }
+      if (!fitSamples.length) {
+        return { brightness: baselineBrightness, contrast: baselineContrast, residual: 0 };
+      }
+      let best = {
+        brightness: baselineBrightness,
+        contrast: baselineContrast,
+        error: Number.POSITIVE_INFINITY
+      };
+      const brightnessMin = clamp(baselineBrightness - 24, -70, 70);
+      const brightnessMax = clamp(baselineBrightness + 24, -70, 70);
+      const contrastMin = clamp(baselineContrast - 24, -45, 45);
+      const contrastMax = clamp(baselineContrast + 24, -45, 45);
+      const contrastOutputs = new Float64Array(fitSamples.length);
+      const shadowProtection = new Float64Array(fitSamples.length);
+      for (let contrast = contrastMin; contrast <= contrastMax; contrast += 1) {
+        for (let index = 0; index < fitSamples.length; index += 1) {
+          const output = 128 + (clamp(fitSamples[index].input, 0, 255) - 128) * (1 + contrast / 150);
+          contrastOutputs[index] = output;
+          shadowProtection[index] = clamp(output, 0, 255) / 255;
+        }
+        for (let brightness = brightnessMin; brightness <= brightnessMax; brightness += 1) {
+          let error = 0;
+          for (let index = 0; index < fitSamples.length; index += 1) {
+            const protection = brightness >= 0 ? 1 - shadowProtection[index] : shadowProtection[index];
+            const delta = clamp(contrastOutputs[index] + brightness * protection / 1.075, 0, 255) - fitSamples[index].target;
+            error += delta * delta;
+            if (error > best.error) break;
+          }
+          if (error < best.error || error === best.error && (brightness < best.brightness || brightness === best.brightness && contrast < best.contrast)) {
+            best = { brightness, contrast, error };
+          }
+        }
+      }
+      return {
+        brightness: best.brightness,
+        contrast: best.contrast,
+        residual: Math.sqrt(best.error / fitSamples.length)
+      };
+    }
+    function buildBrightnessContrast(stableSamples, edgeSamples = [], edgeWeight = 0, precisionTone = null) {
+      const globalEstimate = estimateBrightnessContrast(stableSamples);
+      const edgeEstimate = edgeSamples.length ? estimateBrightnessContrast(edgeSamples) : null;
+      const globalTexture = estimateTextureContrast(stableSamples);
+      const edgeTexture = edgeSamples.length ? estimateTextureContrast(edgeSamples) : null;
+      const globalWideTexture = estimateTextureContrast(
+        stableSamples,
+        "referenceTextureWide",
+        "targetTextureWide"
+      );
+      const edgeWideTexture = edgeSamples.length ? estimateTextureContrast(
+        edgeSamples,
+        "referenceTextureWide",
+        "targetTextureWide"
+      ) : null;
+      const texture = combineTextureScales(
+        blendTextureContrast(globalTexture, edgeTexture, edgeWeight),
+        blendTextureContrast(globalWideTexture, edgeWideTexture, edgeWeight)
+      );
+      const globalModel = fitSampleLine(stableSamples);
+      const edgeModel = edgeSamples.length ? fitSampleLine(edgeSamples) : null;
+      const pairedModel = blendModels(globalModel, edgeModel, edgeWeight);
+      const model = precisionTone ? precisionTone.model : pairedModel;
+      const middleInput = 128;
+      const middleOutput = model.slope * middleInput + model.intercept;
+      const middleDelta = middleOutput - middleInput;
+      const baselineBrightness = clamp(Math.round(middleDelta * 2.15), -70, 70);
+      const tonalContrast = clamp((model.slope - 1) * 150, -45, 45);
+      const baselineContrast = Math.round(tonalContrast);
+      const textureWeight = texture && !precisionTone ? clamp(texture.confidence * 0.65, 0, 0.65) : 0;
+      const textureContrast = clamp(
+        Math.round(
+          tonalContrast * (1 - textureWeight) + (texture ? texture.contrast : 0) * textureWeight
+        ),
+        -45,
+        45
+      );
+      const toneFit = precisionTone ? fitBrightnessContrastToToneCurve(
+        edgeSamples.length ? edgeSamples : stableSamples,
+        precisionTone.curve,
+        baselineBrightness,
+        baselineContrast
+      ) : null;
+      const brightness = toneFit ? toneFit.brightness : baselineBrightness;
+      const contrast = toneFit ? toneFit.contrast : textureContrast;
+      const residualSamples = edgeSamples.length ? edgeSamples : stableSamples;
+      const residual = median(
+        residualSamples.map((sample) => {
+          const target = rgbLuminance(sample.target);
+          const reference = rgbLuminance(sample.ref);
+          const predicted = model.slope * target + model.intercept;
+          return Math.abs(reference - predicted);
+        })
+      );
+      return {
+        brightness,
+        contrast,
+        residual,
+        directFit: {
+          middleInput,
+          middleOutput,
+          middleDelta,
+          slope: model.slope,
+          intercept: model.intercept,
+          tonalContrast,
+          textureRatio: texture ? texture.ratio : null,
+          textureContrast: texture ? texture.contrast : null,
+          textureWeight,
+          textureConfidence: texture ? texture.confidence : 0,
+          estimatedContrast: textureContrast,
+          toneFitResidual: toneFit ? toneFit.residual : null
+        },
+        model,
+        global: globalEstimate,
+        edge: edgeEstimate,
+        texture
+      };
+    }
+    function histogramMedian(histogram, count) {
+      const lower = Math.floor((count - 1) / 2), upper = Math.floor(count / 2);
+      let cumulative = 0, low = -1;
+      for (let value = 0; value < histogram.length; value++) {
+        cumulative += histogram[value];
+        if (low < 0 && cumulative > lower) low = value;
+        if (cumulative > upper) return (low + value) / 2;
+      }
+      return 0;
+    }
+    function integerDeltaStatistics(samples) {
+      if (samples.length < 2048) return null;
+      const channels = [new Uint32Array(511), new Uint32Array(511), new Uint32Array(511)];
+      for (const sample of samples) {
+        const d = sample.delta;
+        for (let c = 0; c < 3; c++) {
+          const value = d[c];
+          if (!Number.isInteger(value) || value < -255 || value > 255) return null;
+          channels[c][value + 255]++;
+        }
+      }
+      const centers = [], thresholds = [], deviations = new Uint32Array(1021);
+      for (let c = 0; c < 3; c++) {
+        const histogram = channels[c];
+        const center = histogramMedian(histogram, samples.length) - 255;
+        centers[c] = center;
+        deviations.fill(0);
+        for (let value = 0; value < histogram.length; value++) {
+          deviations[Math.abs(value - 255 - center) * 2] += histogram[value];
+        }
+        thresholds[c] = clamp(histogramMedian(deviations, samples.length) / 2 * 3.2, 8, 24);
+      }
+      return { centers, thresholds };
+    }
+    function robustFilterSamples(samples) {
+      if (!samples.length) return [];
+      const integerStats = integerDeltaStatistics(samples);
+      const deltaMedian = integerStats ? integerStats.centers : [];
+      const thresholds = integerStats ? integerStats.thresholds : [];
+      if (!integerStats) {
+        const scratch = new Array(samples.length);
+        for (let channel = 0; channel < 3; channel++) {
+          for (let i = 0; i < samples.length; i++) scratch[i] = samples[i].delta[channel];
+          const center = median(scratch);
+          deltaMedian[channel] = center;
+          for (let i = 0; i < scratch.length; i++) scratch[i] = Math.abs(scratch[i] - center);
+          thresholds[channel] = clamp(median(scratch) * 3.2, 8, 24);
+        }
+      }
+      return samples.filter(
+        (sample) => Math.abs(sample.delta[0] - deltaMedian[0]) <= thresholds[0] && Math.abs(sample.delta[1] - deltaMedian[1]) <= thresholds[1] && Math.abs(sample.delta[2] - deltaMedian[2]) <= thresholds[2]
+      );
+    }
+    function sampleDeltaDispersion(samples, center) {
+      const values = new Array(samples.length);
+      for (let i = 0; i < samples.length; i++) {
+        const delta = samples[i].delta;
+        values[i] = Math.max(Math.abs(delta[0] - center[0]), Math.abs(delta[1] - center[1]), Math.abs(delta[2] - center[2]));
+      }
+      return median(values);
+    }
+    function selectFullFrameAnchors(candidates, width, height) {
+      const columns = 12;
+      const rows = 8;
+      const cells = /* @__PURE__ */ new Map();
+      for (const sample of candidates) {
+        const column = Math.min(columns - 1, Math.floor(sample.x / width * columns));
+        const row = Math.min(rows - 1, Math.floor(sample.y / height * rows));
+        const key = `${column}:${row}`;
+        if (!cells.has(key)) cells.set(key, []);
+        cells.get(key).push(sample);
+      }
+      const accepted = [];
+      const diagnostics = [];
+      for (const [key, samples] of cells) {
+        if (samples.length < 56) continue;
+        const center = [0, 1, 2].map(
+          (channel) => median(samples.map((sample) => sample.delta[channel]))
+        );
+        const deltaDispersion = sampleDeltaDispersion(samples, center);
+        const texturePairs = samples.filter(
+          (sample) => Number.isFinite(sample.referenceTexture) && Number.isFinite(sample.targetTexture) && sample.referenceTexture <= 42 && sample.targetTexture <= 42
+        );
+        const textureAgreement = texturePairs.length ? median(
+          texturePairs.map(
+            (sample) => Math.abs(sample.referenceTexture - sample.targetTexture)
+          )
+        ) : 99;
+        const textureMatchRatio = texturePairs.length / samples.length;
+        const coherent = deltaDispersion <= 9.5;
+        const structured = textureMatchRatio >= 0.22 && textureAgreement <= 10.5;
+        if (!coherent || !structured) continue;
+        const stride = Math.max(1, Math.ceil(samples.length / 220));
+        for (let index = 0; index < samples.length; index += stride) {
+          accepted.push(samples[index]);
+        }
+        diagnostics.push({
+          key,
+          count: samples.length,
+          deltaDispersion,
+          textureAgreement
+        });
+      }
+      return {
+        samples: accepted,
+        cellCount: diagnostics.length,
+        diagnostics
+      };
+    }
+    function meanModelError(sample, models) {
+      const r = sample.ref, t = sample.target;
+      return (Math.abs(r[0] - (models[0].slope * t[0] + models[0].intercept)) + Math.abs(r[1] - (models[1].slope * t[1] + models[1].intercept)) + Math.abs(r[2] - (models[2].slope * t[2] + models[2].intercept))) / 3;
+    }
+    function analyzePair2(referencePixels, targetPixels, options = {}) {
+      const includeActionAnalysis = options.includeActionAnalysis !== false;
+      const needsTexture = includeActionAnalysis || Boolean(options.fullFrame);
+      if (referencePixels.width !== targetPixels.width || referencePixels.height !== targetPixels.height || referencePixels.components < 3 || targetPixels.components < 3) {
+        throw new Error("\u4E24\u4E2A\u56FE\u5C42\u7684\u91C7\u6837\u5C3A\u5BF8\u4E0D\u540C\u3002\u8BF7\u786E\u8BA4\u5B83\u4EEC\u4F4D\u7F6E\u5BF9\u9F50\u4E14\u5B58\u5728\u6709\u6548\u91CD\u53E0\u533A\u57DF\u3002");
+      }
+      const refData = referencePixels.data;
+      const targetData = targetPixels.data;
+      const refComponents = referencePixels.components;
+      const targetComponents = targetPixels.components;
+      const pixelCount = referencePixels.width * referencePixels.height;
+      const edgeSides = options.edgeSides || {};
+      const hasActiveEdge = Boolean(
+        edgeSides.left || edgeSides.top || edgeSides.right || edgeSides.bottom
+      );
+      const edgeBand = Math.max(
+        6,
+        Math.round(
+          Math.min(referencePixels.width, referencePixels.height) * 0.16
+        )
+      );
+      const candidates = [];
+      let referenceTextureCache = null, targetTextureCache = null;
+      const textureCacheThreshold = Math.max(512, Math.ceil(pixelCount / 16));
+      for (let pixel = 0; pixel < pixelCount; pixel += 1) {
+        const ri = pixel * refComponents;
+        const ti = pixel * targetComponents;
+        const x = pixel % referencePixels.width;
+        const y = Math.floor(pixel / referencePixels.width);
+        const r0 = refData[ri], r1 = refData[ri + 1], r2 = refData[ri + 2];
+        const t0 = targetData[ti], t1 = targetData[ti + 1], t2 = targetData[ti + 2];
+        const refMin = Math.min(r0, r1, r2), refMax = Math.max(r0, r1, r2);
+        const targetMin = Math.min(t0, t1, t2), targetMax = Math.max(t0, t1, t2);
+        if (refMin < 10 || targetMin < 10 || refMax > 245 || targetMax > 245) continue;
+        if (refMax - refMin > 82 || targetMax - targetMin > 105) continue;
+        const refLuma = luminance(r0, r1, r2), targetLuma = luminance(t0, t1, t2);
+        if (Math.abs(refLuma - targetLuma) > 48) continue;
+        const ref = [r0, r1, r2], target = [t0, t1, t2];
+        const delta = [ref[0] - target[0], ref[1] - target[1], ref[2] - target[2]];
+        let edgeDistance = Infinity;
+        if (edgeSides.left) edgeDistance = Math.min(edgeDistance, x);
+        if (edgeSides.top) edgeDistance = Math.min(edgeDistance, y);
+        if (edgeSides.right) edgeDistance = Math.min(edgeDistance, referencePixels.width - 1 - x);
+        if (edgeSides.bottom) edgeDistance = Math.min(edgeDistance, referencePixels.height - 1 - y);
+        const isEdge = hasActiveEdge && edgeDistance <= edgeBand;
+        if (includeActionAnalysis && !referenceTextureCache && candidates.length >= textureCacheThreshold) {
+          referenceTextureCache = createTextureCache(referencePixels);
+          targetTextureCache = createTextureCache(targetPixels);
+        }
+        candidates.push({
+          ref,
+          target,
+          delta,
+          x,
+          y,
+          width: referencePixels.width,
+          height: referencePixels.height,
+          isEdge,
+          referenceTexture: referenceTextureCache ? cachedTextureContrast(referenceTextureCache, x, y) : needsTexture ? localTextureContrast(
+            refData,
+            refComponents,
+            referencePixels.width,
+            referencePixels.height,
+            x,
+            y
+          ) : null,
+          targetTexture: targetTextureCache ? cachedTextureContrast(targetTextureCache, x, y) : needsTexture ? localTextureContrast(
+            targetData,
+            targetComponents,
+            targetPixels.width,
+            targetPixels.height,
+            x,
+            y
+          ) : null,
+          referenceTextureWide: referenceTextureCache ? cachedTextureContrast(referenceTextureCache, x, y, 2) : includeActionAnalysis ? localTextureContrast(
+            refData,
+            refComponents,
+            referencePixels.width,
+            referencePixels.height,
+            x,
+            y,
+            2
+          ) : null,
+          targetTextureWide: targetTextureCache ? cachedTextureContrast(targetTextureCache, x, y, 2) : includeActionAnalysis ? localTextureContrast(
+            targetData,
+            targetComponents,
+            targetPixels.width,
+            targetPixels.height,
+            x,
+            y,
+            2
+          ) : null
+        });
+      }
+      referenceTextureCache = null;
+      targetTextureCache = null;
+      if (candidates.length < MIN_STABLE_SAMPLES) {
+        const error = new Error(
+          `\u53EA\u627E\u5230 ${candidates.length} \u4E2A\u53EF\u9760\u50CF\u7D20\uFF0C\u65E0\u6CD5\u5B89\u5168\u81EA\u52A8\u5339\u914D\u3002\u8BF7\u786E\u4FDD\u539F\u56FE\u4E0E\u56DE\u4F20\u56FE\u5B8C\u5168\u5BF9\u9F50\u3002`
+        );
+        if (candidates.length === 0) error.code = "EMPTY_SAMPLE";
+        throw error;
+      }
+      const fullFrameAnchors = options.fullFrame ? selectFullFrameAnchors(
+        candidates,
+        referencePixels.width,
+        referencePixels.height
+      ) : null;
+      const anchorCandidates = fullFrameAnchors && fullFrameAnchors.samples.length >= MIN_STABLE_SAMPLES ? fullFrameAnchors.samples : candidates;
+      const stable = robustFilterSamples(anchorCandidates);
+      if (stable.length < MIN_STABLE_SAMPLES) {
+        throw new Error(
+          `\u7A33\u5065\u7B5B\u9009\u540E\u4EC5\u5269 ${stable.length} \u4E2A\u50CF\u7D20\uFF0C\u539F\u56FE\u4E0E\u56DE\u4F20\u56FE\u7684\u5185\u5BB9\u5DEE\u5F02\u53EF\u80FD\u8FC7\u5927\u3002`
+        );
+      }
+      const globalModels = [0, 1, 2].map(
+        (channel) => fitSampleLine(stable, channel)
+      );
+      const edgeStable = robustFilterSamples(
+        candidates.filter((sample) => sample.isEdge)
+      );
+      const hasReliableEdge = !options.fullFrame && edgeStable.length >= MIN_EDGE_SAMPLES;
+      const edgeModels = hasReliableEdge ? [0, 1, 2].map(
+        (channel) => fitSampleLine(edgeStable, channel)
+      ) : null;
+      const edgeWeight = hasReliableEdge ? clamp(
+        0.58 + 0.18 * Math.min(
+          1,
+          edgeStable.length / Math.max(600, pixelCount * 0.05)
+        ),
+        0.58,
+        0.76
+      ) : 0;
+      const models = globalModels.map(
+        (model, channel) => blendModels(model, edgeModels ? edgeModels[channel] : null, edgeWeight)
+      );
+      const curves = models.map(buildCurve);
+      const actionStable = includeActionAnalysis ? projectSamplesThroughPrecisionColor(stable, models) : null;
+      const actionEdge = includeActionAnalysis ? projectSamplesThroughPrecisionColor(
+        hasReliableEdge ? edgeStable : [],
+        models
+      ) : null;
+      const colorBalance = includeActionAnalysis ? buildActionColorBalanceFromPrecisionModels(
+        models,
+        stable
+      ) : null;
+      const tone = buildToneAdjustment(
+        stable,
+        hasReliableEdge ? edgeStable : [],
+        edgeWeight
+      );
+      const brightnessContrast = includeActionAnalysis ? buildBrightnessContrast(
+        actionStable,
+        actionEdge,
+        edgeWeight,
+        tone
+      ) : null;
+      const residual = median(
+        stable.map((sample) => meanModelError(sample, models))
+      );
+      const confidence = clamp(
+        Math.round(
+          100 * Math.min(1, stable.length / Math.max(1200, pixelCount * 0.12)) * Math.max(0.35, 1 - residual / 45)
+        ),
+        1,
+        100
+      );
+      const edgeBefore = hasReliableEdge ? median(
+        edgeStable.map(
+          (sample) => (Math.abs(sample.ref[0] - sample.target[0]) + Math.abs(sample.ref[1] - sample.target[1]) + Math.abs(sample.ref[2] - sample.target[2])) / 3
+        )
+      ) : 0;
+      const edgeResidual = hasReliableEdge ? median(
+        edgeStable.map((sample) => meanModelError(sample, models))
+      ) : 0;
+      const edgeConfidence = hasReliableEdge ? clamp(
+        Math.round(
+          100 * Math.min(1, edgeStable.length / Math.max(500, pixelCount * 0.025)) * Math.max(0.25, 1 - edgeResidual / 28)
+        ),
+        1,
+        100
+      ) : 0;
+      const combinedConfidence = hasReliableEdge ? clamp(Math.round(confidence * 0.45 + edgeConfidence * 0.55), 1, 100) : confidence;
+      const recommendedOpacity = hasReliableEdge ? clamp(Math.round(58 + edgeBefore * 1.8), 58, 92) : 0;
+      return {
+        curves,
+        colorBalance,
+        models,
+        tone,
+        brightnessContrast,
+        stableCount: stable.length,
+        candidateCount: candidates.length,
+        pixelCount,
+        residual,
+        confidence: combinedConfidence,
+        globalConfidence: confidence,
+        seam: {
+          active: hasReliableEdge,
+          edgeBand,
+          stableCount: edgeStable.length,
+          before: edgeBefore,
+          residual: edgeResidual,
+          confidence: edgeConfidence,
+          recommendedOpacity
+        },
+        fullFrame: {
+          active: Boolean(options.fullFrame),
+          anchorCount: fullFrameAnchors ? fullFrameAnchors.samples.length : 0,
+          anchorCells: fullFrameAnchors ? fullFrameAnchors.cellCount : 0,
+          usedAnchors: Boolean(
+            fullFrameAnchors && fullFrameAnchors.samples.length >= MIN_STABLE_SAMPLES
+          )
+        }
+      };
+    }
+    module2.exports = {
+      analyzePair: analyzePair2,
+      blendModels,
+      blendLevels,
+      buildColorBalance,
+      buildBrightnessContrast,
+      buildCurve,
+      buildToneCurve,
+      buildToneAdjustment,
+      clamp,
+      fitLine,
+      luminance,
+      median,
+      percentile,
+      resampleSnapshotRegion,
+      rgbCorrectionToColorBalance,
+      selectFullFrameAnchors,
+      summarizeZone,
+      toPhotoshopBalanceLevels: toPhotoshopBalanceLevels2,
+      robustFilterSamples
+    };
+  }
+});
+
+// ../src/core/errors.ts
+var AppError = class extends Error {
+  constructor(code, message, retryable = false) {
+    super(message);
+    this.code = code;
+    this.retryable = retryable;
+    __publicField(this, "cause");
+    this.name = "AppError";
+  }
+};
+function readableError(error) {
+  if (error instanceof AppError) return error.message;
+  const details = error && typeof error === "object" ? error : void 0;
+  if (details?.name === "AbortError")
+    return "\u8BF7\u6C42\u5DF2\u505C\u6B62\u6216\u8D85\u65F6\uFF0C\u8BF7\u68C0\u67E5\u670D\u52A1\u5730\u5740\u540E\u91CD\u8BD5\u3002";
+  const message = typeof error === "string" ? error : details?.message;
+  if (typeof message === "string" && message.trim())
+    return message.trim().slice(0, 300).replace(/\bBearer\s+\S+/gi, "Bearer [\u5DF2\u9690\u85CF]").replace(/\bsk-[a-zA-Z0-9_-]+/g, "[Key \u5DF2\u9690\u85CF]");
+  return "\u64CD\u4F5C\u672A\u5B8C\u6210\uFF0C\u8BF7\u68C0\u67E5\u8FDE\u63A5\u6216\u91CD\u65B0\u5C1D\u8BD5\u3002";
+}
+
+// ../src/services/grsai.ts
+var grsGptModels = [
+  "gpt-image-2.5",
+  "gpt-image-2.5-sunburst",
+  "gpt-image-2.5-flare",
+  "gpt-image-2.6",
+  "gpt-image-2.6-sunburst",
+  "gpt-image-2.6-flare"
+].map((id) => ({
+  id,
+  label: /^gpt-image-2\.6-(sunburst|flare)$/.test(id) ? `${id} \xB7 GIF` : id,
+  capabilities: ["image-generate"]
+}));
+var grsModels = [
+  "nano-banana-2",
+  "nano-banana-pro",
+  "nano-banana",
+  "nano-banana-fast",
+  "nano-banana-2-cl",
+  "nano-banana-2-2k-cl",
+  "nano-banana-2-4k-cl",
+  "nano-banana-2.1",
+  "nano-banana-pro-vt",
+  "nano-banana-pro-cl",
+  "nano-banana-pro-vip",
+  "nano-banana-pro-4k-vip"
+].map((id) => ({ id, label: id, capabilities: ["image-generate"] })).concat(grsGptModels);
+function defaultGrsService() {
+  return {
+    id: "grsai-default",
+    name: "GRS \u4E91\u7AEF\u751F\u56FE",
+    baseUrl: "https://grsaiapi.com/v1",
+    protocol: "grsai",
+    models: grsModels.map((model) => ({
+      ...model,
+      capabilities: [...model.capabilities]
+    }))
+  };
+}
+
+// ../src/services/minimax.ts
+function miniMaxRegion(baseUrl) {
+  try {
+    const url = new URL(baseUrl);
+    if (url.protocol !== "https:" || url.port || url.username || url.password || url.search || url.hash || !/^\/v1\/?$/.test(url.pathname))
+      return void 0;
+    if (["api.minimax.cn", "api.minimaxi.com"].includes(url.hostname))
+      return "cn";
+    if (url.hostname === "api.minimax.io") return "global";
+  } catch {
+  }
+  return void 0;
+}
+function miniMaxBaseUrl(region) {
+  return region === "cn" ? "https://api.minimax.cn/v1" : "https://api.minimax.io/v1";
+}
+function miniMaxAuthHint(baseUrl) {
+  const region = miniMaxRegion(baseUrl);
+  if (!region) return "";
+  return region === "global" ? "\u5F53\u524D\u4E3A MiniMax \u56FD\u9645\u7AD9\u3002\u56FD\u5185\u7AD9 Key \u8BF7\u5207\u6362\u5230\u56FD\u5185\u7AD9\uFF1B\u8BF7\u540C\u65F6\u6838\u5BF9 Key \u662F\u5426\u6709\u6548\u3001\u8BA2\u9605 Key \u4E0E\u6309\u91CF Key \u662F\u5426\u9009\u5BF9\u3002" : "\u5F53\u524D\u4E3A MiniMax \u56FD\u5185\u7AD9\u3002\u8BF7\u4F7F\u7528\u56FD\u5185\u7AD9\u521B\u5EFA\u7684\u6709\u6548 Key\uFF0C\u5E76\u6838\u5BF9\u8BA2\u9605 Key \u4E0E\u6309\u91CF Key \u662F\u5426\u9009\u5BF9\u3002";
+}
+
+// ../src/core/id.ts
+function createUuid() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
+    return crypto.randomUUID();
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (char) => {
+    const value = Math.floor(Math.random() * 16);
+    return (char === "x" ? value : value & 3 | 8).toString(16);
+  });
+}
+
+// ../src/core/base64.ts
+function encodeBase64(bytes) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const chunks = [];
+  let chunk2 = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const v = bytes[i] << 16 | (bytes[i + 1] ?? 0) << 8 | (bytes[i + 2] ?? 0);
+    chunk2 += alphabet[v >>> 18 & 63] + alphabet[v >>> 12 & 63] + (i + 1 < bytes.length ? alphabet[v >>> 6 & 63] : "=") + (i + 2 < bytes.length ? alphabet[v & 63] : "=");
+    if (chunk2.length >= 8192) {
+      chunks.push(chunk2);
+      chunk2 = "";
+    }
+  }
+  chunks.push(chunk2);
+  return chunks.join("");
+}
+function decodeBase64(value, maxBytes = 100 * 1024 * 1024) {
+  if (typeof value !== "string" || value.length > Math.ceil(maxBytes / 3) * 4 + 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value) || value.length % 4 === 1)
+    throw new Error("\u56FE\u7247 Base64 \u683C\u5F0F\u6216\u5927\u5C0F\u4E0D\u6B63\u786E\u3002");
+  const padding = value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0;
+  if (padding && value.length % 4 !== 0)
+    throw new Error("\u56FE\u7247 Base64 \u586B\u5145\u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
+  const length = Math.floor(value.length * 3 / 4) - padding;
+  if (!length || length > maxBytes)
+    throw new Error("\u56FE\u7247\u6570\u636E\u4E3A\u7A7A\u6216\u8D85\u8FC7\u5927\u5C0F\u9650\u5236\u3002");
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const lookup = new Int16Array(128).fill(-1);
+  for (let i = 0; i < alphabet.length; i++) lookup[alphabet.charCodeAt(i)] = i;
+  const output = new Uint8Array(length);
+  let offset = 0;
+  for (let i = 0; i < value.length; i += 4) {
+    const a = lookup[value.charCodeAt(i)], b = lookup[value.charCodeAt(i + 1)];
+    const c = value[i + 2] && value[i + 2] !== "=" ? lookup[value.charCodeAt(i + 2)] : 0;
+    const d = value[i + 3] && value[i + 3] !== "=" ? lookup[value.charCodeAt(i + 3)] : 0;
+    const bits2 = a << 18 | b << 12 | c << 6 | d;
+    if (offset < length) output[offset++] = bits2 >>> 16 & 255;
+    if (offset < length) output[offset++] = bits2 >>> 8 & 255;
+    if (offset < length) output[offset++] = bits2 & 255;
+  }
+  return output;
+}
+
+// ../src/services/image-errors.ts
+function imageServiceError(value, httpStatus) {
+  let text = "";
+  try {
+    text = JSON.stringify(value).slice(0, 2e4).toLowerCase();
+  } catch {
+    return void 0;
+  }
+  if (/moderation|content[_ -]?(policy|filter)|safety|prohibited|violation|审核|审查|敏感|blocked|responsible_ai/.test(
+    text
+  ))
+    return new AppError(
+      "API_IMAGE_REVIEW",
+      "\u672A\u901A\u8FC7\u670D\u52A1\u5546\u5185\u5BB9\u5BA1\u6838\uFF0C\u8BF7\u8C03\u6574\u63D0\u793A\u8BCD\u6216\u53C2\u8003\u56FE\u540E\u518D\u8BD5\u3002"
+    );
+  if (/timed?[_ -]?out|timeout|deadline|超时/.test(text) || [408, 504, 524].includes(httpStatus ?? 0))
+    return new AppError(
+      "API_TIMEOUT",
+      "\u8FDE\u63A5\u6216\u751F\u6210\u54CD\u5E94\u8D85\u65F6\uFF0C\u8BF7\u68C0\u67E5\u670D\u52A1\u5546\u4EFB\u52A1\u8BB0\u5F55\u540E\u518D\u51B3\u5B9A\u662F\u5426\u91CD\u65B0\u63D0\u4EA4\u3002",
+      true
+    );
+  if (/insufficient|quota|billing|余额|额度/.test(text))
+    return new AppError(
+      "API_QUOTA",
+      "\u670D\u52A1\u5546\u4F59\u989D\u6216\u53EF\u7528\u989D\u5EA6\u4E0D\u8DB3\uFF0C\u8BF7\u68C0\u67E5\u8D26\u6237\u989D\u5EA6\u3002"
+    );
+  if (httpStatus === 429 || /rate[_ -]?limit|too many requests/.test(text))
+    return new AppError(
+      "API_RATE_LIMIT",
+      "\u670D\u52A1\u5546\u8BF7\u6C42\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002",
+      true
+    );
+  if (/unsupported.*(image|format)|invalid.*image|image.*(too large|invalid)|图片.*(格式|过大)/.test(
+    text
+  ))
+    return new AppError(
+      "API_IMAGE_INPUT",
+      "\u670D\u52A1\u5546\u4E0D\u63A5\u53D7\u5F53\u524D\u53C2\u8003\u56FE\u683C\u5F0F\u6216\u5927\u5C0F\uFF0C\u8BF7\u68C0\u67E5\u56FE\u50CF\u63A5\u53E3\u8981\u6C42\u3002"
+    );
+  return void 0;
+}
+
+// ../src/services/image-api.ts
+var imageRatios = [
+  "auto",
+  "1:1",
+  "16:9",
+  "9:16",
+  "4:3",
+  "3:4",
+  "3:2",
+  "2:3",
+  "5:4",
+  "4:5",
+  "21:9"
+];
+var imagePixelSizes = [
+  "auto",
+  "1024x1024",
+  "1536x1024",
+  "1024x1536",
+  "1792x1024",
+  "1024x1792"
+];
+function imageOptions(service, modelId) {
+  const pixels = service.protocol === "openai-compatible" || service.protocol === "grsai" && modelId.startsWith("gpt-image-");
+  return {
+    pixels,
+    ratios: pixels ? service.protocol === "grsai" ? imagePixelSizes.slice(0, 4) : imagePixelSizes : imageRatios,
+    sizes: ["auto", "1K", "2K", "4K"],
+    gifOnly: service.protocol === "grsai" && /^gpt-image-2\.6-(sunburst|flare)$/.test(modelId)
+  };
+}
+function validateImageRequest(service, request) {
+  if (!service.models.some(
+    (model) => model.id === request.modelId && (model.capabilities.includes("image-generate") || model.capabilities.includes("image-edit"))
+  ))
+    throw new AppError(
+      "API_MODEL",
+      "\u8BF7\u5728\u8BBE\u7F6E\u4E2D\u4E3A\u5F53\u524D\u670D\u52A1\u9009\u62E9\u5E76\u4FDD\u5B58\u4E00\u4E2A\u751F\u56FE\u6A21\u578B\u3002"
+    );
+  if (typeof request.prompt !== "string" || !request.prompt.trim() || request.prompt.length > 2e4)
+    throw new AppError("API_PROMPT", "\u8BF7\u8F93\u5165 1\u201320,000 \u5B57\u63D0\u793A\u8BCD\u3002");
+  const options = imageOptions(service, request.modelId);
+  if (request.images !== void 0 && (!Array.isArray(request.images) || request.images.length > 6 || request.images.some(
+    (image) => typeof image !== "string" || image.length > 28 * 1024 * 1024 || !/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(
+      image
+    )
+  )))
+    throw new AppError(
+      "API_IMAGE_INPUT",
+      "\u8BF7\u63D0\u4F9B\u6700\u591A 6 \u5F20\u6709\u6548\u7684 PNG\u3001JPEG \u6216 WebP \u53C2\u8003\u56FE\u3002"
+    );
+  if (!options.ratios.includes(request.aspectRatio) || !options.sizes.includes(request.imageSize))
+    throw new AppError(
+      "API_IMAGE_SIZE",
+      "\u8BF7\u9009\u62E9\u5F53\u524D\u56FE\u50CF\u63A5\u53E3\u652F\u6301\u7684\u5C3A\u5BF8\u4E0E\u6BD4\u4F8B\u3002"
+    );
+}
+function imageEditMultipart(request) {
+  const boundary2 = `comfdex-${createUuid().replace(/-/g, "")}`;
+  const ascii = (text) => Uint8Array.from(text, (c) => c.charCodeAt(0));
+  const utf8 = (text) => {
+    const bytes2 = [];
+    for (const character of text) {
+      const point = character.codePointAt(0);
+      if (point < 128) bytes2.push(point);
+      else if (point < 2048) bytes2.push(192 | point >> 6, 128 | point & 63);
+      else if (point < 65536)
+        bytes2.push(
+          224 | point >> 12,
+          128 | point >> 6 & 63,
+          128 | point & 63
+        );
+      else
+        bytes2.push(
+          240 | point >> 18,
+          128 | point >> 12 & 63,
+          128 | point >> 6 & 63,
+          128 | point & 63
+        );
+    }
+    return new Uint8Array(bytes2);
+  };
+  const chunks = [];
+  for (const [name, value] of Object.entries({
+    model: request.modelId,
+    prompt: request.prompt,
+    n: "1",
+    ...request.aspectRatio !== "auto" ? { size: request.aspectRatio } : {}
+  })) {
+    chunks.push(
+      ascii(
+        `--${boundary2}\r
+Content-Disposition: form-data; name="${name}"\r
+\r
+`
+      ),
+      utf8(value),
+      ascii("\r\n")
+    );
+  }
+  request.images.forEach((image, i) => {
+    const match = image.match(/^data:(image\/(png|jpeg|webp));base64,(.+)$/);
+    chunks.push(
+      ascii(
+        `--${boundary2}\r
+Content-Disposition: form-data; name="${request.images.length === 1 ? "image" : "image[]"}"; filename="reference-${i}.${match[2] === "jpeg" ? "jpg" : match[2]}"\r
+Content-Type: ${match[1]}\r
+\r
+`
+      ),
+      decodeBase64(match[3], 20 * 1024 * 1024),
+      ascii("\r\n")
+    );
+  });
+  chunks.push(ascii(`--${boundary2}--\r
+`));
+  const bytes = new Uint8Array(
+    chunks.reduce((sum, chunk2) => sum + chunk2.length, 0)
+  );
+  let offset = 0;
+  for (const chunk2 of chunks) {
+    bytes.set(chunk2, offset);
+    offset += chunk2.length;
+  }
+  return { contentType: `multipart/form-data; boundary=${boundary2}`, bytes };
+}
+async function generateCompatibleImage(service, request, post) {
+  validateImageRequest(service, request);
+  const id = `image-${createUuid()}`;
+  if (service.protocol === "openai-compatible") {
+    const data = request.images?.length ? await post("/images/edits", void 0, imageEditMultipart(request)) : await post("/images/generations", {
+      model: request.modelId,
+      prompt: request.prompt,
+      n: 1,
+      ...request.aspectRatio !== "auto" ? { size: request.aspectRatio } : {}
+    });
+    const item = data?.data?.[0];
+    if (typeof item?.b64_json === "string" && item.b64_json)
+      return {
+        id,
+        status: "succeeded",
+        results: [{ dataUrl: `data:image/png;base64,${item.b64_json}` }]
+      };
+    if (typeof item?.url === "string" && item.url)
+      return { id, status: "succeeded", results: [{ url: item.url }] };
+    throw new AppError(
+      "API_IMAGE_RESPONSE",
+      "\u56FE\u50CF\u63A5\u53E3\u6CA1\u6709\u8FD4\u56DE\u56FE\u7247\u3002\u8BF7\u786E\u8BA4\u8BE5\u670D\u52A1\u652F\u6301 OpenAI Images \u7684 /images/generations \u63A5\u53E3\u3002"
+    );
+  }
+  if (service.protocol === "google-genai") {
+    const imageConfig = {
+      ...request.aspectRatio !== "auto" ? { aspectRatio: request.aspectRatio } : {},
+      ...request.imageSize !== "auto" ? { imageSize: request.imageSize } : {}
+    };
+    const data = await post(
+      `/models/${encodeURIComponent(request.modelId.replace(/^models\//, ""))}:generateContent`,
+      {
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { text: request.prompt },
+              ...(request.images ?? []).map((image) => {
+                const match = image.match(/^data:([^;]+);base64,(.+)$/);
+                return { inlineData: { mimeType: match[1], data: match[2] } };
+              })
+            ]
+          }
+        ],
+        generationConfig: {
+          responseModalities: ["TEXT", "IMAGE"],
+          ...Object.keys(imageConfig).length ? { imageConfig } : {}
+        }
+      }
+    );
+    const part = data?.candidates?.[0]?.content?.parts?.find(
+      (part2) => !part2.thought && (part2.inlineData?.data || part2.inline_data?.data)
+    );
+    const inline = part?.inlineData ?? part?.inline_data;
+    const blocked = imageServiceError({
+      blockReason: data?.promptFeedback?.blockReason,
+      finishReason: data?.candidates?.[0]?.finishReason
+    });
+    if (!inline && blocked) throw blocked;
+    if (!inline || typeof inline.data !== "string" || !/^image\/(png|jpeg|webp)$/.test(
+      inline.mimeType ?? inline.mime_type ?? ""
+    ))
+      throw new AppError(
+        "API_IMAGE_RESPONSE",
+        "Google \u63A5\u53E3\u672A\u8FD4\u56DE\u56FE\u7247\uFF0C\u8BF7\u786E\u8BA4\u6240\u9009\u6A21\u578B\u652F\u6301\u56FE\u50CF\u751F\u6210\uFF0C\u5E76\u68C0\u67E5\u63D0\u793A\u8BCD\u6216\u670D\u52A1\u9650\u5236\u3002"
+      );
+    return {
+      id,
+      status: "succeeded",
+      results: [
+        {
+          dataUrl: `data:${inline.mimeType ?? inline.mime_type};base64,${inline.data}`
+        }
+      ]
+    };
+  }
+  throw new AppError("API_IMAGE_PROTOCOL", "\u5F53\u524D\u670D\u52A1\u7684\u56FE\u50CF\u534F\u8BAE\u5C1A\u672A\u63A5\u5165\u3002");
+}
+
+// ../src/services/api-center.ts
+function normalizeApiUrl(value) {
+  let url;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    throw new AppError("API_URL", "\u8BF7\u8F93\u5165\u5B8C\u6574\u7684 HTTPS API Base URL\u3002");
+  }
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || /%2f|%5c|\\/i.test(url.pathname))
+    throw new AppError(
+      "API_URL",
+      "API \u5730\u5740\u5FC5\u987B\u4F7F\u7528 HTTPS\uFF0C\u4E0D\u5305\u542B Key\u3001\u5BC6\u7801\u3001\u67E5\u8BE2\u6216\u7247\u6BB5\u3002"
+    );
+  return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+}
+function validateApiService(value) {
+  const service = value;
+  if (!service || !/^[a-zA-Z0-9-]{1,80}$/.test(service.id) || typeof service.name !== "string" || !service.name.trim() || !["openai-compatible", "google-genai", "grsai"].includes(
+    service.protocol
+  ) || !Array.isArray(service.models) || service.models.length > 500)
+    throw new AppError(
+      "API_CONFIG",
+      "\u670D\u52A1\u914D\u7F6E\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u68C0\u67E5\u540D\u79F0\u3001\u534F\u8BAE\u548C\u6A21\u578B\u5217\u8868\u3002"
+    );
+  const models = service.models.map((model) => {
+    if (!model || typeof model.id !== "string" || !model.id.trim() || model.id.length > 200 || typeof model.label !== "string" || !Array.isArray(model.capabilities) || model.capabilities.some(
+      (c) => !["chat", "vision", "image-generate", "image-edit"].includes(c)
+    ))
+      throw new AppError("API_MODEL", "\u6A21\u578B\u914D\u7F6E\u4E0D\u5408\u6CD5\uFF0C\u8BF7\u6838\u5BF9\u6A21\u578B ID \u548C\u80FD\u529B\u3002");
+    return {
+      id: model.id.trim(),
+      label: model.label.trim() || model.id.trim(),
+      capabilities: [...new Set(model.capabilities)]
+    };
+  });
+  return {
+    id: service.id,
+    name: service.name.trim().slice(0, 80),
+    baseUrl: normalizeApiUrl(service.baseUrl),
+    protocol: service.protocol,
+    models,
+    ...typeof service.preferredModelId === "string" && models.some((model) => model.id === service.preferredModelId) ? { preferredModelId: service.preferredModelId } : {}
+  };
+}
+function credentialStorageKey(id, baseUrl) {
+  if (!/^[a-zA-Z0-9-]{1,80}$/.test(id))
+    throw new AppError("API_ID", "\u670D\u52A1 ID \u4E0D\u5408\u6CD5\u3002");
+  return `comfdex.api.v1.${id}.${encodeURIComponent(normalizeApiUrl(baseUrl))}`;
+}
+var ApiDiscoveryAdapter = class {
+  constructor(service, key, allowedOrigins, fetcher = (url, init) => fetch(url, init)) {
+    this.service = service;
+    this.key = key;
+    this.allowedOrigins = allowedOrigins;
+    this.fetcher = fetcher;
+  }
+  get baseUrl() {
+    return normalizeApiUrl(this.service.baseUrl);
+  }
+  async request(path, init = {}, timeoutMs = 12e3, maxResponseChars = 2 * 1024 * 1024) {
+    const service = validateApiService(this.service);
+    if (!this.allowedOrigins.includes(new URL(service.baseUrl).origin))
+      throw new AppError(
+        "API_PERMISSION",
+        "\u6B64\u670D\u52A1\u5730\u5740\u5C1A\u672A\u6388\u6743\uFF0C\u8BF7\u5148\u4FDD\u5B58\u670D\u52A1\u914D\u7F6E\u3002"
+      );
+    if (!this.key.trim() || /[\r\n]/.test(this.key))
+      throw new AppError(
+        "API_CREDENTIAL",
+        "\u8BF7\u5148\u5728\u672C\u673A\u5B89\u5168\u5B58\u50A8\u4E2D\u4FDD\u5B58\u6709\u6548\u7684 Key\u3002"
+      );
+    const controller = typeof AbortController === "undefined" ? void 0 : new AbortController();
+    let timer;
+    try {
+      const operation = async () => {
+        const headers = service.protocol === "google-genai" ? { "x-goog-api-key": this.key } : { Authorization: `Bearer ${this.key}` };
+        const response = await this.fetcher(`${service.baseUrl}${path}`, {
+          ...init,
+          headers: { ...headers, ...init.headers },
+          signal: controller?.signal,
+          redirect: "error"
+        });
+        const body = await response.text();
+        if (body.length > maxResponseChars)
+          throw new AppError(
+            "API_RESPONSE_SIZE",
+            "API \u54CD\u5E94\u8D85\u8FC7\u5927\u5C0F\u9650\u5236\uFF0C\u5DF2\u505C\u6B62\u5904\u7406\u3002"
+          );
+        let providerEvidence;
+        try {
+          providerEvidence = JSON.parse(body);
+        } catch {
+        }
+        if (!response.ok && ![401, 403].includes(response.status)) {
+          const classified = imageServiceError(
+            providerEvidence ?? body,
+            response.status
+          );
+          if (classified) throw classified;
+        }
+        if (!response.ok)
+          throw new AppError(
+            "API_HTTP",
+            response.status === 401 || response.status === 403 ? `${response.status === 401 ? "\u670D\u52A1\u62D2\u7EDD\u4E86\u9274\u6743" : "\u670D\u52A1\u62D2\u7EDD\u4E86\u8BBF\u95EE"}\uFF08HTTP ${response.status}\uFF09\u3002${miniMaxAuthHint(service.baseUrl) || "\u8BF7\u6838\u5BF9\u670D\u52A1\u5730\u5740\u3001Key \u548C\u6743\u9650\u3002"}` : `API \u8BF7\u6C42\u5931\u8D25\uFF08HTTP ${response.status}\uFF09\u3002\u8BF7\u6838\u5BF9\u670D\u52A1\u5730\u5740\u3001\u6A21\u578B\u53CA\u670D\u52A1\u63A5\u53E3\u652F\u6301\u60C5\u51B5\u3002`
+          );
+        let data;
+        try {
+          data = JSON.parse(body);
+        } catch {
+          throw new AppError(
+            "API_RESPONSE",
+            "\u670D\u52A1\u672A\u8FD4\u56DE\u6709\u6548 JSON\uFF0C\u8BF7\u6838\u5BF9 API Base URL\u3002"
+          );
+        }
+        if (data?.error && !(service.protocol === "grsai" && ["failed", "violation"].includes(data.status)) || data?.base_resp?.status_code)
+          throw imageServiceError(data) ?? new AppError(
+            "API_PROVIDER",
+            [1004, 2049].includes(Number(data?.base_resp?.status_code)) ? `\u670D\u52A1\u62D2\u7EDD\u4E86\u9274\u6743\uFF08\u9519\u8BEF\u7801 ${Number(data.base_resp.status_code)}\uFF09\u3002${miniMaxAuthHint(service.baseUrl) || "\u8BF7\u6838\u5BF9\u670D\u52A1\u5730\u5740\u3001Key \u548C\u6743\u9650\u3002"}` : "\u670D\u52A1\u8FD4\u56DE\u6267\u884C\u9519\u8BEF\uFF0C\u8BF7\u6838\u5BF9\u6A21\u578B\u6743\u9650\u3001\u989D\u5EA6\u548C\u8BF7\u6C42\u652F\u6301\u60C5\u51B5\u3002"
+          );
+        return data;
+      };
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            new AppError("API_TIMEOUT", "API \u54CD\u5E94\u8D85\u65F6\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002", true)
+          );
+          controller?.abort();
+        }, timeoutMs);
+      });
+      return await Promise.race([operation(), timeout]);
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      const message = error && typeof error === "object" && "message" in error ? String(error.message) : "";
+      if (/permission denied.*manifest entry not found/i.test(message))
+        throw new AppError(
+          "API_PERMISSION",
+          "\u63D2\u4EF6\u7F51\u7EDC\u6743\u9650\u5C1A\u672A\u751F\u6548\uFF0C\u8BF7\u91CD\u8F7D Comfdex \u540E\u91CD\u65B0\u8BFB\u53D6\u3002"
+        );
+      throw new AppError(
+        "API_NETWORK",
+        "API \u7F51\u7EDC\u8BF7\u6C42\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u670D\u52A1\u5730\u5740\u3001\u7F51\u7EDC\u548C\u63D2\u4EF6\u52A0\u8F7D\u72B6\u6001\u3002",
+        true
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  async listModels() {
+    if (this.service.protocol === "grsai")
+      return grsModels.map((model) => ({
+        ...model,
+        capabilities: [...model.capabilities]
+      }));
+    const data = await this.request("/models");
+    const list = Array.isArray(data) ? data : this.service.protocol === "google-genai" ? data?.models : data?.data?.models ?? data?.data ?? data?.models;
+    if (!Array.isArray(list))
+      throw new AppError(
+        "API_MODELS",
+        "\u670D\u52A1\u672A\u8FD4\u56DE\u9884\u671F\u7684\u6A21\u578B\u5217\u8868\uFF0C\u8BF7\u624B\u52A8\u586B\u5199\u6A21\u578B ID\u3002"
+      );
+    const models = list.slice(0, 500).flatMap((item) => {
+      const id = typeof item === "string" ? item : this.service.protocol === "google-genai" ? item?.name?.replace(/^models\//, "") : item?.id;
+      return typeof id === "string" && id.trim() && id.length <= 200 ? [
+        {
+          id: id.trim(),
+          label: typeof item?.displayName === "string" ? item.displayName : typeof item?.display_name === "string" ? item.display_name : id,
+          capabilities: []
+        }
+      ] : [];
+    });
+    return models.filter(
+      (model, index) => models.findIndex((item) => item.id === model.id) === index
+    );
+  }
+  validateImage(request) {
+    validateImageRequest(validateApiService(this.service), request);
+  }
+  async startImage(request) {
+    const service = validateApiService(this.service);
+    validateImageRequest(service, request);
+    if (service.protocol !== "grsai")
+      return generateCompatibleImage(
+        service,
+        request,
+        (path, body, multipart) => this.request(
+          path,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": multipart?.contentType ?? "application/json"
+            },
+            body: multipart ? multipart.bytes : JSON.stringify(body)
+          },
+          18e4,
+          140 * 1024 * 1024
+        )
+      );
+    const gpt = request.modelId.startsWith("gpt-image-");
+    return this.request(
+      "/api/generate",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: request.modelId,
+          prompt: request.prompt,
+          images: request.images ?? [],
+          replyType: "async",
+          ...request.aspectRatio !== "auto" ? { aspectRatio: request.aspectRatio } : {},
+          ...gpt ? {
+            aspectRatio: request.aspectRatio,
+            quality: /^gpt-image-2\.6-(sunburst|flare)$/.test(
+              request.modelId
+            ) ? "medium" : "auto",
+            outputFormat: /^gpt-image-2\.6-(sunburst|flare)$/.test(
+              request.modelId
+            ) ? "gif" : "png"
+          } : request.imageSize !== "auto" ? { imageSize: request.imageSize } : {}
+        })
+      },
+      45e3
+    );
+  }
+  async imageStatus(id) {
+    if (this.service.protocol !== "grsai" || !/^[a-zA-Z0-9_-]{1,200}$/.test(id))
+      throw new AppError("API_IMAGE_TASK", "\u4E91\u7AEF\u4EFB\u52A1\u6807\u8BC6\u65E0\u6548\u3002");
+    return this.request(`/api/result?id=${encodeURIComponent(id)}`);
+  }
+  async execute(request) {
+    if (request.kind !== "chat")
+      throw new AppError(
+        "API_EXECUTION_PENDING",
+        "\u7EDF\u4E00 API \u56FE\u50CF\u6267\u884C\u5C1A\u672A\u63A5\u5165\uFF0C\u672C\u6B21\u6CA1\u6709\u53D1\u51FA\u8BF7\u6C42\u3002"
+      );
+    const service = validateApiService(this.service);
+    if (!service.models.some(
+      (model2) => model2.id === request.modelId && model2.capabilities.includes("chat")
+    ))
+      throw new AppError("API_MODEL", "\u8BF7\u5148\u4FDD\u5B58\u6A21\u578B\uFF0C\u5E76\u5C06\u6A21\u578B\u80FD\u529B\u8BBE\u4E3A LLM\u3002");
+    if (request.images?.length)
+      throw new AppError(
+        "API_VISION_PENDING",
+        "\u5F53\u524D\u63D0\u793A\u8BCD\u5165\u53E3\u4EC5\u652F\u6301\u6587\u672C\uFF0C\u8BF7\u5148\u79FB\u9664\u56FE\u7247\u3002"
+      );
+    const model = service.models.find((item) => item.id === request.modelId);
+    if (!Array.isArray(request.messages) || !request.messages.length || request.messages.length > 40 || request.messages.some(
+      (message) => !message || !["system", "user", "assistant"].includes(message.role) || typeof message.text !== "string" || !message.text.trim() || message.text.length > (message.role === "system" ? 11e4 : 2e4) || message.images !== void 0 && (!Array.isArray(message.images) || message.images.length > 4 || message.role !== "user" || message.images.some(
+        (image) => typeof image !== "string" || image.length > 25 * 1024 * 1024 || !/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(image)
+      ))
+    ) || request.messages.reduce(
+      (total, message) => total + message.text.length,
+      0
+    ) > 2e5 || !request.messages.some((message) => message.role === "user"))
+      throw new AppError(
+        "API_MESSAGES",
+        "\u8BF7\u8F93\u5165\u6709\u6548\u6587\u672C\uFF0C\u6BCF\u6761\u6700\u591A 20,000 \u5B57\uFF0C\u5BF9\u8BDD\u4E0E SKILL \u603B\u8BA1\u6700\u591A 200,000 \u5B57\u3002"
+      );
+    const imageCount = request.messages.reduce(
+      (n, m) => n + (m.images?.length ?? 0),
+      0
+    );
+    if (imageCount > 12)
+      throw new AppError(
+        "API_IMAGES",
+        "\u672C\u8F6E\u4E0A\u4E0B\u6587\u6700\u591A\u5305\u542B 12 \u5F20\u9644\u56FE\uFF0C\u8BF7\u65B0\u5EFA\u5BF9\u8BDD\u3002"
+      );
+    if (imageCount && (!model.capabilities.includes("vision") || !request.uploadConsent))
+      throw new AppError(
+        "API_VISION",
+        "\u8BF7\u9009\u7528\u5DF2\u6807\u8BB0\u201C\u770B\u56FE\u201D\u80FD\u529B\u7684 LLM\uFF0C\u5E76\u901A\u8FC7\u53D1\u9001\u6309\u94AE\u63D0\u4EA4\u9644\u56FE\u3002"
+      );
+    let path = "/chat/completions";
+    let body = {
+      model: request.modelId,
+      messages: request.messages.map((message) => ({
+        role: message.role,
+        content: message.images?.length ? [
+          { type: "text", text: message.text },
+          ...message.images.map((url) => ({
+            type: "image_url",
+            image_url: { url }
+          }))
+        ] : message.text
+      })),
+      stream: false
+    };
+    if (service.protocol === "google-genai") {
+      path = `/models/${encodeURIComponent(request.modelId.replace(/^models\//, ""))}:generateContent`;
+      const system = request.messages.filter((message) => message.role === "system").map((message) => message.text).join("\n");
+      body = {
+        ...system ? { systemInstruction: { parts: [{ text: system }] } } : {},
+        contents: request.messages.filter((message) => message.role !== "system").map((message) => ({
+          role: message.role === "assistant" ? "model" : "user",
+          parts: [
+            { text: message.text },
+            ...(message.images ?? []).map((url) => ({
+              inlineData: {
+                mimeType: "image/png",
+                data: url.slice("data:image/png;base64,".length)
+              }
+            }))
+          ]
+        }))
+      };
+    }
+    const data = await this.request(
+      path,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      },
+      9e4
+    );
+    const content = data?.choices?.[0]?.message?.content;
+    const text = service.protocol === "google-genai" ? data?.candidates?.[0]?.content?.parts?.filter(
+      (part) => !part.thought && typeof part.text === "string"
+    ).map((part) => part.text).join("") : typeof content === "string" ? content : Array.isArray(content) ? content.filter((part) => typeof part?.text === "string").map((part) => part.text).join("") : void 0;
+    if (typeof text !== "string" || !text.trim())
+      throw new AppError(
+        "API_CHAT_RESPONSE",
+        "\u670D\u52A1\u6CA1\u6709\u8FD4\u56DE\u6587\u672C\u3002\u8BF7\u6838\u5BF9\u6A21\u578B\u6216\u670D\u52A1\u54CD\u5E94\u683C\u5F0F\u3002"
+      );
+    if (text.length > 2e4)
+      throw new AppError(
+        "API_CHAT_SIZE",
+        "\u6A21\u578B\u8F93\u51FA\u8D85\u8FC7 20,000 \u5B57\uFF0C\u8BF7\u7F29\u77ED\u8981\u6C42\u540E\u91CD\u8BD5\u3002"
+      );
+    return { kind: "text", text };
+  }
+};
+
+// node_modules/fflate/esm/browser.js
+var u8 = Uint8Array;
+var u16 = Uint16Array;
+var i32 = Int32Array;
+var fleb = new u8([
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  1,
+  1,
+  1,
+  1,
+  2,
+  2,
+  2,
+  2,
+  3,
+  3,
+  3,
+  3,
+  4,
+  4,
+  4,
+  4,
+  5,
+  5,
+  5,
+  5,
+  0,
+  /* unused */
+  0,
+  0,
+  /* impossible */
+  0
+]);
+var fdeb = new u8([
+  0,
+  0,
+  0,
+  0,
+  1,
+  1,
+  2,
+  2,
+  3,
+  3,
+  4,
+  4,
+  5,
+  5,
+  6,
+  6,
+  7,
+  7,
+  8,
+  8,
+  9,
+  9,
+  10,
+  10,
+  11,
+  11,
+  12,
+  12,
+  13,
+  13,
+  /* unused */
+  0,
+  0
+]);
+var clim = new u8([16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]);
+var freb = function(eb, start) {
+  var b = new u16(31);
+  for (var i = 0; i < 31; ++i) {
+    b[i] = start += 1 << eb[i - 1];
+  }
+  var r = new i32(b[30]);
+  for (var i = 1; i < 30; ++i) {
+    for (var j = b[i]; j < b[i + 1]; ++j) {
+      r[j] = j - b[i] << 5 | i;
+    }
+  }
+  return { b, r };
+};
+var _a = freb(fleb, 2);
+var fl = _a.b;
+var revfl = _a.r;
+fl[28] = 258, revfl[258] = 28;
+var _b = freb(fdeb, 0);
+var fd = _b.b;
+var revfd = _b.r;
+var rev = new u16(32768);
+for (i = 0; i < 32768; ++i) {
+  x = (i & 43690) >> 1 | (i & 21845) << 1;
+  x = (x & 52428) >> 2 | (x & 13107) << 2;
+  x = (x & 61680) >> 4 | (x & 3855) << 4;
+  rev[i] = ((x & 65280) >> 8 | (x & 255) << 8) >> 1;
+}
+var x;
+var i;
+var hMap = (function(cd, mb, r) {
+  var s = cd.length;
+  var i = 0;
+  var l = new u16(mb);
+  for (; i < s; ++i) {
+    if (cd[i])
+      ++l[cd[i] - 1];
+  }
+  var le = new u16(mb);
+  for (i = 1; i < mb; ++i) {
+    le[i] = le[i - 1] + l[i - 1] << 1;
+  }
+  var co;
+  if (r) {
+    co = new u16(1 << mb);
+    var rvb = 15 - mb;
+    for (i = 0; i < s; ++i) {
+      if (cd[i]) {
+        var sv = i << 4 | cd[i];
+        var r_1 = mb - cd[i];
+        var v = le[cd[i] - 1]++ << r_1;
+        for (var m = v | (1 << r_1) - 1; v <= m; ++v) {
+          co[rev[v] >> rvb] = sv;
+        }
+      }
+    }
+  } else {
+    co = new u16(s);
+    for (i = 0; i < s; ++i) {
+      if (cd[i]) {
+        co[i] = rev[le[cd[i] - 1]++] >> 15 - cd[i];
+      }
+    }
+  }
+  return co;
+});
+var flt = new u8(288);
+for (i = 0; i < 144; ++i)
+  flt[i] = 8;
+var i;
+for (i = 144; i < 256; ++i)
+  flt[i] = 9;
+var i;
+for (i = 256; i < 280; ++i)
+  flt[i] = 7;
+var i;
+for (i = 280; i < 288; ++i)
+  flt[i] = 8;
+var i;
+var fdt = new u8(32);
+for (i = 0; i < 32; ++i)
+  fdt[i] = 5;
+var i;
+var flm = /* @__PURE__ */ hMap(flt, 9, 0);
+var flrm = /* @__PURE__ */ hMap(flt, 9, 1);
+var fdm = /* @__PURE__ */ hMap(fdt, 5, 0);
+var fdrm = /* @__PURE__ */ hMap(fdt, 5, 1);
+var max = function(a) {
+  var m = a[0];
+  for (var i = 1; i < a.length; ++i) {
+    if (a[i] > m)
+      m = a[i];
+  }
+  return m;
+};
+var bits = function(d, p, m) {
+  var o = p / 8 | 0;
+  return (d[o] | d[o + 1] << 8) >> (p & 7) & m;
+};
+var bits16 = function(d, p) {
+  var o = p / 8 | 0;
+  return (d[o] | d[o + 1] << 8 | d[o + 2] << 16) >> (p & 7);
+};
+var shft = function(p) {
+  return (p + 7) / 8 | 0;
+};
+var slc = function(v, s, e) {
+  if (s == null || s < 0)
+    s = 0;
+  if (e == null || e > v.length)
+    e = v.length;
+  return new u8(v.subarray(s, e));
+};
+var ec = [
+  "unexpected EOF",
+  "invalid block type",
+  "invalid length/literal",
+  "invalid distance",
+  "stream finished",
+  "no stream handler",
+  ,
+  "no callback",
+  "invalid UTF-8 data",
+  "extra field too long",
+  "date not in range 1980-2099",
+  "filename too long",
+  "stream finishing",
+  "invalid zip data"
+  // determined by unknown compression method
+];
+var err = function(ind, msg, nt) {
+  var e = new Error(msg || ec[ind]);
+  e.code = ind;
+  if (Error.captureStackTrace)
+    Error.captureStackTrace(e, err);
+  if (!nt)
+    throw e;
+  return e;
+};
+var inflt = function(dat, st, buf, dict) {
+  var sl = dat.length, dl = dict ? dict.length : 0;
+  if (!sl || st.f && !st.l)
+    return buf || new u8(0);
+  var noBuf = !buf;
+  var resize = noBuf || st.i != 2;
+  var noSt = st.i;
+  if (noBuf)
+    buf = new u8(sl * 3);
+  var cbuf = function(l2) {
+    var bl = buf.length;
+    if (l2 > bl) {
+      var nbuf = new u8(Math.max(bl * 2, l2));
+      nbuf.set(buf);
+      buf = nbuf;
+    }
+  };
+  var final = st.f || 0, pos = st.p || 0, bt = st.b || 0, lm = st.l, dm = st.d, lbt = st.m, dbt = st.n;
+  var tbts = sl * 8;
+  do {
+    if (!lm) {
+      final = bits(dat, pos, 1);
+      var type = bits(dat, pos + 1, 3);
+      pos += 3;
+      if (!type) {
+        var s = shft(pos) + 4, l = dat[s - 4] | dat[s - 3] << 8, t = s + l;
+        if (t > sl) {
+          if (noSt)
+            err(0);
+          break;
+        }
+        if (resize)
+          cbuf(bt + l);
+        buf.set(dat.subarray(s, t), bt);
+        st.b = bt += l, st.p = pos = t * 8, st.f = final;
+        continue;
+      } else if (type == 1)
+        lm = flrm, dm = fdrm, lbt = 9, dbt = 5;
+      else if (type == 2) {
+        var hLit = bits(dat, pos, 31) + 257, hcLen = bits(dat, pos + 10, 15) + 4;
+        var tl = hLit + bits(dat, pos + 5, 31) + 1;
+        pos += 14;
+        var ldt = new u8(tl);
+        var clt = new u8(19);
+        for (var i = 0; i < hcLen; ++i) {
+          clt[clim[i]] = bits(dat, pos + i * 3, 7);
+        }
+        pos += hcLen * 3;
+        var clb = max(clt), clbmsk = (1 << clb) - 1;
+        var clm = hMap(clt, clb, 1);
+        for (var i = 0; i < tl; ) {
+          var r = clm[bits(dat, pos, clbmsk)];
+          pos += r & 15;
+          var s = r >> 4;
+          if (s < 16) {
+            ldt[i++] = s;
+          } else {
+            var c = 0, n = 0;
+            if (s == 16)
+              n = 3 + bits(dat, pos, 3), pos += 2, c = ldt[i - 1];
+            else if (s == 17)
+              n = 3 + bits(dat, pos, 7), pos += 3;
+            else if (s == 18)
+              n = 11 + bits(dat, pos, 127), pos += 7;
+            while (n--)
+              ldt[i++] = c;
+          }
+        }
+        var lt = ldt.subarray(0, hLit), dt = ldt.subarray(hLit);
+        lbt = max(lt);
+        dbt = max(dt);
+        lm = hMap(lt, lbt, 1);
+        dm = hMap(dt, dbt, 1);
+      } else
+        err(1);
+      if (pos > tbts) {
+        if (noSt)
+          err(0);
+        break;
+      }
+    }
+    if (resize)
+      cbuf(bt + 131072);
+    var lms = (1 << lbt) - 1, dms = (1 << dbt) - 1;
+    var lpos = pos;
+    for (; ; lpos = pos) {
+      var c = lm[bits16(dat, pos) & lms], sym = c >> 4;
+      pos += c & 15;
+      if (pos > tbts) {
+        if (noSt)
+          err(0);
+        break;
+      }
+      if (!c)
+        err(2);
+      if (sym < 256)
+        buf[bt++] = sym;
+      else if (sym == 256) {
+        lpos = pos, lm = null;
+        break;
+      } else {
+        var add = sym - 254;
+        if (sym > 264) {
+          var i = sym - 257, b = fleb[i];
+          add = bits(dat, pos, (1 << b) - 1) + fl[i];
+          pos += b;
+        }
+        var d = dm[bits16(dat, pos) & dms], dsym = d >> 4;
+        if (!d)
+          err(3);
+        pos += d & 15;
+        var dt = fd[dsym];
+        if (dsym > 3) {
+          var b = fdeb[dsym];
+          dt += bits16(dat, pos) & (1 << b) - 1, pos += b;
+        }
+        if (pos > tbts) {
+          if (noSt)
+            err(0);
+          break;
+        }
+        if (resize)
+          cbuf(bt + 131072);
+        var end = bt + add;
+        if (bt < dt) {
+          var shift = dl - dt, dend = Math.min(dt, end);
+          if (shift + bt < 0)
+            err(3);
+          for (; bt < dend; ++bt)
+            buf[bt] = dict[shift + bt];
+        }
+        for (; bt < end; ++bt)
+          buf[bt] = buf[bt - dt];
+      }
+    }
+    st.l = lm, st.p = lpos, st.b = bt, st.f = final;
+    if (lm)
+      final = 1, st.m = lbt, st.d = dm, st.n = dbt;
+  } while (!final);
+  return bt != buf.length && noBuf ? slc(buf, 0, bt) : buf.subarray(0, bt);
+};
+var wbits = function(d, p, v) {
+  v <<= p & 7;
+  var o = p / 8 | 0;
+  d[o] |= v;
+  d[o + 1] |= v >> 8;
+};
+var wbits16 = function(d, p, v) {
+  v <<= p & 7;
+  var o = p / 8 | 0;
+  d[o] |= v;
+  d[o + 1] |= v >> 8;
+  d[o + 2] |= v >> 16;
+};
+var hTree = function(d, mb) {
+  var t = [];
+  for (var i = 0; i < d.length; ++i) {
+    if (d[i])
+      t.push({ s: i, f: d[i] });
+  }
+  var s = t.length;
+  var t2 = t.slice();
+  if (!s)
+    return { t: et, l: 0 };
+  if (s == 1) {
+    var v = new u8(t[0].s + 1);
+    v[t[0].s] = 1;
+    return { t: v, l: 1 };
+  }
+  t.sort(function(a, b) {
+    return a.f - b.f;
+  });
+  t.push({ s: -1, f: 25001 });
+  var l = t[0], r = t[1], i0 = 0, i1 = 1, i2 = 2;
+  t[0] = { s: -1, f: l.f + r.f, l, r };
+  while (i1 != s - 1) {
+    l = t[t[i0].f < t[i2].f ? i0++ : i2++];
+    r = t[i0 != i1 && t[i0].f < t[i2].f ? i0++ : i2++];
+    t[i1++] = { s: -1, f: l.f + r.f, l, r };
+  }
+  var maxSym = t2[0].s;
+  for (var i = 1; i < s; ++i) {
+    if (t2[i].s > maxSym)
+      maxSym = t2[i].s;
+  }
+  var tr = new u16(maxSym + 1);
+  var mbt = ln(t[i1 - 1], tr, 0);
+  if (mbt > mb) {
+    var i = 0, dt = 0;
+    var lft = mbt - mb, cst = 1 << lft;
+    t2.sort(function(a, b) {
+      return tr[b.s] - tr[a.s] || a.f - b.f;
+    });
+    for (; i < s; ++i) {
+      var i2_1 = t2[i].s;
+      if (tr[i2_1] > mb) {
+        dt += cst - (1 << mbt - tr[i2_1]);
+        tr[i2_1] = mb;
+      } else
+        break;
+    }
+    dt >>= lft;
+    while (dt > 0) {
+      var i2_2 = t2[i].s;
+      if (tr[i2_2] < mb)
+        dt -= 1 << mb - tr[i2_2]++ - 1;
+      else
+        ++i;
+    }
+    for (; i >= 0 && dt; --i) {
+      var i2_3 = t2[i].s;
+      if (tr[i2_3] == mb) {
+        --tr[i2_3];
+        ++dt;
+      }
+    }
+    mbt = mb;
+  }
+  return { t: new u8(tr), l: mbt };
+};
+var ln = function(n, l, d) {
+  return n.s == -1 ? Math.max(ln(n.l, l, d + 1), ln(n.r, l, d + 1)) : l[n.s] = d;
+};
+var lc = function(c) {
+  var s = c.length;
+  while (s && !c[--s])
+    ;
+  var cl = new u16(++s);
+  var cli = 0, cln = c[0], cls = 1;
+  var w = function(v) {
+    cl[cli++] = v;
+  };
+  for (var i = 1; i <= s; ++i) {
+    if (c[i] == cln && i != s)
+      ++cls;
+    else {
+      if (!cln && cls > 2) {
+        for (; cls > 138; cls -= 138)
+          w(32754);
+        if (cls > 2) {
+          w(cls > 10 ? cls - 11 << 5 | 28690 : cls - 3 << 5 | 12305);
+          cls = 0;
+        }
+      } else if (cls > 3) {
+        w(cln), --cls;
+        for (; cls > 6; cls -= 6)
+          w(8304);
+        if (cls > 2)
+          w(cls - 3 << 5 | 8208), cls = 0;
+      }
+      while (cls--)
+        w(cln);
+      cls = 1;
+      cln = c[i];
+    }
+  }
+  return { c: cl.subarray(0, cli), n: s };
+};
+var clen = function(cf, cl) {
+  var l = 0;
+  for (var i = 0; i < cl.length; ++i)
+    l += cf[i] * cl[i];
+  return l;
+};
+var wfblk = function(out, pos, dat) {
+  var s = dat.length;
+  var o = shft(pos + 2);
+  out[o] = s & 255;
+  out[o + 1] = s >> 8;
+  out[o + 2] = out[o] ^ 255;
+  out[o + 3] = out[o + 1] ^ 255;
+  for (var i = 0; i < s; ++i)
+    out[o + i + 4] = dat[i];
+  return (o + 4 + s) * 8;
+};
+var wblk = function(dat, out, final, syms, lf, df, eb, li, bs, bl, p) {
+  wbits(out, p++, final);
+  ++lf[256];
+  var _a2 = hTree(lf, 15), dlt = _a2.t, mlb = _a2.l;
+  var _b2 = hTree(df, 15), ddt = _b2.t, mdb = _b2.l;
+  var _c = lc(dlt), lclt = _c.c, nlc = _c.n;
+  var _d = lc(ddt), lcdt = _d.c, ndc = _d.n;
+  var lcfreq = new u16(19);
+  for (var i = 0; i < lclt.length; ++i)
+    ++lcfreq[lclt[i] & 31];
+  for (var i = 0; i < lcdt.length; ++i)
+    ++lcfreq[lcdt[i] & 31];
+  var _e = hTree(lcfreq, 7), lct = _e.t, mlcb = _e.l;
+  var nlcc = 19;
+  for (; nlcc > 4 && !lct[clim[nlcc - 1]]; --nlcc)
+    ;
+  var flen = bl + 5 << 3;
+  var ftlen = clen(lf, flt) + clen(df, fdt) + eb;
+  var dtlen = clen(lf, dlt) + clen(df, ddt) + eb + 14 + 3 * nlcc + clen(lcfreq, lct) + 2 * lcfreq[16] + 3 * lcfreq[17] + 7 * lcfreq[18];
+  if (bs >= 0 && flen <= ftlen && flen <= dtlen)
+    return wfblk(out, p, dat.subarray(bs, bs + bl));
+  var lm, ll, dm, dl;
+  wbits(out, p, 1 + (dtlen < ftlen)), p += 2;
+  if (dtlen < ftlen) {
+    lm = hMap(dlt, mlb, 0), ll = dlt, dm = hMap(ddt, mdb, 0), dl = ddt;
+    var llm = hMap(lct, mlcb, 0);
+    wbits(out, p, nlc - 257);
+    wbits(out, p + 5, ndc - 1);
+    wbits(out, p + 10, nlcc - 4);
+    p += 14;
+    for (var i = 0; i < nlcc; ++i)
+      wbits(out, p + 3 * i, lct[clim[i]]);
+    p += 3 * nlcc;
+    var lcts = [lclt, lcdt];
+    for (var it = 0; it < 2; ++it) {
+      var clct = lcts[it];
+      for (var i = 0; i < clct.length; ++i) {
+        var len = clct[i] & 31;
+        wbits(out, p, llm[len]), p += lct[len];
+        if (len > 15)
+          wbits(out, p, clct[i] >> 5 & 127), p += clct[i] >> 12;
+      }
+    }
+  } else {
+    lm = flm, ll = flt, dm = fdm, dl = fdt;
+  }
+  for (var i = 0; i < li; ++i) {
+    var sym = syms[i];
+    if (sym > 255) {
+      var len = sym >> 18 & 31;
+      wbits16(out, p, lm[len + 257]), p += ll[len + 257];
+      if (len > 7)
+        wbits(out, p, sym >> 23 & 31), p += fleb[len];
+      var dst = sym & 31;
+      wbits16(out, p, dm[dst]), p += dl[dst];
+      if (dst > 3)
+        wbits16(out, p, sym >> 5 & 8191), p += fdeb[dst];
+    } else {
+      wbits16(out, p, lm[sym]), p += ll[sym];
+    }
+  }
+  wbits16(out, p, lm[256]);
+  return p + ll[256];
+};
+var deo = /* @__PURE__ */ new i32([65540, 131080, 131088, 131104, 262176, 1048704, 1048832, 2114560, 2117632]);
+var et = /* @__PURE__ */ new u8(0);
+var dflt = function(dat, lvl, plvl, pre, post, st) {
+  var s = st.z || dat.length;
+  var o = new u8(pre + s + 5 * (1 + Math.ceil(s / 7e3)) + post);
+  var w = o.subarray(pre, o.length - post);
+  var lst = st.l;
+  var pos = (st.r || 0) & 7;
+  if (lvl) {
+    if (pos)
+      w[0] = st.r >> 3;
+    var opt = deo[lvl - 1];
+    var n = opt >> 13, c = opt & 8191;
+    var msk_1 = (1 << plvl) - 1;
+    var prev = st.p || new u16(32768), head = st.h || new u16(msk_1 + 1);
+    var bs1_1 = Math.ceil(plvl / 3), bs2_1 = 2 * bs1_1;
+    var hsh = function(i2) {
+      return (dat[i2] ^ dat[i2 + 1] << bs1_1 ^ dat[i2 + 2] << bs2_1) & msk_1;
+    };
+    var syms = new i32(25e3);
+    var lf = new u16(288), df = new u16(32);
+    var lc_1 = 0, eb = 0, i = st.i || 0, li = 0, wi = st.w || 0, bs = 0;
+    for (; i + 2 < s; ++i) {
+      var hv = hsh(i);
+      var imod = i & 32767, pimod = head[hv];
+      prev[imod] = pimod;
+      head[hv] = imod;
+      if (wi <= i) {
+        var rem = s - i;
+        if ((lc_1 > 7e3 || li > 24576) && (rem > 423 || !lst)) {
+          pos = wblk(dat, w, 0, syms, lf, df, eb, li, bs, i - bs, pos);
+          li = lc_1 = eb = 0, bs = i;
+          for (var j = 0; j < 286; ++j)
+            lf[j] = 0;
+          for (var j = 0; j < 30; ++j)
+            df[j] = 0;
+        }
+        var l = 2, d = 0, ch_1 = c, dif = imod - pimod & 32767;
+        if (rem > 2 && hv == hsh(i - dif)) {
+          var maxn = Math.min(n, rem) - 1;
+          var maxd = Math.min(32767, i);
+          var ml = Math.min(258, rem);
+          while (dif <= maxd && --ch_1 && imod != pimod) {
+            if (dat[i + l] == dat[i + l - dif]) {
+              var nl = 0;
+              for (; nl < ml && dat[i + nl] == dat[i + nl - dif]; ++nl)
+                ;
+              if (nl > l) {
+                l = nl, d = dif;
+                if (nl > maxn)
+                  break;
+                var mmd = Math.min(dif, nl - 2);
+                var md = 0;
+                for (var j = 0; j < mmd; ++j) {
+                  var ti = i - dif + j & 32767;
+                  var pti = prev[ti];
+                  var cd = ti - pti & 32767;
+                  if (cd > md)
+                    md = cd, pimod = ti;
+                }
+              }
+            }
+            imod = pimod, pimod = prev[imod];
+            dif += imod - pimod & 32767;
+          }
+        }
+        if (d) {
+          syms[li++] = 268435456 | revfl[l] << 18 | revfd[d];
+          var lin = revfl[l] & 31, din = revfd[d] & 31;
+          eb += fleb[lin] + fdeb[din];
+          ++lf[257 + lin];
+          ++df[din];
+          wi = i + l;
+          ++lc_1;
+        } else {
+          syms[li++] = dat[i];
+          ++lf[dat[i]];
+        }
+      }
+    }
+    for (i = Math.max(i, wi); i < s; ++i) {
+      syms[li++] = dat[i];
+      ++lf[dat[i]];
+    }
+    pos = wblk(dat, w, lst, syms, lf, df, eb, li, bs, i - bs, pos);
+    if (!lst) {
+      st.r = pos & 7 | w[pos / 8 | 0] << 3;
+      pos -= 7;
+      st.h = head, st.p = prev, st.i = i, st.w = wi;
+    }
+  } else {
+    for (var i = st.w || 0; i < s + lst; i += 65535) {
+      var e = i + 65535;
+      if (e >= s) {
+        w[pos / 8 | 0] = lst;
+        e = s;
+      }
+      pos = wfblk(w, pos + 1, dat.subarray(i, e));
+    }
+    st.i = s;
+  }
+  return slc(o, 0, pre + shft(pos) + post);
+};
+var adler = function() {
+  var a = 1, b = 0;
+  return {
+    p: function(d) {
+      var n = a, m = b;
+      var l = d.length | 0;
+      for (var i = 0; i != l; ) {
+        var e = Math.min(i + 2655, l);
+        for (; i < e; ++i)
+          m += n += d[i];
+        n = (n & 65535) + 15 * (n >> 16), m = (m & 65535) + 15 * (m >> 16);
+      }
+      a = n, b = m;
+    },
+    d: function() {
+      a %= 65521, b %= 65521;
+      return (a & 255) << 24 | (a & 65280) << 8 | (b & 255) << 8 | b >> 8;
+    }
+  };
+};
+var dopt = function(dat, opt, pre, post, st) {
+  if (!st) {
+    st = { l: 1 };
+    if (opt.dictionary) {
+      var dict = opt.dictionary.subarray(-32768);
+      var newDat = new u8(dict.length + dat.length);
+      newDat.set(dict);
+      newDat.set(dat, dict.length);
+      dat = newDat;
+      st.w = dict.length;
+    }
+  }
+  return dflt(dat, opt.level == null ? 6 : opt.level, opt.mem == null ? st.l ? Math.ceil(Math.max(8, Math.min(13, Math.log(dat.length))) * 1.5) : 20 : 12 + opt.mem, pre, post, st);
+};
+var wbytes = function(d, b, v) {
+  for (; v; ++b)
+    d[b] = v, v >>>= 8;
+};
+var zlh = function(c, o) {
+  var lv = o.level, fl2 = lv == 0 ? 0 : lv < 6 ? 1 : lv == 9 ? 3 : 2;
+  c[0] = 120, c[1] = fl2 << 6 | (o.dictionary && 32);
+  c[1] |= 31 - (c[0] << 8 | c[1]) % 31;
+  if (o.dictionary) {
+    var h = adler();
+    h.p(o.dictionary);
+    wbytes(c, 2, h.d());
+  }
+};
+var zls = function(d, dict) {
+  if ((d[0] & 15) != 8 || d[0] >> 4 > 7 || (d[0] << 8 | d[1]) % 31)
+    err(6, "invalid zlib data");
+  if ((d[1] >> 5 & 1) == +!dict)
+    err(6, "invalid zlib data: " + (d[1] & 32 ? "need" : "unexpected") + " dictionary");
+  return (d[1] >> 3 & 4) + 2;
+};
+function zlibSync(data, opts) {
+  if (!opts)
+    opts = {};
+  var a = adler();
+  a.p(data);
+  var d = dopt(data, opts, opts.dictionary ? 6 : 2, 4);
+  return zlh(d, opts), wbytes(d, d.length - 4, a.d()), d;
+}
+function unzlibSync(data, opts) {
+  return inflt(data.subarray(zls(data, opts && opts.dictionary), -4), { i: 2 }, opts && opts.out, opts && opts.dictionary);
+}
+var te = typeof TextEncoder != "undefined" && /* @__PURE__ */ new TextEncoder();
+var td = typeof TextDecoder != "undefined" && /* @__PURE__ */ new TextDecoder();
+var tds = 0;
+try {
+  td.decode(et, { stream: true });
+  tds = 1;
+} catch (e) {
+}
+function strToU8(str, latin1) {
+  if (latin1) {
+    var ar_1 = new u8(str.length);
+    for (var i = 0; i < str.length; ++i)
+      ar_1[i] = str.charCodeAt(i);
+    return ar_1;
+  }
+  if (te)
+    return te.encode(str);
+  var l = str.length;
+  var ar = new u8(str.length + (str.length >> 1));
+  var ai = 0;
+  var w = function(v) {
+    ar[ai++] = v;
+  };
+  for (var i = 0; i < l; ++i) {
+    if (ai + 5 > ar.length) {
+      var n = new u8(ai + 8 + (l - i << 1));
+      n.set(ar);
+      ar = n;
+    }
+    var c = str.charCodeAt(i);
+    if (c < 128 || latin1)
+      w(c);
+    else if (c < 2048)
+      w(192 | c >> 6), w(128 | c & 63);
+    else if (c > 55295 && c < 57344)
+      c = 65536 + (c & 1023 << 10) | str.charCodeAt(++i) & 1023, w(240 | c >> 18), w(128 | c >> 12 & 63), w(128 | c >> 6 & 63), w(128 | c & 63);
+    else
+      w(224 | c >> 12), w(128 | c >> 6 & 63), w(128 | c & 63);
+  }
+  return slc(ar, 0, ai);
+}
+
+// ../src/core/workflows.ts
+var MAX_WORKFLOW_BYTES = 2 * 1024 * 1024;
+var forbidden = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+function comboOptions(schema) {
+  const values = Array.isArray(schema?.[0]) ? schema[0] : schema?.[0] === "COMBO" ? schema[1]?.options : void 0;
+  return Array.isArray(values) ? values.filter((item) => typeof item === "string") : void 0;
+}
+function checkTree(value, depth = 0) {
+  if (depth > 32)
+    throw new AppError(
+      "WORKFLOW_DEPTH",
+      "JSON \u5D4C\u5957\u8FC7\u6DF1\uFF0C\u8BF7\u5BFC\u51FA\u6807\u51C6 ComfyUI API JSON\u3002"
+    );
+  if (value && typeof value === "object") {
+    for (const [key, item] of Object.entries(value)) {
+      if (forbidden.has(key))
+        throw new AppError("WORKFLOW_KEY", "JSON \u5305\u542B\u4E0D\u5141\u8BB8\u7684\u5B57\u6BB5\u540D\u79F0\u3002");
+      if (/^(api[_-]?key|authorization|password|access[_-]?token|secret)$/i.test(
+        key
+      ) && item)
+        throw new AppError(
+          "WORKFLOW_CREDENTIAL",
+          "\u5DE5\u4F5C\u6D41\u4E2D\u5305\u542B\u51ED\u636E\u5B57\u6BB5\u3002\u8BF7\u79FB\u9664 Key \u7B49\u654F\u611F\u4FE1\u606F\uFF0C\u6539\u5728\u7EDF\u4E00 API \u4E2D\u5FC3\u914D\u7F6E\u3002"
+        );
+      checkTree(item, depth + 1);
+    }
+  }
+}
+function isRecord(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+function parseWorkflowJson(text) {
+  if (text.length > MAX_WORKFLOW_BYTES || strToU8(text).byteLength > MAX_WORKFLOW_BYTES)
+    throw new AppError("WORKFLOW_SIZE", "\u5DE5\u4F5C\u6D41\u6587\u4EF6\u4E0D\u80FD\u8D85\u8FC7 2 MB\u3002");
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new AppError("WORKFLOW_JSON", "\u65E0\u6CD5\u89E3\u6790 JSON\uFF0C\u8BF7\u68C0\u67E5\u6587\u4EF6\u683C\u5F0F\u3002");
+  }
+  checkTree(value);
+  return value;
+}
+function parseWorkflow(text) {
+  const value = parseWorkflowJson(text);
+  if (!isRecord(value))
+    throw new AppError("WORKFLOW_FORMAT", "\u9700\u8981 ComfyUI API \u683C\u5F0F JSON \u5BF9\u8C61\u3002");
+  if (Array.isArray(value.nodes) || Array.isArray(value.links))
+    throw new AppError(
+      "WORKFLOW_UI_FORMAT",
+      "\u8FD9\u662F\u8282\u70B9\u753B\u5E03\u683C\u5F0F\u3002\u8BF7\u5728 ComfyUI \u5F00\u542F\u5F00\u53D1\u8005\u9009\u9879\uFF0C\u4F7F\u7528\u300C\u5BFC\u51FA API \u683C\u5F0F\u300D\u540E\u91CD\u65B0\u5BFC\u5165\u3002"
+    );
+  if ("prompt" in value && isRecord(value.prompt))
+    throw new AppError(
+      "WORKFLOW_WRAPPER",
+      "\u8BF7\u5BFC\u5165\u5DE5\u4F5C\u6D41\u672C\u8EAB\uFF0C\u4E0D\u8981\u5BFC\u5165\u5305\u542B prompt \u5B57\u6BB5\u7684 HTTP \u8BF7\u6C42\u5C01\u88C5\u3002"
+    );
+  const entries = Object.entries(value);
+  if (!entries.length || entries.length > 2e3)
+    throw new AppError("WORKFLOW_COUNT", "\u5DE5\u4F5C\u6D41\u9700\u8981\u5305\u542B 1\u20132000 \u4E2A\u8282\u70B9\u3002");
+  for (const [id, node] of entries) {
+    if (!/^[a-zA-Z0-9_.:-]{1,1000}$/.test(id) || !isRecord(node) || typeof node.class_type !== "string" || !node.class_type.trim() || !isRecord(node.inputs)) {
+      throw new AppError(
+        "WORKFLOW_NODE",
+        "\u90E8\u5206\u8282\u70B9\u7F3A\u5C11\u6709\u6548\u7684 class_type / inputs\uFF0C\u65E0\u6CD5\u4F5C\u4E3A API \u5DE5\u4F5C\u6D41\u5BFC\u5165\u3002"
+      );
+    }
+  }
+  return value;
+}
+function validateWorkflow(workflow, catalog, validationOptions) {
+  const errors = [], warnings = [], missingNodes = [], outputs = [];
+  for (const [id, node] of Object.entries(workflow)) {
+    const def = catalog?.[node.class_type];
+    if (catalog && !def) missingNodes.push(node.class_type);
+    if (def?.output_node || !catalog && ["SaveImage", "PreviewImage"].includes(node.class_type))
+      outputs.push(id);
+    for (const [field, value] of Object.entries(node.inputs)) {
+      if (Array.isArray(value) && value.length === 2 && typeof value[0] === "string" && Number.isInteger(value[1])) {
+        if (!workflow[value[0]])
+          errors.push(
+            `\u8282\u70B9 ${id} \u7684 ${field} \u5F15\u7528\u4E86\u4E0D\u5B58\u5728\u7684\u8282\u70B9 ${value[0]}\u3002`
+          );
+        else if (catalog?.[workflow[value[0]].class_type]?.output && (value[1] < 0 || value[1] >= catalog[workflow[value[0]].class_type].output.length))
+          errors.push(`\u8282\u70B9 ${id} \u7684 ${field} \u5F15\u7528\u4E86\u65E0\u6548\u7684\u8F93\u51FA\u5E8F\u53F7\u3002`);
+        continue;
+      }
+      if (["LoadImage", "LoadImageMask"].includes(node.class_type) && field === "image" && value !== "")
+        continue;
+      const schema = def?.input?.required?.[field] ?? def?.input?.optional?.[field];
+      if (["LoadImage", "LoadImageMask"].includes(node.class_type) && field === "image" && value === "") {
+        if (node.class_type === "LoadImage" && validationOptions?.deferredImageNodes?.has(id))
+          continue;
+        errors.push(`\u8282\u70B9 ${id} \u5C1A\u672A\u9009\u62E9\u8F93\u5165\u56FE\u7247\u3002`);
+        continue;
+      }
+      const options = comboOptions(schema);
+      if (options?.length && !options.includes(String(value)))
+        errors.push(
+          `\u8282\u70B9 ${id} \u7684 ${field} \u5F53\u524D\u503C\u4E0D\u5728\u670D\u52A1\u53EF\u7528\u5217\u8868\u5185\uFF0C\u8BF7\u68C0\u67E5\u6A21\u578B\u6216\u9009\u9879\u3002`
+        );
+    }
+    for (const [field, schema] of Object.entries(def?.input?.required ?? {}))
+      if (!(field in node.inputs) && !(field === "image" && node.class_type === "LoadImage" && validationOptions?.deferredImageNodes?.has(id)) && !Object.keys(node.inputs).some(
+        (name) => name.startsWith(`${field}.`)
+      ) && !(schema[0] === "COMFY_AUTOGROW_V3" && schema[1]?.template?.min === 0))
+        errors.push(`\u8282\u70B9 ${id} \u7F3A\u5C11\u5FC5\u586B\u8F93\u5165 ${field}\u3002`);
+  }
+  if (!catalog)
+    warnings.push(
+      "\u5C1A\u672A\u8FDE\u63A5 ComfyUI\uFF1A\u53EA\u5B8C\u6210\u7ED3\u6784\u68C0\u67E5\uFF0C\u8282\u70B9\u4F9D\u8D56\u3001\u6A21\u578B\u4E0E\u8F93\u51FA\u80FD\u529B\u672A\u6838\u9A8C\u3002"
+    );
+  if (catalog && !outputs.length)
+    errors.push(
+      "\u672A\u68C0\u6D4B\u5230\u8F93\u51FA\u8282\u70B9\uFF0C\u8BF7\u5728 ComfyUI \u4E2D\u6DFB\u52A0 SaveImage / \u53EF\u7528\u8F93\u51FA\u8282\u70B9\u3002"
+    );
+  if (missingNodes.length)
+    errors.push(
+      `\u7F3A\u5C11\u8282\u70B9\u7C7B\u578B\uFF1A${[...new Set(missingNodes)].join("\u3001")}\u3002\u8BF7\u81EA\u884C\u6838\u5B9E\u4F9D\u8D56\uFF0C\u4E0D\u4F1A\u81EA\u52A8\u5B89\u88C5\u3002`
+    );
+  if (Object.values(workflow).some((n) => /sdppp|sd-ppp/i.test(n.class_type)))
+    warnings.push(
+      "\u6B64\u5DE5\u4F5C\u6D41\u5F15\u7528 SDPPP \u8282\u70B9\uFF0C\u5C1A\u672A\u9002\u914D Comfdex \u7684 Photoshop \u8F93\u5165\uFF1B\u8BF7\u6539\u7528 LoadImage / SaveImage\u3002"
+    );
+  return {
+    valid: !errors.length,
+    errors,
+    warnings,
+    missingNodes: [...new Set(missingNodes)],
+    outputs
+  };
+}
+
+// ../src/services/deepseek.ts
+var DEEPSEEK_BASE_URL = "https://api.deepseek.com";
+function defaultDeepSeekService() {
+  return {
+    id: "deepseek-default",
+    name: "DeepSeek",
+    baseUrl: DEEPSEEK_BASE_URL,
+    protocol: "openai-compatible",
+    models: []
+  };
+}
+
+// ../src/core/prompt-chat.ts
+var chatImageName = /^comfdex-chat-[0-9a-f-]{36}\.png$/i;
+var CHAT_CACHE_FILE = "comfdex-chat-v1.json";
+var MAX_SKILL_BYTES = 512 * 1024;
+function parsePromptSkill(raw, filename2 = "SKILL.md", id = createUuid()) {
+  raw = raw.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").trim();
+  if (!raw || raw.length > 1e5)
+    throw new AppError(
+      "SKILL_CONTENT",
+      "SKILL \u5185\u5BB9\u4E0D\u80FD\u4E3A\u7A7A\uFF0C\u4E14\u6700\u591A 100,000 \u5B57\u3002"
+    );
+  let content = raw, name = "", description = "";
+  if (/\.json$/i.test(filename2)) {
+    let value;
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      throw new AppError("SKILL_JSON", "\u6A21\u677F JSON \u683C\u5F0F\u6709\u8BEF\u3002");
+    }
+    content = value.content ?? value.text ?? value.prompt;
+    if (typeof content !== "string" || !content.trim())
+      throw new AppError(
+        "SKILL_JSON",
+        "\u6A21\u677F JSON \u9700\u8981\u5305\u542B content\u3001text \u6216 prompt \u6587\u672C\u3002"
+      );
+    name = typeof value.name === "string" ? value.name : "";
+    description = typeof value.description === "string" ? value.description : "";
+  } else {
+    const front = raw.match(/^---\s*\n([\s\S]*?)\n---\s*(?:\n|$)/);
+    if (front) {
+      const field = (key) => (front[1].match(new RegExp(`^${key}:\\s*(.+)$`, "m"))?.[1] ?? "").replace(/^["']|["']$/g, "").trim();
+      name = field("name");
+      description = field("description");
+      content = raw.slice(front[0].length).trim();
+    }
+    name = content.match(/^#\s+(.+)$/m)?.[1]?.trim() || name;
+  }
+  if (!content.trim()) throw new AppError("SKILL_CONTENT", "SKILL \u7F3A\u5C11\u6B63\u6587\u3002");
+  return {
+    id,
+    name: (name || filename2.split(/[\\/]/).pop()?.replace(/\.(md|txt|json)$/i, "") || "\u81EA\u5B9A\u4E49 SKILL").slice(0, 80),
+    description: description.slice(0, 500),
+    content: content.trim(),
+    raw
+  };
+}
+function restorePromptSkills(value) {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, 100).flatMap((item) => {
+    if (!item || typeof item.id !== "string" || typeof item.name !== "string" || typeof item.content !== "string")
+      return [];
+    try {
+      const skill = parsePromptSkill(
+        item.content,
+        "SKILL.md",
+        item.id.slice(0, 100)
+      );
+      return [
+        {
+          ...skill,
+          name: item.name.slice(0, 80),
+          description: String(item.description ?? "").slice(0, 500),
+          raw: typeof item.raw === "string" && item.raw.length <= 1e5 ? item.raw : item.content
+        }
+      ];
+    } catch {
+      return [];
+    }
+  });
+}
+function emptyChatCache(cacheId = createUuid()) {
+  return { schemaVersion: 1, cacheId, activeId: "", conversations: [] };
+}
+function validateChatCache(value) {
+  const data = value;
+  const fail = () => {
+    throw new AppError("CHAT_DATA", "\u5BF9\u8BDD\u7F13\u5B58\u683C\u5F0F\u6216\u5927\u5C0F\u4E0D\u6B63\u786E\uFF0C\u539F\u6587\u4EF6\u672A\u8986\u76D6\u3002");
+  };
+  const text = (v, limit) => typeof v === "string" && v.length <= limit;
+  const images = (v) => Array.isArray(v) && v.length <= 4 && v.every(
+    (i) => i && chatImageName.test(i.name) && text(i.label, 160) && Number.isSafeInteger(i.width) && i.width > 0 && i.width <= 2048 && Number.isSafeInteger(i.height) && i.height > 0 && i.height <= 2048
+  );
+  if (!data || data.schemaVersion !== 1 || !text(data.cacheId, 100) || !text(data.activeId, 100) || !Array.isArray(data.conversations) || data.conversations.length > 100)
+    return fail();
+  const ids = /* @__PURE__ */ new Set();
+  for (const c of data.conversations) {
+    if (!c || !text(c.id, 100) || !c.id || ids.has(c.id) || !text(c.title, 100) || !text(c.modelKey, 400) || !text(c.skillId, 100) || !text(c.draft, 2e4) || !Number.isFinite(c.updatedAt) || !images(c.images) || !Array.isArray(c.messages) || c.messages.length > 300)
+      return fail();
+    ids.add(c.id);
+    if (c.messages.some(
+      (m) => !m || !text(m.id, 100) || !["user", "assistant"].includes(m.role) || !text(m.text, 2e4) || !images(m.images)
+    ))
+      return fail();
+  }
+  if (JSON.stringify(data).length > 8 * 1024 * 1024) return fail();
+  const copyImage = (i) => ({
+    name: i.name,
+    label: i.label,
+    width: i.width,
+    height: i.height
+  });
+  return {
+    schemaVersion: 1,
+    cacheId: data.cacheId,
+    activeId: ids.has(data.activeId) ? data.activeId : data.conversations[0]?.id ?? "",
+    conversations: data.conversations.map((c) => ({
+      id: c.id,
+      title: c.title,
+      modelKey: c.modelKey,
+      skillId: c.skillId,
+      draft: c.draft,
+      images: c.images.map(copyImage),
+      updatedAt: c.updatedAt,
+      messages: c.messages.map((m) => ({
+        id: m.id,
+        role: m.role,
+        text: m.text,
+        images: m.images.map(copyImage)
+      }))
+    }))
+  };
+}
+
+// ../src/core/natural-color.ts
+var DEFAULT_NATURAL_COLOR_SETTINGS = {
+  mode: "precisionCurves",
+  colorStrength: 100,
+  toneStrength: 100,
+  atmosphere: 0,
+  selectAdjustment: false
+};
+function normalizeNaturalColorSettings(value) {
+  const raw = value && typeof value === "object" ? value : {};
+  const percent = (key) => typeof raw[key] === "number" && Number.isFinite(raw[key]) ? Math.round(Math.max(0, Math.min(100, raw[key]))) : DEFAULT_NATURAL_COLOR_SETTINGS[key];
+  return {
+    mode: raw.mode === "actionLayers" ? "actionLayers" : "precisionCurves",
+    colorStrength: percent("colorStrength"),
+    toneStrength: percent("toneStrength"),
+    atmosphere: percent("atmosphere"),
+    selectAdjustment: raw.selectAdjustment === true
+  };
+}
+function naturalColorMessage(result) {
+  if (result?.status === "off") return "\u81EA\u7136\u6821\u8272\u5DF2\u5173\u95ED\u3002";
+  if (result?.status === "applied") return "\u5DF2\u5B8C\u6210\u81EA\u7136\u6821\u8272\u3002";
+  if (result?.status === "skipped")
+    return `\u672A\u6821\u8272\uFF1A${result.reason}\u3002`;
+  return "";
+}
+function naturalColorSummary(results = []) {
+  if (results.length === 1) return naturalColorMessage(results[0]);
+  const applied = results.filter(
+    (result) => result.status === "applied"
+  ).length;
+  const skipped = results.filter((result) => result.status === "skipped");
+  const off = results.filter((result) => result.status === "off").length;
+  return [
+    applied ? `${applied} \u5F20\u5DF2\u5B8C\u6210\u81EA\u7136\u6821\u8272\u3002` : "",
+    skipped.length ? `${skipped.length} \u5F20\u672A\u6821\u8272\u3002` : "",
+    off ? `${off} \u5F20\u672A\u542F\u7528\u6821\u8272\u3002` : ""
+  ].join("");
+}
+
+// ../src/core/config.ts
+var DEFAULT_CONFIG = {
+  schemaVersion: 1,
+  comfyUrl: "http://localhost:8188",
+  localOnly: true,
+  theme: "ps-blue",
+  grsDefaultAdded: true,
+  grsImageCatalogVersion: 1,
+  repairGrid: true,
+  completionSound: true,
+  naturalColor: true,
+  naturalColorSettings: { ...DEFAULT_NATURAL_COLOR_SETTINGS }
+};
+var defaultState = () => ({
+  schemaVersion: 1,
+  config: {
+    ...DEFAULT_CONFIG,
+    naturalColorSettings: { ...DEFAULT_NATURAL_COLOR_SETTINGS }
+  },
+  presets: [],
+  favorites: [],
+  promptSkills: [],
+  apiServices: [defaultDeepSeekService(), defaultGrsService()],
+  basicWorkflows: {}
+});
+function normalizeComfyUrl(value) {
+  let url;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    throw new AppError(
+      "URL_INVALID",
+      "\u8BF7\u8F93\u5165\u5B8C\u6574\u7684 ComfyUI \u5730\u5740\uFF0C\u4F8B\u5982 http://localhost:8188\u3002"
+    );
+  }
+  if (url.protocol !== "http:" || url.username || url.password || url.search || url.hash || !["", "/"].includes(url.pathname)) {
+    throw new AppError(
+      "URL_INVALID",
+      "\u5730\u5740\u53EA\u5305\u542B\u534F\u8BAE\u3001\u4E3B\u673A\u548C\u7AEF\u53E3\uFF0C\u8BF7\u79FB\u9664\u8DEF\u5F84\u3001\u5BC6\u7801\u53CA\u67E5\u8BE2\u53C2\u6570\u3002"
+    );
+  }
+  if (!["127.0.0.1", "localhost"].includes(url.hostname) || !["8188", "8189"].includes(url.port)) {
+    throw new AppError(
+      "URL_PERMISSION",
+      "\u672C\u9996\u7248\u4EC5\u652F\u6301\u672C\u673A 8188 / 8189 \u7AEF\u53E3\uFF1B\u5176\u4ED6\u670D\u52A1\u5668\u5C06\u5728\u540E\u7EED\u7248\u672C\u63A5\u5165\u3002"
+    );
+  }
+  return `http://localhost:${url.port}`;
+}
+function restoreState(value) {
+  if (!value || typeof value !== "object") return defaultState();
+  const data = value;
+  if (data.schemaVersion !== 1)
+    throw new AppError(
+      "STORAGE_VERSION",
+      "\u914D\u7F6E\u6765\u81EA\u5176\u4ED6\u7248\u672C\uFF1B\u4E3A\u4FDD\u62A4\u539F\u6570\u636E\uFF0C\u5DF2\u505C\u6B62\u8BFB\u53D6\uFF0C\u8BF7\u4FDD\u7559\u5907\u4EFD\u540E\u5347\u7EA7\u3002"
+    );
+  const state = defaultState();
+  if (data.config)
+    state.config = {
+      ...DEFAULT_CONFIG,
+      comfyUrl: normalizeComfyUrl(data.config.comfyUrl),
+      localOnly: data.config.localOnly !== false,
+      grsDefaultAdded: true,
+      grsImageCatalogVersion: 1,
+      repairGrid: true,
+      completionSound: data.config.completionSound !== false,
+      naturalColor: data.config.naturalColor !== false,
+      naturalColorSettings: normalizeNaturalColorSettings(
+        data.config.naturalColorSettings
+      ),
+      ...typeof data.config.cloudModelKey === "string" && data.config.cloudModelKey.length <= 400 ? { cloudModelKey: data.config.cloudModelKey } : {},
+      theme: ["codex", "claude", "harness", "ps-blue"].includes(
+        data.config.theme
+      ) ? data.config.theme : "ps-blue"
+    };
+  if (Array.isArray(data.presets))
+    state.presets = data.presets.filter(
+      (p) => p?.schemaVersion === 1 && typeof p.id === "string" && typeof p.name === "string" && p.workflow && Array.isArray(p.bindings) && Array.isArray(p.outputs)
+    ).slice(0, 100);
+  if (Array.isArray(data.favorites))
+    state.favorites = data.favorites.filter(
+      (p) => typeof p?.id === "string" && typeof p.name === "string" && typeof p.text === "string"
+    ).slice(0, 100);
+  if (Array.isArray(data.apiServices))
+    state.apiServices = data.apiServices.slice(0, 31).map(validateApiService);
+  state.promptSkills = restorePromptSkills(data.promptSkills);
+  if (data.config?.grsDefaultAdded !== true && !state.apiServices.some((service) => service.protocol === "grsai"))
+    state.apiServices.push(defaultGrsService());
+  if (data.config?.grsImageCatalogVersion !== 1) {
+    state.apiServices = state.apiServices.map(
+      (service) => service.protocol !== "grsai" ? service : {
+        ...service,
+        models: [
+          ...service.models.map(
+            (model) => grsGptModels.some((entry) => entry.id === model.id) ? {
+              ...model,
+              capabilities: [
+                .../* @__PURE__ */ new Set([
+                  ...model.capabilities,
+                  "image-generate"
+                ])
+              ]
+            } : model
+          ),
+          ...grsGptModels.filter(
+            (entry) => !service.models.some((model) => model.id === entry.id)
+          ).slice(0, Math.max(0, 500 - service.models.length)).map((model) => ({
+            ...model,
+            capabilities: [...model.capabilities]
+          }))
+        ]
+      }
+    );
+  }
+  for (const [id, binding] of Object.entries(data.basicWorkflows ?? {})) {
+    if (!["cutout", "outpaint", "remove", "upscale", "image-edit"].includes(id) || typeof binding?.name !== "string" || typeof binding.text !== "string")
+      continue;
+    parseWorkflowJson(binding.text);
+    state.basicWorkflows[id] = {
+      name: binding.name.slice(0, 200),
+      text: binding.text
+    };
+  }
+  return state;
+}
+
+// ../src/services/comfy-client.ts
+var ComfyClient = class {
+  constructor(url, clientId, fetcher = (url2, init) => fetch(url2, init), socketFactory = (url2) => new WebSocket(url2)) {
+    this.clientId = clientId;
+    this.fetcher = fetcher;
+    this.socketFactory = socketFactory;
+    __publicField(this, "baseUrl");
+    __publicField(this, "owned", /* @__PURE__ */ new Set());
+    this.baseUrl = normalizeComfyUrl(url);
+  }
+  async request(path, init = {}, binary2 = false, timeoutMs = 12e3) {
+    const controller = typeof AbortController === "undefined" ? void 0 : new AbortController();
+    let timer;
+    try {
+      const operation = async () => {
+        const response = await this.fetcher(`${this.baseUrl}${path}`, {
+          ...init,
+          signal: controller?.signal,
+          redirect: "error"
+        });
+        if (!response.ok) {
+          const error = new AppError(
+            "COMFY_HTTP",
+            `ComfyUI \u8BF7\u6C42\u5931\u8D25\uFF08HTTP ${response.status}\uFF09\uFF0C\u8BF7\u68C0\u67E5\u670D\u52A1\u548C\u5DE5\u4F5C\u6D41\u3002`,
+            true
+          );
+          error.cause = { status: response.status };
+          throw error;
+        }
+        if (binary2) {
+          const bytes = new Uint8Array(await response.arrayBuffer());
+          if (bytes.length > 100 * 1024 * 1024)
+            throw new AppError("OUTPUT_SIZE", "\u8F93\u51FA\u8D85\u8FC7\u9996\u7248 100 MB \u9650\u5236\u3002");
+          return bytes;
+        }
+        const text = await response.text();
+        if (text.length > 32 * 1024 * 1024)
+          throw new AppError("COMFY_RESPONSE_SIZE", "\u670D\u52A1\u54CD\u5E94\u8D85\u8FC7\u9996\u7248\u9650\u5236\u3002");
+        try {
+          return JSON.parse(text);
+        } catch {
+          throw new AppError(
+            "COMFY_RESPONSE",
+            "\u670D\u52A1\u672A\u8FD4\u56DE\u6709\u6548 JSON\uFF0C\u8BF7\u68C0\u67E5\u5730\u5740\u4E0E\u63A5\u53E3\u6743\u9650\u3002"
+          );
+        }
+      };
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            new AppError(
+              "COMFY_TIMEOUT",
+              "ComfyUI \u670D\u52A1\u54CD\u5E94\u8D85\u65F6\uFF0C\u8BF7\u786E\u8BA4\u5730\u5740\u548C\u670D\u52A1\u72B6\u6001\u3002",
+              true
+            )
+          );
+          controller?.abort();
+        }, timeoutMs);
+      });
+      return await Promise.race([operation(), timeout]);
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      const message = error && typeof error === "object" && "message" in error ? String(error.message) : "";
+      const permissionDenied = /permission denied.*manifest entry not found/i.test(message);
+      const failure = new AppError(
+        permissionDenied ? "COMFY_PERMISSION" : "COMFY_NETWORK",
+        permissionDenied ? "Comfdex \u7684\u672C\u673A\u8FDE\u63A5\u6388\u6743\u672A\u751F\u6548\uFF0C\u8BF7\u53CD\u9988\u6B64\u9519\u8BEF\u53CA\u63D2\u4EF6\u7248\u672C\u4EE5\u4FBF\u4FEE\u590D\u3002" : "Photoshop \u7684\u672C\u673A\u7F51\u7EDC\u8BF7\u6C42\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u8FDE\u63A5\u8BCA\u65AD\uFF1B\u670D\u52A1\u53EF\u80FD\u4ECD\u5728\u8FD0\u884C\u3002",
+        !permissionDenied
+      );
+      failure.cause = error;
+      throw failure;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  async health() {
+    let stats;
+    try {
+      stats = await this.request("/system_stats", {}, false, 4e3);
+    } catch (error) {
+      if (!(error instanceof AppError) || !["COMFY_TIMEOUT", "COMFY_NETWORK"].includes(error.code))
+        throw error;
+      stats = await this.request("/system_stats", {}, false, 4e3);
+    }
+    if (!stats || typeof stats !== "object" || !stats.system || !Array.isArray(stats.devices))
+      throw new AppError(
+        "COMFY_RESPONSE",
+        "\u8BE5\u5730\u5740\u672A\u8FD4\u56DE\u9884\u671F\u7684 ComfyUI \u670D\u52A1\u4FE1\u606F\u3002"
+      );
+    return { ok: true };
+  }
+  async clearImageCache() {
+    return this.request("/comfdex/cache/clear", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "clear-comfdex-images" })
+    });
+  }
+  async authorizeRuntime(token) {
+    if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(token))
+      throw new AppError("RUNTIME_TOKEN", "\u5DE5\u4F5C\u6D41\u73AF\u5883\u6807\u8BC6\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u3002");
+    try {
+      return await this.request("/comfdex/runtime/authorize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token })
+      });
+    } catch (error) {
+      if (error?.cause?.status === 404)
+        throw new AppError(
+          "RUNTIME_EXTENSION",
+          "ComfyUI \u517C\u5BB9\u6269\u5C55\u9700\u8981\u66F4\u65B0\u5E76\u91CD\u542F\u540E\u53F0\uFF0C\u518D\u91CD\u65B0\u8BFB\u53D6\u5DE5\u4F5C\u6D41\u3002"
+        );
+      throw error;
+    }
+  }
+  async listWorkflows() {
+    const files = await this.request(
+      "/userdata?dir=workflows&recurse=true&full_info=true",
+      {},
+      false,
+      4e3
+    );
+    if (!Array.isArray(files))
+      throw new AppError(
+        "WORKFLOW_LIST",
+        "\u670D\u52A1\u672A\u8FD4\u56DE\u5DE5\u4F5C\u6D41\u76EE\u5F55\uFF0C\u8BF7\u68C0\u67E5 ComfyUI \u7528\u6237\u76EE\u5F55\u3002"
+      );
+    return files.filter((file) => safeWorkflowPath(file?.path)).map((file) => ({
+      path: file.path,
+      size: Number(file.size) || 0,
+      modified: Number(file.modified) || 0
+    })).sort((a, b) => a.path.localeCompare(b.path));
+  }
+  async readWorkflow(path) {
+    if (!safeWorkflowPath(path))
+      throw new AppError("WORKFLOW_PATH", "\u8BF7\u9009\u62E9\u5DF2\u4FDD\u5B58\u76EE\u5F55\u4E2D\u7684 JSON \u5DE5\u4F5C\u6D41\u3002");
+    const data = await this.request(
+      `/userdata/${encodeURIComponent(`workflows/${path}`)}`,
+      {},
+      false,
+      4e3
+    );
+    return JSON.stringify(data);
+  }
+  async getNodes() {
+    const nodes = await this.request("/object_info", {}, false, 4e3);
+    if (!nodes || typeof nodes !== "object" || Array.isArray(nodes) || Object.keys(nodes).length === 0)
+      throw new AppError(
+        "COMFY_CAPABILITIES",
+        "\u672A\u83B7\u53D6\u5230\u53EF\u7528\u8282\u70B9\u5217\u8868\uFF1B\u8BF7\u68C0\u67E5 ComfyUI \u63A5\u53E3\u6743\u9650\u3002"
+      );
+    return nodes;
+  }
+  async ping() {
+    await this.health();
+    const nodes = await this.getNodes();
+    return { ok: true, nodes, nodeCount: Object.keys(nodes).length };
+  }
+  async uploadImage(bytes, filename2) {
+    if (!/^[a-zA-Z0-9_-]{1,100}\.png$/.test(filename2))
+      throw new AppError("FILENAME", "\u4E0A\u4F20\u56FE\u7247\u9700\u8981\u5B89\u5168\u7684 PNG \u6587\u4EF6\u540D\u3002");
+    const boundary2 = `comfdex-${this.clientId.replace(/[^a-zA-Z0-9]/g, "").slice(-32)}-${Date.now()}`;
+    const ascii = (text) => Uint8Array.from(text, (character) => character.charCodeAt(0));
+    const header = ascii(
+      `--${boundary2}\r
+Content-Disposition: form-data; name="image"; filename="${filename2}"\r
+Content-Type: image/png\r
+\r
+`
+    );
+    const footer = ascii(
+      `\r
+--${boundary2}\r
+Content-Disposition: form-data; name="type"\r
+\r
+input\r
+--${boundary2}\r
+Content-Disposition: form-data; name="overwrite"\r
+\r
+false\r
+--${boundary2}--\r
+`
+    );
+    const body = new Uint8Array(header.length + bytes.length + footer.length);
+    body.set(header);
+    body.set(bytes, header.length);
+    body.set(footer, header.length + bytes.length);
+    const data = await this.request("/upload/image", {
+      method: "POST",
+      headers: { "Content-Type": `multipart/form-data; boundary=${boundary2}` },
+      body
+    });
+    if (typeof data?.name !== "string" || !safePath(data.name, false) || data.subfolder && !safePath(data.subfolder, true))
+      throw new AppError("UPLOAD_RESPONSE", "\u4E0A\u4F20\u63A5\u53E3\u6CA1\u6709\u8FD4\u56DE\u6709\u6548\u7684\u56FE\u7247\u540D\u79F0\u3002");
+    return data.subfolder ? `${data.subfolder}/${data.name}` : data.name;
+  }
+  async submit(workflow, catalog, requestedId, workflowCanvas) {
+    const parsed = parseWorkflow(JSON.stringify(workflow));
+    const validation = validateWorkflow(parsed, catalog);
+    if (!validation.valid)
+      throw new AppError("WORKFLOW_INVALID", validation.errors[0]);
+    if (requestedId) {
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(
+        requestedId
+      ))
+        throw new AppError("PROMPT_ID", "\u4EFB\u52A1\u6807\u8BC6\u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
+      this.owned.add(requestedId);
+    }
+    const data = await this.request("/prompt", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        prompt: parsed,
+        client_id: this.clientId,
+        ...workflowCanvas ? { extra_data: { extra_pnginfo: { workflow: workflowCanvas } } } : {},
+        ...requestedId ? { prompt_id: requestedId } : {}
+      })
+    });
+    if (typeof data?.prompt_id !== "string" || !data.prompt_id || data.node_errors && Object.keys(data.node_errors).length)
+      throw new AppError(
+        "PROMPT_RESPONSE",
+        "\u5DE5\u4F5C\u6D41\u672A\u88AB\u5B8C\u6574\u63A5\u53D7\uFF0C\u8BF7\u5728 ComfyUI \u4E2D\u68C0\u67E5\u8F93\u5165\u548C\u8282\u70B9\u4F9D\u8D56\u3002"
+      );
+    this.owned.add(data.prompt_id);
+    return { promptId: data.prompt_id };
+  }
+  subscribe(promptId, onEvent, onDisconnect) {
+    this.assertOwned(promptId);
+    const url = new URL(this.baseUrl);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    const socket = this.socketFactory(
+      `${url.origin}/ws?clientId=${encodeURIComponent(this.clientId)}`
+    );
+    socket.onmessage = (event) => {
+      if (typeof event.data !== "string") return;
+      try {
+        const value = JSON.parse(event.data);
+        if (value?.data?.prompt_id !== promptId || ![
+          "execution_start",
+          "executing",
+          "progress",
+          "execution_cached",
+          "execution_success",
+          "execution_error",
+          "execution_interrupted",
+          "comfdex_progress"
+        ].includes(value.type))
+          return;
+        onEvent({
+          type: value.type,
+          promptId,
+          node: value.data.node,
+          value: value.data.value,
+          max: value.data.max,
+          nodes: value.data.nodes,
+          fraction: value.data.fraction,
+          phase: value.data.phase
+        });
+      } catch {
+      }
+    };
+    socket.onclose = () => onDisconnect?.();
+    socket.onerror = () => {
+    };
+    return () => {
+      socket.onclose = null;
+      socket.onmessage = null;
+      socket.close();
+    };
+  }
+  async getWorkflowResult(promptId) {
+    this.assertOwned(promptId);
+    const history = await this.request(
+      `/history/${encodeURIComponent(promptId)}`
+    );
+    const record = history?.[promptId];
+    if (!record) return;
+    if (record.status?.status_str === "error") {
+      const messages = Array.isArray(record.status.messages) ? record.status.messages : [];
+      const failure = [...messages].reverse().find(
+        (entry) => Array.isArray(entry) && entry[0] === "execution_error"
+      )?.[1];
+      const detail = typeof failure?.exception_message === "string" ? readableError({ message: failure.exception_message }) : "\u8BF7\u68C0\u67E5\u5DE5\u4F5C\u6D41\u3001\u6A21\u578B\u548C\u670D\u52A1\u65E5\u5FD7\u3002";
+      throw new AppError(
+        "COMFY_EXECUTION",
+        `ComfyUI \u6267\u884C\u5931\u8D25\uFF1A${detail}`,
+        true
+      );
+    }
+    if (record.status?.completed !== true || record.status?.status_str !== "success")
+      return;
+    return record.outputs ?? {};
+  }
+  async getOutputs(promptId) {
+    const outputs = await this.getWorkflowResult(promptId);
+    if (!outputs) return [];
+    const assets = [];
+    for (const [nodeId, output] of Object.entries(outputs)) {
+      for (const item of output.images ?? []) {
+        const asset = item;
+        if (typeof asset.filename === "string" && /\.(png|webp|jpe?g)$/i.test(asset.filename) && safePath(asset.filename, false) && typeof asset.subfolder === "string" && safePath(asset.subfolder, true) && (asset.type === "output" || asset.type === "temp"))
+          assets.push({
+            filename: asset.filename,
+            subfolder: asset.subfolder,
+            type: asset.type,
+            nodeId
+          });
+      }
+    }
+    if (!assets.length)
+      throw new AppError("OUTPUT_EMPTY", "\u4EFB\u52A1\u5DF2\u5B8C\u6210\uFF0C\u4F46\u6CA1\u6709\u53EF\u7528\u7684\u56FE\u7247\u8F93\u51FA\u3002");
+    return assets;
+  }
+  async interrupt(promptId) {
+    this.assertOwned(promptId);
+    let result;
+    try {
+      result = await this.request(
+        `/api/jobs/${encodeURIComponent(promptId)}/cancel`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}"
+        }
+      );
+    } catch (error) {
+      if (!(error instanceof AppError) || error.code !== "COMFY_HTTP" || ![404, 405].includes(error.cause?.status ?? 0))
+        throw error;
+      result = await this.request(
+        `/comfdex/jobs/${encodeURIComponent(promptId)}/cancel`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ client_id: this.clientId })
+        }
+      );
+    }
+    if (typeof result?.cancelled !== "boolean")
+      throw new AppError("TASK_INTERRUPT", "\u540E\u7AEF\u672A\u786E\u8BA4\u6253\u65AD\uFF0C\u8BF7\u91CD\u8BD5\u3002");
+    return result;
+  }
+  async inputImage(name) {
+    if (!safePath(name, false))
+      throw new AppError("ASSET_INVALID", "\u53C2\u8003\u56FE\u7247\u8DEF\u5F84\u4E0D\u5408\u6CD5\u3002");
+    const parts = name.split("/");
+    const filename2 = parts.pop();
+    return this.request(
+      `/view?filename=${encodeURIComponent(filename2)}&subfolder=${encodeURIComponent(parts.join("/"))}&type=input`,
+      {},
+      true
+    );
+  }
+  async download(asset) {
+    if (!safePath(asset.filename, false) || !safePath(asset.subfolder, true) || !["output", "temp"].includes(asset.type))
+      throw new AppError("ASSET_INVALID", "\u8F93\u51FA\u56FE\u7247\u8DEF\u5F84\u4E0D\u5408\u6CD5\u3002");
+    const query = `filename=${encodeURIComponent(asset.filename)}&subfolder=${encodeURIComponent(asset.subfolder)}&type=${asset.type}`;
+    return this.request(`/view?${query}`, {}, true);
+  }
+  assertOwned(id) {
+    if (!this.owned.has(id))
+      throw new AppError("TASK_OWNERSHIP", "\u53EA\u80FD\u8BFB\u53D6\u672C\u5BA2\u6237\u7AEF\u63D0\u4EA4\u7684\u4EFB\u52A1\u3002");
+  }
+};
+function safePath(value, folder) {
+  return (folder || value.length > 0) && !value.includes("\\") && !value.startsWith("/") && !value.includes(":") && !/[\x00-\x1f]/.test(value) && !value.split("/").some((p) => p === ".." || p === ".") && (folder || !value.includes("/"));
+}
+function safeWorkflowPath(value) {
+  if (typeof value !== "string" || !/\.json$/i.test(value)) return false;
+  try {
+    return safePath(value, true) && safePath(decodeURIComponent(value), true);
+  } catch {
+    return false;
+  }
+}
+
+// ../src/core/image-input.ts
+var defaultImageInput = () => ({
+  kind: "selection",
+  range: "auto",
+  mask: "selection"
+});
+function byteScale(data) {
+  return data instanceof Float32Array ? 255 : data instanceof Uint16Array ? 1 / 257 : 1;
+}
+function to8BitPixels(data) {
+  if (data instanceof Uint8Array) return data;
+  const scale = byteScale(data);
+  return Uint8Array.from(
+    data,
+    (value) => Math.round(Math.max(0, Math.min(255, value * scale)))
+  );
+}
+function captureBounds(document2, options) {
+  const full = { x: 0, y: 0, width: document2.width, height: document2.height };
+  const range = options.range === "auto" ? options.kind === "selection" ? "selection" : options.kind === "layer" ? "layer" : "document" : options.range;
+  const selected = range === "selection" ? document2.selection ?? full : range === "layer" ? document2.activeLayerBounds : full;
+  if (!selected) throw new AppError("PS_LAYER", "\u8BF7\u5148\u9009\u62E9\u6709\u50CF\u7D20\u5185\u5BB9\u7684\u56FE\u5C42\u3002");
+  const left = Math.max(0, Math.floor(selected.x));
+  const top = Math.max(0, Math.floor(selected.y));
+  const right = Math.min(
+    document2.width,
+    Math.ceil(selected.x + selected.width)
+  );
+  const bottom = Math.min(
+    document2.height,
+    Math.ceil(selected.y + selected.height)
+  );
+  if (right <= left || bottom <= top)
+    throw new AppError("PS_BOUNDS", "\u6240\u9009\u8303\u56F4\u4E0E\u753B\u5E03\u6CA1\u6709\u4EA4\u96C6\u3002");
+  return { x: left, y: top, width: right - left, height: bottom - top };
+}
+function placePixels(data, width, height, components, source, target, mask = false, alpha = false) {
+  const channels = mask ? 1 : 4;
+  const result = new Uint8Array(target.width * target.height * channels);
+  if (data.length !== width * height * components || ![1, 2, 3, 4].includes(components))
+    throw new AppError("PS_PIXELS", "Photoshop \u8FD4\u56DE\u7684\u50CF\u7D20\u683C\u5F0F\u4E0D\u5B8C\u6574\u3002");
+  const scale = byteScale(data);
+  const byte = (value) => Math.round(Math.max(0, Math.min(255, value * scale)));
+  for (let y = 0; y < height; y++) {
+    const targetY = source.y - target.y + y;
+    if (targetY < 0 || targetY >= target.height) continue;
+    for (let x = 0; x < width; x++) {
+      const targetX = source.x - target.x + x;
+      if (targetX < 0 || targetX >= target.width) continue;
+      const from = (y * width + x) * components;
+      const to = (targetY * target.width + targetX) * channels;
+      const opacity = components === 4 || components === 2 ? byte(data[from + components - 1]) : 255;
+      if (mask) result[to] = alpha ? opacity : byte(data[from]);
+      else {
+        result[to] = byte(data[from]);
+        result[to + 1] = byte(data[from + (components >= 3 ? 1 : 0)]);
+        result[to + 2] = byte(data[from + (components >= 3 ? 2 : 0)]);
+        result[to + 3] = opacity;
+      }
+    }
+  }
+  return result;
+}
+function crc32(bytes) {
+  const table = new Uint32Array(256);
+  for (let index = 0; index < table.length; index++) {
+    let entry = index;
+    for (let bit = 0; bit < 8; bit++)
+      entry = entry >>> 1 ^ (entry & 1 ? 3988292384 : 0);
+    table[index] = entry;
+  }
+  let crc = 4294967295;
+  for (const byte of bytes) crc = crc >>> 8 ^ table[(crc ^ byte) & 255];
+  return (crc ^ 4294967295) >>> 0;
+}
+function chunk(type, data) {
+  const result = new Uint8Array(data.length + 12);
+  const view2 = new DataView(result.buffer);
+  view2.setUint32(0, data.length);
+  for (let i = 0; i < 4; i++) result[i + 4] = type.charCodeAt(i);
+  result.set(data, 8);
+  view2.setUint32(data.length + 8, crc32(result.subarray(4, data.length + 8)));
+  return result;
+}
+function encodePng(pixels, width, height, components) {
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1 || pixels.length !== width * height * components)
+    throw new AppError("PNG_INPUT", "\u56FE\u7247\u5C3A\u5BF8\u4E0E\u50CF\u7D20\u6570\u636E\u4E0D\u4E00\u81F4\u3002");
+  const stride = width * components;
+  const rows = new Uint8Array((stride + 1) * height);
+  for (let y = 0; y < height; y++)
+    rows.set(
+      pixels.subarray(y * stride, (y + 1) * stride),
+      y * (stride + 1) + 1
+    );
+  const header = new Uint8Array(13);
+  const view2 = new DataView(header.buffer);
+  view2.setUint32(0, width);
+  view2.setUint32(4, height);
+  header[8] = 8;
+  header[9] = components === 4 ? 6 : 0;
+  const blocks = [
+    new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk("IHDR", header),
+    chunk("IDAT", zlibSync(rows, { level: 3 })),
+    chunk("IEND", new Uint8Array())
+  ];
+  const result = new Uint8Array(
+    blocks.reduce((size, block) => size + block.length, 0)
+  );
+  let offset = 0;
+  for (const block of blocks) {
+    result.set(block, offset);
+    offset += block.length;
+  }
+  return result;
+}
+
+// ../src/core/image-reference.ts
+var MAX_REFERENCE_BYTES = 20 * 1024 * 1024;
+function imageMime(bytes) {
+  if (bytes[0] === 137 && bytes[1] === 80 && bytes[2] === 78 && bytes[3] === 71)
+    return "image/png";
+  if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255)
+    return "image/jpeg";
+  if (String.fromCharCode(...bytes.subarray(0, 4)) === "RIFF" && String.fromCharCode(...bytes.subarray(8, 12)) === "WEBP")
+    return "image/webp";
+  throw new AppError("REFERENCE_FORMAT", "\u53C2\u8003\u56FE\u9700\u8981 PNG\u3001JPEG \u6216 WebP \u56FE\u7247\u3002");
+}
+function thumbnail(pixels, width, height) {
+  const scale = Math.min(1, 256 / Math.max(width, height));
+  const w = Math.max(1, Math.round(width * scale)), h = Math.max(1, Math.round(height * scale));
+  const rgba = new Uint8Array(w * h * 4);
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++) {
+      const source = (Math.min(height - 1, Math.floor((y + 0.5) / scale)) * width + Math.min(width - 1, Math.floor((x + 0.5) / scale))) * 4;
+      rgba.set(pixels.subarray(source, source + 4), (y * w + x) * 4);
+    }
+  return `data:image/png;base64,${encodeBase64(encodePng(rgba, w, h, 4))}`;
+}
+
+// ../src/host/images.ts
+function bounds(value) {
+  if (!value) return null;
+  const left = Number(value.left), top = Number(value.top), right = Number(value.right), bottom = Number(value.bottom);
+  return [left, top, right, bottom].every(Number.isFinite) && right > left && bottom > top ? { x: left, y: top, width: right - left, height: bottom - top } : null;
+}
+function inspectDocument(document2, sessionId2) {
+  return {
+    id: document2.id,
+    sessionId: sessionId2,
+    name: document2.title,
+    width: Number(document2.width),
+    height: Number(document2.height),
+    layerIds: Array.from(document2.activeLayers).map(
+      (layer) => layer.id
+    ),
+    selection: bounds(document2.selection?.bounds),
+    activeLayerBounds: bounds(document2.activeLayers[0]?.boundsNoEffects)
+  };
+}
+async function readInput(photoshop2, sessionId2, options) {
+  if (!["selection", "document", "layer"].includes(options?.kind) || !["auto", "selection", "document", "layer"].includes(options?.range) || !["selection", "layer-mask", "layer-alpha", "none"].includes(options?.mask))
+    throw new AppError("PS_INPUT", "\u8BF7\u9009\u62E9\u6709\u6548\u7684\u56FE\u7247\u6765\u6E90\u3001\u56FE\u50CF\u8303\u56F4\u548C\u906E\u7F69\u3002");
+  const capture = async () => {
+    if (!photoshop2.app.documents.length)
+      throw new AppError("PS_DOCUMENT", "\u8BF7\u5148\u6253\u5F00 Photoshop \u6587\u6863\u3002");
+    const document2 = photoshop2.app.activeDocument;
+    const snapshot = inspectDocument(document2, sessionId2);
+    if (options.kind === "layer" && !snapshot.layerIds.length)
+      throw new AppError("PS_LAYER", "\u8BF7\u5148\u9009\u62E9\u56FE\u5C42\u3002");
+    const region = captureBounds(snapshot, options);
+    const sourceBounds = {
+      left: region.x,
+      top: region.y,
+      right: region.x + region.width,
+      bottom: region.y + region.height
+    };
+    const common = { documentID: snapshot.id, sourceBounds };
+    async function read(result, mask2 = false, alpha = false) {
+      const image2 = result.imageData;
+      try {
+        if (!image2)
+          throw new AppError("PS_PIXELS", "\u6240\u9009\u6765\u6E90\u6CA1\u6709\u53EF\u8BFB\u53D6\u7684\u50CF\u7D20\u3002");
+        const data = await image2.getData({ chunky: true, fullRange: true });
+        return placePixels(
+          data,
+          image2.width,
+          image2.height,
+          image2.components,
+          bounds(result.sourceBounds) ?? region,
+          region,
+          mask2,
+          alpha
+        );
+      } finally {
+        image2?.dispose();
+      }
+    }
+    const image = await read(
+      await photoshop2.imaging.getPixels({
+        ...common,
+        ...options.kind === "layer" ? { layerID: snapshot.layerIds[0] } : {},
+        colorSpace: "RGB",
+        colorProfile: "sRGB IEC61966-2.1",
+        // PS 26.x can reject 16 -> 8 conversion (notably ACR documents).
+        // Read native depth and let placePixels normalize the transfer data.
+        componentSize: -1,
+        applyAlpha: false
+      })
+    );
+    let mask;
+    if (options.mask === "selection") {
+      mask = snapshot.selection ? await read(await photoshop2.imaging.getSelection(common), true) : new Uint8Array(region.width * region.height).fill(255);
+    } else if (options.mask === "layer-alpha") {
+      if (!snapshot.layerIds.length)
+        throw new AppError("PS_LAYER", "\u8BF7\u5148\u9009\u62E9\u56FE\u5C42\u3002");
+      mask = await read(
+        await photoshop2.imaging.getPixels({
+          ...common,
+          layerID: snapshot.layerIds[0],
+          colorSpace: "RGB",
+          componentSize: -1,
+          applyAlpha: false
+        }),
+        true,
+        true
+      );
+    } else if (options.mask === "layer-mask") {
+      if (!snapshot.layerIds.length)
+        throw new AppError("PS_LAYER", "\u8BF7\u5148\u9009\u62E9\u56FE\u5C42\u3002");
+      try {
+        mask = await read(
+          await photoshop2.imaging.getLayerMask({
+            ...common,
+            layerID: snapshot.layerIds[0],
+            kind: "user"
+          }),
+          true
+        );
+      } catch {
+        throw new AppError(
+          "PS_MASK",
+          "\u65E0\u6CD5\u8BFB\u53D6\u5F53\u524D\u56FE\u5C42\u7684\u50CF\u7D20\u8499\u7248\uFF0C\u8BF7\u68C0\u67E5\u8BE5\u56FE\u5C42\u662F\u5426\u6709\u8499\u7248\u3002"
+        );
+      }
+    }
+    return { document: snapshot, region, image, mask };
+  };
+  let captureError;
+  try {
+    return await photoshop2.core.executeAsModal(
+      async () => {
+        try {
+          return await capture();
+        } catch (error) {
+          captureError = error;
+          throw error;
+        }
+      },
+      { commandName: "Comfdex \u8BFB\u53D6\u56FE\u7247\u4E0E\u906E\u7F69" }
+    );
+  } catch (error) {
+    throw captureError ?? error;
+  }
+}
+async function uploadCapture(captured, client, cache) {
+  const id = createUuid();
+  async function upload(bytes, name) {
+    await cache?.write(bytes, name);
+    return client.uploadImage(bytes, name);
+  }
+  const image = await upload(
+    encodePng(captured.image, captured.region.width, captured.region.height, 4),
+    `comfdex-${id}.png`
+  );
+  const mask = captured.mask ? await upload(
+    encodePng(
+      captured.mask,
+      captured.region.width,
+      captured.region.height,
+      1
+    ),
+    `comfdex-${id}-mask.png`
+  ) : void 0;
+  return {
+    image,
+    mask,
+    bounds: captured.region,
+    document: captured.document,
+    noSelection: !captured.document.selection
+  };
+}
+async function captureInput(photoshop2, sessionId2, options, client, cache, maskChannel) {
+  if (maskChannel !== void 0 && !["red", "green", "blue", "alpha"].includes(maskChannel))
+    throw new AppError("PS_MASK", "\u906E\u7F69\u901A\u9053\u4E0D\u6B63\u786E\u3002");
+  const captured = await readInput(photoshop2, sessionId2, options);
+  if (maskChannel) {
+    const mask = captured.mask ?? new Uint8Array(captured.region.width * captured.region.height).fill(255);
+    const pixels = new Uint8Array(mask.length * 4);
+    for (let index = 0; index < mask.length; index++) {
+      pixels[index * 4] = pixels[index * 4 + 1] = pixels[index * 4 + 2] = mask[index];
+      pixels[index * 4 + 3] = maskChannel === "alpha" ? 255 - mask[index] : 255;
+    }
+    const name = `comfdex-${createUuid()}-mask.png`;
+    const bytes = encodePng(
+      pixels,
+      captured.region.width,
+      captured.region.height,
+      4
+    );
+    await cache?.write(bytes, name);
+    const image = await client.uploadImage(bytes, name);
+    for (let index = 3; index < pixels.length; index += 4) pixels[index] = 255;
+    return {
+      image,
+      mask: image,
+      bounds: captured.region,
+      document: captured.document,
+      noSelection: !captured.document.selection,
+      previewDataUrl: thumbnail(
+        pixels,
+        captured.region.width,
+        captured.region.height
+      )
+    };
+  }
+  const previewDataUrl = thumbnail(
+    captured.image,
+    captured.region.width,
+    captured.region.height
+  );
+  return { ...await uploadCapture(captured, client, cache), previewDataUrl };
+}
+
+// ../src/core/image-result.ts
+function decodePng(bytes) {
+  const invalid = () => new AppError("PNG_OUTPUT", "\u8F93\u51FA\u9700\u8981\u6709\u6548\u7684\u975E\u4EA4\u9519 PNG \u56FE\u7247\u3002");
+  if (bytes.length < 33 || ![137, 80, 78, 71, 13, 10, 26, 10].every((v, i) => bytes[i] === v))
+    throw invalid();
+  const view2 = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let width = 0, height = 0, depth = 0, color = -1, ended = false;
+  let palette, transparency;
+  const blocks = [];
+  for (let offset = 8; offset + 12 <= bytes.length; ) {
+    const size = view2.getUint32(offset);
+    if (size > bytes.length - offset - 12) throw invalid();
+    const type = String.fromCharCode(...bytes.subarray(offset + 4, offset + 8));
+    const data = bytes.subarray(offset + 8, offset + 8 + size);
+    if (type === "IHDR") {
+      if (offset !== 8 || size !== 13) throw invalid();
+      width = view2.getUint32(offset + 8);
+      height = view2.getUint32(offset + 12);
+      depth = data[8];
+      color = data[9];
+      if (!width || !height || width * height > 4e7 || data[10] || data[11] || data[12])
+        throw invalid();
+    }
+    if (type === "PLTE") palette = data;
+    if (type === "tRNS") transparency = data;
+    if (type === "IDAT") blocks.push(data);
+    if (type === "IEND") {
+      ended = true;
+      break;
+    }
+    offset += size + 12;
+  }
+  const channels = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[color];
+  const allowedDepth = color === 3 || color === 0 ? [1, 2, 4, 8, 16] : [8, 16];
+  if (!ended || !channels || !allowedDepth.includes(depth) || color === 3 && (depth === 16 || !palette))
+    throw invalid();
+  const compressed = new Uint8Array(blocks.reduce((n, b) => n + b.length, 0));
+  let cursor = 0;
+  for (const block of blocks) {
+    compressed.set(block, cursor);
+    cursor += block.length;
+  }
+  const stride = Math.ceil(width * channels * depth / 8);
+  const bpp = Math.max(1, Math.ceil(channels * depth / 8));
+  let raw;
+  try {
+    raw = unzlibSync(compressed, {
+      out: new Uint8Array((stride + 1) * height)
+    });
+  } catch {
+    throw invalid();
+  }
+  if (raw.length !== (stride + 1) * height) throw invalid();
+  const pixels = new Uint8Array(width * height * 4);
+  const previous = new Uint8Array(stride);
+  const row = new Uint8Array(stride);
+  const maxSample = 2 ** depth - 1;
+  const sample = (index) => {
+    if (depth === 16) return row[index * 2] * 256 + row[index * 2 + 1];
+    if (depth === 8) return row[index];
+    return row[Math.floor(index * depth / 8)] >>> 8 - depth - index * depth % 8 & maxSample;
+  };
+  const transparent = (channel) => transparency ? transparency[channel * 2] * 256 + transparency[channel * 2 + 1] : -1;
+  for (let y = 0; y < height; y++) {
+    const start = y * (stride + 1), filter = raw[start];
+    if (filter > 4) throw invalid();
+    for (let x = 0; x < stride; x++) {
+      const a = x >= bpp ? row[x - bpp] : 0, b = previous[x], c = x >= bpp ? previous[x - bpp] : 0;
+      let predictor = 0;
+      if (filter === 1) predictor = a;
+      if (filter === 2) predictor = b;
+      if (filter === 3) predictor = Math.floor((a + b) / 2);
+      if (filter === 4) {
+        const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+        predictor = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      }
+      row[x] = raw[start + 1 + x] + predictor;
+    }
+    for (let x = 0; x < width; x++) {
+      const index = x * channels, to = (y * width + x) * 4;
+      if (color === 3) {
+        const entry = sample(index);
+        if (entry * 3 + 2 >= palette.length) throw invalid();
+        pixels.set(palette.subarray(entry * 3, entry * 3 + 3), to);
+        pixels[to + 3] = transparency?.[entry] ?? 255;
+      } else {
+        const r = sample(index), g = channels >= 3 ? sample(index + 1) : r, b = channels >= 3 ? sample(index + 2) : r;
+        pixels[to] = Math.round(r * 255 / maxSample);
+        pixels[to + 1] = Math.round(g * 255 / maxSample);
+        pixels[to + 2] = Math.round(b * 255 / maxSample);
+        const clear = color === 0 ? r === transparent(0) : color === 2 && r === transparent(0) && g === transparent(1) && b === transparent(2);
+        pixels[to + 3] = channels === 2 || channels === 4 ? Math.round(sample(index + channels - 1) * 255 / maxSample) : clear ? 0 : 255;
+      }
+    }
+    previous.set(row);
+  }
+  return { width, height, pixels };
+}
+function prepareResult(image, capture, target, mask) {
+  const pixels = new Uint8Array(target.width * target.height * 4);
+  const indices = new Int32Array(4);
+  const weights = new Float64Array(4);
+  const rgb = new Float64Array(3);
+  for (let y = 0; y < target.height; y++) {
+    const my = target.y - capture.y + y;
+    const sy = Math.max(
+      0,
+      Math.min(
+        image.height - 1,
+        (my + 0.5) * image.height / capture.height - 0.5
+      )
+    );
+    const y0 = Math.floor(sy), y1 = Math.min(y0 + 1, image.height - 1), fy = sy - y0;
+    for (let x = 0; x < target.width; x++) {
+      const mx = target.x - capture.x + x;
+      const opacity = mask ? mask[my * capture.width + mx] / 255 : 1;
+      if (!opacity) continue;
+      const sx = Math.max(
+        0,
+        Math.min(
+          image.width - 1,
+          (mx + 0.5) * image.width / capture.width - 0.5
+        )
+      );
+      const x0 = Math.floor(sx), x1 = Math.min(x0 + 1, image.width - 1), fx = sx - x0;
+      indices[0] = (y0 * image.width + x0) * 4;
+      indices[1] = (y0 * image.width + x1) * 4;
+      indices[2] = (y1 * image.width + x0) * 4;
+      indices[3] = (y1 * image.width + x1) * 4;
+      weights[0] = (1 - fx) * (1 - fy);
+      weights[1] = fx * (1 - fy);
+      weights[2] = (1 - fx) * fy;
+      weights[3] = fx * fy;
+      const to = (y * target.width + x) * 4;
+      let alpha = 0;
+      rgb.fill(0);
+      for (let i = 0; i < 4; i++) {
+        const a = image.pixels[indices[i] + 3] * weights[i];
+        alpha += a;
+        for (let c = 0; c < 3; c++) rgb[c] += image.pixels[indices[i] + c] * a;
+      }
+      for (let c = 0; c < 3; c++)
+        pixels[to + c] = alpha ? Math.round(rgb[c] / alpha) : 0;
+      pixels[to + 3] = Math.round(alpha * opacity);
+    }
+  }
+  return { width: target.width, height: target.height, pixels };
+}
+
+// ../src/host/natural-color.ts
+var import_algorithm = __toESM(require_algorithm());
+async function readColorSample(photoshop2, documentId, bounds2, layerId) {
+  const scale = Math.min(1, 360 / Math.max(bounds2.width, bounds2.height));
+  const width = Math.max(1, Math.round(bounds2.width * scale));
+  const height = Math.max(1, Math.round(bounds2.height * scale));
+  const read = await photoshop2.imaging.getPixels({
+    documentID: documentId,
+    ...layerId === void 0 ? {} : { layerID: layerId },
+    sourceBounds: {
+      left: bounds2.x,
+      top: bounds2.y,
+      right: bounds2.x + bounds2.width,
+      bottom: bounds2.y + bounds2.height
+    },
+    targetSize: { width, height },
+    colorSpace: "RGB",
+    colorProfile: "sRGB IEC61966-2.1",
+    componentSize: -1,
+    applyAlpha: false
+  });
+  const image = read.imageData;
+  try {
+    if (!image || ![3, 4].includes(image.components) || !image.width || !image.height)
+      throw Error("\u65E0\u6CD5\u8BFB\u53D6\u53EF\u5339\u914D\u7684\u50CF\u7D20");
+    const raw = to8BitPixels(
+      await image.getData({ chunky: true, fullRange: true })
+    );
+    if (raw.length !== image.width * image.height * image.components)
+      throw Error("\u50CF\u7D20\u8BFB\u53D6\u4E0D\u5B8C\u6574");
+    const b = read.sourceBounds;
+    const level = read.level ?? 0;
+    if (!Number.isInteger(level) || level < 0 || level > 30)
+      throw Error("Photoshop \u8FD4\u56DE\u4E86\u65E0\u6548\u7684\u56FE\u50CF\u7F13\u5B58\u5C42\u7EA7");
+    const factor = 2 ** level;
+    const left = b ? Number(b.left) * factor : bounds2.x;
+    const top = b ? Number(b.top) * factor : bounds2.y;
+    const spanX = b ? (Number(b.right) - Number(b.left)) * factor : bounds2.width;
+    const spanY = b ? (Number(b.bottom) - Number(b.top)) * factor : bounds2.height;
+    if (![left, top, spanX, spanY].every(Number.isFinite) || spanX <= 0 || spanY <= 0)
+      throw Error("\u50CF\u7D20\u8FB9\u754C\u65E0\u6548");
+    const data = new Uint8Array(width * height * 4);
+    for (let y = 0; y < height; y++) {
+      const sy = Math.floor(
+        (bounds2.y + (y + 0.5) * bounds2.height / height - top) / spanY * image.height
+      );
+      if (sy < 0 || sy >= image.height) continue;
+      for (let x = 0; x < width; x++) {
+        const sx = Math.floor(
+          (bounds2.x + (x + 0.5) * bounds2.width / width - left) / spanX * image.width
+        );
+        if (sx < 0 || sx >= image.width) continue;
+        const from = (sy * image.width + sx) * image.components;
+        const to = (y * width + x) * 4;
+        data[to + 3] = image.components === 4 ? raw[from + 3] : 255;
+        if (data[to + 3] < 220) continue;
+        data.set(raw.subarray(from, from + 3), to);
+      }
+    }
+    return { data, width, height, components: 4 };
+  } finally {
+    image?.dispose();
+  }
+}
+async function captureColorReference(photoshop2, document2, bounds2, excludedMask) {
+  const rgb = photoshop2.constants?.DocumentMode?.RGB;
+  if (rgb !== void 0 && document2.mode !== void 0 && document2.mode !== rgb)
+    return { reason: "\u5F53\u524D\u6587\u6863\u4E0D\u662F RGB \u6A21\u5F0F" };
+  if (bounds2.width < 32 || bounds2.height < 32)
+    return { reason: "\u56DE\u4F20\u533A\u57DF\u5BBD\u9AD8\u5C0F\u4E8E 32 \u50CF\u7D20" };
+  try {
+    const sample = await readColorSample(photoshop2, document2.id, bounds2);
+    if (excludedMask) {
+      if (excludedMask.length !== bounds2.width * bounds2.height)
+        return { reason: "\u6269\u56FE\u53C2\u8003\u906E\u7F69\u4E0E\u753B\u5E03\u5C3A\u5BF8\u4E0D\u4E00\u81F4" };
+      for (let y = 0; y < sample.height; y++)
+        for (let x = 0; x < sample.width; x++) {
+          const sx = Math.min(
+            bounds2.width - 1,
+            Math.floor((x + 0.5) * bounds2.width / sample.width)
+          );
+          const sy = Math.min(
+            bounds2.height - 1,
+            Math.floor((y + 0.5) * bounds2.height / sample.height)
+          );
+          if (excludedMask[sy * bounds2.width + sx])
+            sample.data.fill(
+              0,
+              (y * sample.width + x) * 4,
+              (y * sample.width + x + 1) * 4
+            );
+        }
+    }
+    return { sample };
+  } catch {
+    return { reason: "Photoshop \u672A\u80FD\u8BFB\u53D6\u56DE\u4F20\u524D\u7684\u539F\u56FE\u50CF\u7D20" };
+  }
+}
+function hasReferenceColorVariation(sample) {
+  let first;
+  for (let offset = 0; offset < sample.data.length; offset += sample.components) {
+    const r = sample.data[offset], g = sample.data[offset + 1], b = sample.data[offset + 2];
+    if (sample.components > 3 && sample.data[offset + 3] < 220 || Math.min(r, g, b) < 10 || Math.max(r, g, b) > 245)
+      continue;
+    const color = r << 16 | g << 8 | b;
+    if (first === void 0) first = color;
+    else if (color !== first) return true;
+  }
+  return false;
+}
+function curveDescriptor(channel, points) {
+  return {
+    _obj: "curvesAdjustment",
+    channel: { _ref: "channel", _enum: "channel", _value: channel },
+    curve: points.map((point) => ({ _obj: "paint", ...point }))
+  };
+}
+async function play(photoshop2, command) {
+  const result = await photoshop2.action.batchPlay(
+    [{ ...command, _options: { dialogOptions: "dontDisplay" } }],
+    {}
+  );
+  if (!result?.[0] || result[0]._obj === "error")
+    throw Error(result?.[0]?.message || "\u81EA\u7136\u6821\u8272\u56FE\u5C42\u5199\u5165\u5931\u8D25");
+  return result[0];
+}
+function curvesMatch(expected, descriptor) {
+  const actual = descriptor.adjustment?.find(
+    (item) => item._obj === "curves"
+  )?.adjustment;
+  if (!Array.isArray(actual)) return false;
+  const channel = (value) => value === "grain" ? "green" : value;
+  return expected.adjustment.every((wanted) => {
+    const stored = actual.find(
+      (item) => channel(item.channel?._value) === channel(wanted.channel._value)
+    );
+    return Array.isArray(stored?.curve) && stored.curve.length === wanted.curve.length && wanted.curve.every(
+      (point, index) => Math.abs(stored.curve[index].horizontal - point.horizontal) < 1e-3 && Math.abs(stored.curve[index].vertical - point.vertical) < 1e-3
+    );
+  });
+}
+async function createAdjustment(photoshop2, document2, targetId, name, type, blendMode, opacity) {
+  await play(photoshop2, {
+    _obj: "make",
+    _target: [{ _ref: "adjustmentLayer" }],
+    using: {
+      _obj: "adjustmentLayer",
+      group: true,
+      name: `\u8000AI \xB7 \u81EA\u7136\u6821\u8272 \xB7 ${name} [T${targetId}]`,
+      type
+    }
+  });
+  const layer = document2.activeLayers[0];
+  if (!layer || layer.id === targetId) throw Error("\u672A\u80FD\u521B\u5EFA\u81EA\u7136\u6821\u8272\u8C03\u6574\u5C42");
+  layer.opacity = opacity;
+  layer.blendMode = blendMode;
+  const read = () => play(photoshop2, {
+    _obj: "get",
+    _target: [{ _ref: "layer", _id: layer.id }]
+  });
+  const descriptor = await read();
+  if (descriptor.hasUserMask)
+    await play(photoshop2, {
+      _obj: "delete",
+      _target: [
+        { _ref: "channel", _enum: "channel", _value: "mask" },
+        { _ref: "layer", _id: layer.id }
+      ],
+      apply: false
+    });
+  if (type._obj === "curves") {
+    const stored = descriptor.hasUserMask ? await read() : descriptor;
+    if (!curvesMatch(type, stored)) {
+      await play(photoshop2, {
+        _obj: "set",
+        _target: [{ _ref: "adjustmentLayer", _id: layer.id }],
+        to: type
+      });
+      if (!curvesMatch(type, await read()))
+        throw Error("Photoshop \u672A\u4FDD\u5B58\u8BA1\u7B97\u51FA\u7684\u66F2\u7EBF\u70B9\uFF0C\u5DF2\u64A4\u9500\u672C\u6B21\u56DE\u5199\uFF0C\u8BF7\u91CD\u8BD5\u3002");
+    }
+  }
+  return layer.id;
+}
+function curvesType(curves) {
+  return {
+    _obj: "curves",
+    presetKind: { _enum: "presetKindType", _value: "presetKindCustom" },
+    adjustment: ["red", "green", "blue"].map(
+      (channel, index) => curveDescriptor(channel, curves[index])
+    )
+  };
+}
+async function applyNaturalColor(photoshop2, document2, targetId, bounds2, reference, preferences, analysisBounds, suppliedTarget) {
+  const settings = normalizeNaturalColorSettings(preferences);
+  if (!settings.colorStrength && !settings.toneStrength)
+    return { status: "skipped", reason: "\u8272\u5F69\u4E0E\u660E\u6697\u5F3A\u5EA6\u5747\u4E3A 0%" };
+  if (!reference?.sample)
+    return { status: "skipped", reason: reference?.reason ?? "\u539F\u56FE\u65E0\u53EF\u7528\u53C2\u8003" };
+  if (photoshop2.app.activeDocument?.id !== document2.id)
+    return { status: "skipped", reason: "\u56DE\u4F20\u76EE\u6807\u6587\u6863\u4E0D\u5728\u524D\u53F0" };
+  let analysis;
+  let target;
+  const sampleBounds = analysisBounds ?? bounds2;
+  try {
+    target = suppliedTarget ?? await readColorSample(
+      photoshop2,
+      document2.id,
+      sampleBounds,
+      analysisBounds ? void 0 : targetId
+    );
+  } catch {
+    return { status: "skipped", reason: "Photoshop \u672A\u80FD\u8BFB\u53D6\u8FD4\u56DE\u56FE\u5C42\u50CF\u7D20" };
+  }
+  try {
+    const fullFrame = !suppliedTarget && sampleBounds.width * sampleBounds.height >= Number(document2.width) * Number(document2.height) * 0.85 && sampleBounds.width >= Number(document2.width) * 0.92 && sampleBounds.height >= Number(document2.height) * 0.92;
+    analysis = (0, import_algorithm.analyzePair)(reference.sample, target, {
+      fullFrame,
+      includeActionAnalysis: settings.mode === "actionLayers",
+      edgeSides: fullFrame || suppliedTarget ? {} : {
+        left: sampleBounds.x > 1,
+        top: sampleBounds.y > 1,
+        right: sampleBounds.x + sampleBounds.width < Number(document2.width) - 1,
+        bottom: sampleBounds.y + sampleBounds.height < Number(document2.height) - 1
+      }
+    });
+  } catch (error) {
+    return {
+      status: "skipped",
+      reason: error instanceof Error ? error.message.slice(0, 180) : "\u53EF\u9760\u5339\u914D\u50CF\u7D20\u4E0D\u8DB3\u6216\u5185\u5BB9\u5DEE\u5F02\u8F83\u5927"
+    };
+  }
+  const modes = photoshop2.constants?.BlendMode;
+  if (!modes?.COLOR || !modes?.LUMINOSITY)
+    return { status: "skipped", reason: "\u5F53\u524D Photoshop \u4E0D\u652F\u6301\u6240\u9700\u6DF7\u5408\u6A21\u5F0F" };
+  const baseOpacity = Math.max(
+    100 - settings.atmosphere * 0.65,
+    analysis.seam.active ? analysis.seam.recommendedOpacity : 0
+  );
+  const layerIds = [];
+  const colorType = settings.mode === "actionLayers" ? {
+    _obj: "colorBalance",
+    shadowLevels: [0, 0, 0],
+    midtoneLevels: (0, import_algorithm.toPhotoshopBalanceLevels)(
+      analysis.colorBalance.midtones
+    ),
+    highlightLevels: [0, 0, 0],
+    preserveLuminosity: true
+  } : curvesType(analysis.curves);
+  const toneType = settings.mode === "actionLayers" ? {
+    _obj: "brightnessEvent",
+    brightness: analysis.brightnessContrast.brightness,
+    contrast: analysis.brightnessContrast.contrast,
+    useLegacy: false
+  } : suppliedTarget ? {
+    _obj: "curves",
+    presetKind: { _enum: "presetKindType", _value: "presetKindCustom" },
+    adjustment: [curveDescriptor("composite", analysis.tone.curve)]
+  } : curvesType([
+    analysis.tone.curve,
+    analysis.tone.curve,
+    analysis.tone.curve
+  ]);
+  const changes = (curves) => curves.some(
+    (points) => points.some((point) => Math.abs(point.vertical - point.horizontal) > 0.5)
+  );
+  const colorChanges = !!settings.colorStrength && (settings.mode === "actionLayers" ? (0, import_algorithm.toPhotoshopBalanceLevels)(analysis.colorBalance.midtones).some(
+    (value) => value !== 0
+  ) : changes(analysis.curves));
+  const toneChanges = !!settings.toneStrength && (settings.mode === "actionLayers" ? analysis.brightnessContrast.brightness !== 0 || analysis.brightnessContrast.contrast !== 0 : changes([analysis.tone.curve]));
+  if (!colorChanges && !toneChanges)
+    return { status: "skipped", reason: "\u53C2\u8003\u4E0E\u751F\u6210\u5185\u5BB9\u5DF2\u5339\u914D\uFF0C\u65E0\u9700\u989D\u5916\u6821\u8272" };
+  await play(photoshop2, {
+    _obj: "select",
+    _target: [{ _ref: "layer", _id: targetId }],
+    makeVisible: false
+  });
+  const createColor = async () => {
+    if (colorChanges)
+      layerIds.push(
+        await createAdjustment(
+          photoshop2,
+          document2,
+          targetId,
+          settings.mode === "actionLayers" ? "\u8272\u5F69\u5E73\u8861" : "\u8272\u5F69",
+          colorType,
+          modes.COLOR,
+          baseOpacity * settings.colorStrength / 100
+        )
+      );
+  };
+  const createTone = async () => {
+    if (toneChanges)
+      layerIds.push(
+        await createAdjustment(
+          photoshop2,
+          document2,
+          targetId,
+          settings.mode === "actionLayers" ? "\u4EAE\u5EA6\u5BF9\u6BD4\u5EA6" : "\u660E\u6697",
+          toneType,
+          modes.LUMINOSITY,
+          baseOpacity * settings.toneStrength / 100
+        )
+      );
+  };
+  if (settings.mode === "actionLayers") {
+    await createTone();
+    await createColor();
+  } else {
+    await createColor();
+    await createTone();
+  }
+  await play(photoshop2, {
+    _obj: "select",
+    _target: [
+      {
+        _ref: "layer",
+        _id: settings.selectAdjustment ? layerIds[layerIds.length - 1] : targetId
+      }
+    ],
+    makeVisible: false
+  });
+  return {
+    status: "applied",
+    layerIds,
+    mode: settings.mode,
+    ...settings.mode === "precisionCurves" && suppliedTarget ? {
+      curveAdjustment: {
+        color: colorChanges ? Math.max(
+          ...analysis.curves.flat().map(
+            (point) => Math.abs(point.vertical - point.horizontal)
+          )
+        ) : 0,
+        tone: toneChanges ? Math.max(
+          ...analysis.tone.curve.map(
+            (point) => Math.abs(point.vertical - point.horizontal)
+          )
+        ) : 0
+      }
+    } : {}
+  };
+}
+
+// ../src/host/document-pixels.ts
+async function putDocumentPixels(photoshop2, document2, layerId, image, target) {
+  const nativeDepth = document2.bitsPerChannel;
+  const depth = nativeDepth === 16 || nativeDepth === "bitDepth16" ? 16 : nativeDepth === 32 || nativeDepth === "bitDepth32" ? 32 : nativeDepth === void 0 || nativeDepth === 8 || nativeDepth === "bitDepth8" ? 8 : 0;
+  if (!depth)
+    throw new AppError("PS_DEPTH", "\u65E0\u6CD5\u8BC6\u522B\u5F53\u524D\u6587\u6863\u7684\u50CF\u7D20\u4F4D\u6DF1\uFF0C\u5DF2\u505C\u6B62\u56DE\u5199\u3002");
+  if (!Number.isInteger(image.width) || !Number.isInteger(image.height) || image.width < 1 || image.height < 1 || image.pixels.length !== image.width * image.height * 4)
+    throw new AppError("PS_PIXELS", "\u56DE\u4F20\u56FE\u7247\u7684\u50CF\u7D20\u6570\u636E\u4E0D\u5B8C\u6574\u3002");
+  const rows = depth === 8 ? image.height : Math.max(1, Math.floor(1048576 / image.width));
+  const linear = (byte) => {
+    const value = byte / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  };
+  for (let y = 0; y < image.height; y += rows) {
+    const height = Math.min(rows, image.height - y);
+    const bytes = image.pixels.subarray(
+      y * image.width * 4,
+      (y + height) * image.width * 4
+    );
+    const pixels = depth === 16 ? Uint16Array.from(bytes, (value) => value * 257) : depth === 32 ? Float32Array.from(
+      bytes,
+      (value, index) => index % 4 === 3 ? value / 255 : linear(value)
+    ) : bytes;
+    const data = await photoshop2.imaging.createImageDataFromBuffer(pixels, {
+      width: image.width,
+      height,
+      components: 4,
+      colorSpace: "RGB",
+      colorProfile: "sRGB IEC61966-2.1",
+      fullRange: true
+    });
+    try {
+      await photoshop2.imaging.putPixels({
+        documentID: document2.id,
+        layerID: layerId,
+        imageData: data,
+        targetBounds: { left: target.x, top: target.y + y },
+        replace: y === 0
+      });
+    } finally {
+      data.dispose();
+    }
+  }
+}
+
+// ../src/host/sdppp.ts
+var identify = (item) => `${item.title ?? item.name} (id:${item.id})`;
+var box = (value) => ({
+  x: Number(value?.left ?? 0),
+  y: Number(value?.top ?? 0),
+  width: Number(value?.right ?? 0) - Number(value?.left ?? 0),
+  height: Number(value?.bottom ?? 0) - Number(value?.top ?? 0)
+});
+var binary = (data) => ({ comfdexBase64: encodeBase64(data) });
+function special(value) {
+  if (typeof value !== "string" || /\(id:\d+\)$/.test(value)) return "";
+  if (/Active Document|活动文档|当前文档/.test(value)) return "document";
+  if (/Selected Layer|选中图层|选中的图层|当前图层/.test(value))
+    return "selected";
+  if (/The Canvas|整个画布|画布/.test(value)) return "canvas";
+  if (/New Layer|新建图层|新图层/.test(value)) return "new";
+  return "";
+}
+function layers(document2) {
+  const result = [];
+  const visit = (items, level = 0, parent = "") => {
+    for (const layer of items) {
+      const fullPath = `${parent}/${layer.name}`;
+      result.push({ layer, level, fullPath });
+      if (layer.layers) visit(layer.layers, level + 1, fullPath);
+    }
+  };
+  visit(document2.layers ?? []);
+  return result;
+}
+function boundary(document2, region) {
+  return {
+    left: region.x,
+    top: region.y,
+    right: Number(document2.width) - region.x - region.width,
+    bottom: Number(document2.height) - region.y - region.height,
+    width: region.width,
+    height: region.height
+  };
+}
+var SdpppPhotoshop = class {
+  constructor(photoshop2, colorWriteOptions2 = async () => ({}), canMutate = () => true) {
+    this.photoshop = photoshop2;
+    this.colorWriteOptions = colorWriteOptions2;
+    this.canMutate = canMutate;
+    __publicField(this, "dirty", 0);
+    __publicField(this, "previous", "");
+    __publicField(this, "serial", Promise.resolve());
+  }
+  inspect() {
+    const documents = {};
+    for (const document2 of this.photoshop.app.documents) {
+      documents[document2.id] = {
+        id: document2.id,
+        identify: identify(document2),
+        name: document2.title,
+        width: Number(document2.width),
+        height: Number(document2.height),
+        canvasDirtyID: this.dirty,
+        selectionDirtyID: this.dirty,
+        layers: layers(document2).map(({ layer, level, fullPath }) => ({
+          id: layer.id,
+          identify: identify(layer),
+          name: layer.name,
+          level,
+          fullPath,
+          dirtyID: this.dirty
+        }))
+      };
+    }
+    const content = JSON.stringify(
+      { documents },
+      (key, value) => /DirtyID|dirtyID/.test(key) ? void 0 : value
+    );
+    const history = this.photoshop.app.documents.length ? this.photoshop.app.activeDocument.activeHistoryState?.id : void 0;
+    const signature = `${content}:${history}:${JSON.stringify(this.photoshop.app.documents.length ? this.photoshop.app.activeDocument.selection?.bounds : null)}`;
+    if (signature !== this.previous || history === void 0) {
+      this.dirty++;
+      this.previous = signature;
+    }
+    for (const document2 of Object.values(documents)) {
+      document2.canvasDirtyID = this.dirty;
+      document2.selectionDirtyID = this.dirty;
+      document2.layers.forEach((layer) => {
+        layer.dirtyID = this.dirty;
+      });
+    }
+    return {
+      uname: "PS_Comfdex",
+      comfyUserToken: "",
+      isLocal: false,
+      activeDocumentID: this.photoshop.app.documents.length ? this.photoshop.app.activeDocument.id : 0,
+      documents,
+      actions: [],
+      canvasStateID: this.dirty,
+      selectionStateID: String(this.dirty),
+      historyStateID: this.dirty
+    };
+  }
+  call(action, params) {
+    const operation = this.serial.then(() => this.execute(action, params));
+    this.serial = operation.then(
+      () => {
+      },
+      () => {
+      }
+    );
+    return operation;
+  }
+  document(value) {
+    if (!this.photoshop.app.documents.length)
+      throw new AppError("PS_DOCUMENT", "\u8BF7\u5148\u6253\u5F00 Photoshop \u6587\u6863\u3002");
+    if (!value || special(value) === "document")
+      return this.photoshop.app.activeDocument;
+    const id = /\(id:(\d+)\)$/.exec(value)?.[1];
+    const document2 = Array.from(this.photoshop.app.documents).find(
+      (item) => String(item.id) === id
+    );
+    if (!document2)
+      throw new AppError(
+        "PS_DOCUMENT_CHANGED",
+        `SDPPP \u6307\u5B9A\u7684\u6587\u6863\u5DF2\u5173\u95ED\uFF1A${value}`
+      );
+    return document2;
+  }
+  layer(document2, value) {
+    if (special(value) === "selected") {
+      const layer2 = document2.activeLayers[0];
+      if (layer2) return layer2;
+    }
+    const id = /\(id:(\d+)\)$/.exec(value)?.[1];
+    const layer = layers(document2).find(
+      (item) => String(item.layer.id) === id
+    )?.layer;
+    if (!layer)
+      throw new AppError("PS_LAYER", `SDPPP \u6307\u5B9A\u7684\u56FE\u5C42\u4E0D\u5B58\u5728\uFF1A${value}`);
+    return layer;
+  }
+  async execute(action, params) {
+    const colorOptions = action === "sendImages" ? await this.colorWriteOptions() : {};
+    const document2 = this.document(params?.document_identify);
+    if (action === "getSpecialIdentifierValue") {
+      const kind = special(params.identifier);
+      if (!["document", "selected"].includes(kind))
+        throw new AppError(
+          "SDPPP_IDENTIFIER",
+          "\u65E0\u6CD5\u89E3\u6790 SDPPP \u7684\u7279\u6B8A\u6587\u6863\u6216\u56FE\u5C42\u6807\u8BC6\u3002"
+        );
+      return {
+        value: kind === "document" ? identify(document2) : identify(this.layer(document2, "### Selected Layer ###"))
+      };
+    }
+    const region = params.boundary ? {
+      x: Number(params.boundary.left),
+      y: Number(params.boundary.top),
+      width: Number(params.boundary.width),
+      height: Number(params.boundary.height)
+    } : {
+      x: 0,
+      y: 0,
+      width: Number(document2.width),
+      height: Number(document2.height)
+    };
+    if (![region.x, region.y, region.width, region.height].every(
+      Number.isFinite
+    ) || region.width <= 0 || region.height <= 0 || region.width * region.height > 1e8)
+      throw new AppError("PS_BOUNDS", "SDPPP \u8BF7\u6C42\u7684\u56FE\u50CF\u8303\u56F4\u4E0D\u6B63\u786E\u6216\u8FC7\u5927\u3002");
+    const full = {
+      x: 0,
+      y: 0,
+      width: Number(document2.width),
+      height: Number(document2.height)
+    };
+    const info = (layer) => ({
+      identify: identify(layer),
+      id: layer.id,
+      name: layer.name,
+      opacity: Number(layer.opacity),
+      boundary: boundary(document2, box(layer.boundsNoEffects ?? layer.bounds)),
+      dirtyID: this.dirty
+    });
+    if (action === "getDocumentInfo") {
+      const selection = document2.selection?.bounds ? box(document2.selection.bounds) : full;
+      return {
+        document_boundary: boundary(document2, full),
+        selection_boundary: boundary(document2, selection)
+      };
+    }
+    if (action === "getLayerInfo")
+      return info(this.layer(document2, params.layer_identify));
+    if (action === "getText")
+      return {
+        text: this.layer(document2, params.layer_identify).textItem.contents
+      };
+    const mutating = [
+      "sendImages",
+      "sendText",
+      "runPhotoshopActionOnLayer"
+    ].includes(action);
+    return this.photoshop.core.executeAsModal(
+      async (context) => {
+        const common = {
+          documentID: document2.id,
+          sourceBounds: {
+            left: region.x,
+            top: region.y,
+            right: region.x + region.width,
+            bottom: region.y + region.height
+          }
+        };
+        async function pixels(result, mask = false, alpha = false) {
+          try {
+            const data = await result.imageData.getData({
+              chunky: true,
+              fullRange: true
+            });
+            return placePixels(
+              data,
+              result.imageData.width,
+              result.imageData.height,
+              result.imageData.components,
+              result.sourceBounds ? box(result.sourceBounds) : region,
+              region,
+              mask,
+              alpha
+            );
+          } finally {
+            result.imageData?.dispose();
+          }
+        }
+        if (action === "getSelection") {
+          const mask = document2.selection?.bounds ? await pixels(
+            await this.photoshop.imaging.getSelection(common),
+            true
+          ) : new Uint8Array(region.width * region.height).fill(255);
+          return {
+            blob: binary(mask),
+            width: region.width,
+            height: region.height
+          };
+        }
+        if (action === "getImage") {
+          if (params.quality !== void 0 && (!Number.isFinite(Number(params.quality)) || Number(params.quality) < 0 || Number(params.quality) > 100))
+            throw new AppError(
+              "SDPPP_QUALITY",
+              "SDPPP quality \u9700\u8981\u5728 0\u2013100 \u8303\u56F4\u5185\u3002"
+            );
+          const layerID = special(params.layer_identify) === "canvas" ? void 0 : this.layer(document2, params.layer_identify).id;
+          const rgba = await pixels(
+            await this.photoshop.imaging.getPixels({
+              ...common,
+              ...layerID ? { layerID } : {},
+              colorSpace: "RGB",
+              colorProfile: "sRGB IEC61966-2.1",
+              componentSize: -1,
+              applyAlpha: false
+            })
+          );
+          const png = binary(encodePng(rgba, region.width, region.height, 4));
+          return { jpegData: png, alphaData: png };
+        }
+        if (action === "getLayersInGroup" || action === "getLinkedLayers") {
+          const selected = params.layer_identifies.flatMap(
+            (value) => {
+              const layer = this.layer(document2, value);
+              return action === "getLayersInGroup" ? layers({ layers: layer.layers ?? [] }).map(
+                (item) => item.layer
+              ) : layer.linkedLayers ?? [];
+            }
+          );
+          const filtered = selected.filter(
+            (layer) => params.select === "text" ? layer.kind === this.photoshop.constants.LayerKind.TEXT : params.select === "image" ? layer.kind !== this.photoshop.constants.LayerKind.TEXT && !layer.layers?.length : true
+          );
+          const values = params.select === "first" ? filtered.slice(0, 1) : filtered;
+          return {
+            layer_identifies: values.map(identify),
+            layer_boundaries: values.map((layer) => info(layer).boundary),
+            layer_infos: values.map(info)
+          };
+        }
+        if (!mutating)
+          throw new AppError("SDPPP_ACTION", `\u5C1A\u672A\u63A5\u5165 SDPPP \u64CD\u4F5C\uFF1A${action}`);
+        const colors = [];
+        if (!this.canMutate())
+          throw new AppError(
+            "TASK_CANCELLED",
+            "\u4EFB\u52A1\u5DF2\u53D6\u6D88\uFF0C\u5DF2\u505C\u6B62 SDPPP \u56DE\u4F20\u3002"
+          );
+        const history = await context.hostControl.suspendHistory({
+          documentID: document2.id,
+          name: "Comfdex \xB7 SDPPP"
+        });
+        try {
+          if (action === "sendText")
+            this.layer(document2, params.layer_identify).textItem.contents = String(params.text);
+          if (action === "runPhotoshopActionOnLayer") {
+            if (document2.id !== this.photoshop.app.activeDocument.id)
+              throw new AppError(
+                "PS_DOCUMENT_CHANGED",
+                "\u8BF7\u5148\u5207\u6362\u5230\u8BE5 SDPPP \u52A8\u4F5C\u6307\u5B9A\u7684 Photoshop \u6587\u6863\u3002"
+              );
+            const layer = this.layer(document2, params.layer_identify);
+            const actionName = String(params.action);
+            const found = this.photoshop.app.actionTree.flatMap(
+              (set) => set.actions.map((item) => ({ set, item }))
+            ).find(
+              (item) => `${item.set.name}/${item.item.name}` === actionName || item.item.name === actionName
+            );
+            if (!found)
+              throw new AppError(
+                "PS_ACTION",
+                "SDPPP \u6307\u5B9A\u7684 Photoshop \u52A8\u4F5C\u4E0D\u5B58\u5728\u3002"
+              );
+            await this.photoshop.action.batchPlay(
+              [
+                {
+                  _obj: "select",
+                  _target: [{ _ref: "layer", _id: layer.id }],
+                  makeVisible: false
+                }
+              ],
+              {}
+            );
+            await found.item.play();
+          }
+          const written = [];
+          if (action === "sendImages") {
+            if (params.image_urls?.length)
+              throw new AppError(
+                "SDPPP_IMAGE",
+                "\u6B64\u7248\u672C\u9700\u8981 SDPPP \u8FD4\u56DE\u56FE\u7247\u6570\u636E\uFF0C\u4E0D\u80FD\u4EE5\u56FE\u7247 URL \u4EE3\u66FF\u3002"
+              );
+            const references = /* @__PURE__ */ new Map();
+            if (colorOptions.naturalColor) {
+              for (let index = 0; index < params.image_blobs.length; index++) {
+                if (special(params.layer_identifies[index]) !== "new") continue;
+                const b = params.boundaries?.[index];
+                const target = b ? {
+                  x: Number(b.left),
+                  y: Number(b.top),
+                  width: Number(b.width),
+                  height: Number(b.height)
+                } : full;
+                const key = JSON.stringify(target);
+                if (!references.has(key))
+                  references.set(
+                    key,
+                    await captureColorReference(
+                      this.photoshop,
+                      document2,
+                      target
+                    )
+                  );
+              }
+            }
+            for (let index = 0; index < params.image_blobs.length; index++) {
+              if (!this.canMutate())
+                throw new AppError(
+                  "TASK_CANCELLED",
+                  "\u4EFB\u52A1\u5DF2\u53D6\u6D88\uFF0C\u5DF2\u505C\u6B62 SDPPP \u56DE\u4F20\u3002"
+                );
+              const blob = params.image_blobs[index];
+              if (!blob.pngData?.comfdexBase64)
+                throw new AppError(
+                  "SDPPP_IMAGE",
+                  "SDPPP \u672A\u8FD4\u56DE PNG \u56FE\u7247\u6570\u636E\u3002"
+                );
+              const image = decodePng(decodeBase64(blob.pngData.comfdexBase64));
+              const requested = params.boundaries?.[index];
+              const target = requested ? {
+                x: Number(requested.left),
+                y: Number(requested.top),
+                width: Number(requested.width),
+                height: Number(requested.height)
+              } : full;
+              const result = prepareResult(image, target, target);
+              const layerName = params.layer_identifies[index];
+              const layer = special(layerName) === "new" ? await document2.createLayer({
+                name: params.new_layer_name || "Comfdex"
+              }) : this.layer(document2, layerName);
+              await putDocumentPixels(
+                this.photoshop,
+                document2,
+                layer.id,
+                result,
+                target
+              );
+              colors.push(
+                colorOptions.naturalColor ? special(layerName) === "new" ? await applyNaturalColor(
+                  this.photoshop,
+                  document2,
+                  layer.id,
+                  target,
+                  references.get(JSON.stringify(target)),
+                  colorOptions.naturalColorSettings
+                ) : {
+                  status: "skipped",
+                  reason: "\u5DE5\u4F5C\u6D41\u5199\u5165\u5DF2\u6709\u56FE\u5C42\uFF0C\u5DF2\u4FDD\u7559\u539F\u6709\u8C03\u6574\u5173\u7CFB"
+                } : { status: "off" }
+              );
+              written.push({
+                identify: identify(layer),
+                dirtyID: ++this.dirty
+              });
+            }
+          }
+          if (!this.canMutate())
+            throw new AppError(
+              "TASK_CANCELLED",
+              "\u4EFB\u52A1\u5DF2\u53D6\u6D88\uFF0C\u5DF2\u505C\u6B62 SDPPP \u56DE\u4F20\u3002"
+            );
+          await context.hostControl.resumeHistory(history, true);
+          for (const color of colors) {
+            try {
+              colorOptions.onNaturalColor?.(color);
+            } catch {
+            }
+          }
+          return { layers: written, naturalColorResults: colors };
+        } catch (error) {
+          await context.hostControl.resumeHistory(history, false);
+          throw error;
+        }
+      },
+      { commandName: `Comfdex \xB7 ${action}` }
+    );
+  }
+};
+
+// ../src/core/outpaint-mask.ts
+function outpaintMask(pixels, width, height, selection) {
+  const count = width * height;
+  const candidate = new Uint8Array(count), mask = new Uint8Array(count);
+  for (let i = 0; i < count; i++) {
+    const p = i * 4;
+    candidate[i] = pixels[p + 3] < 128 || Math.max(
+      Math.abs(pixels[p] - 128),
+      Math.abs(pixels[p + 1] - 128),
+      Math.abs(pixels[p + 2] - 128)
+    ) <= 3 ? 1 : 0;
+  }
+  const queue = new Uint32Array(count);
+  let head = 0, tail = 0;
+  function add(index) {
+    if (candidate[index] && !mask[index]) {
+      mask[index] = 255;
+      queue[tail++] = index;
+    }
+  }
+  function floodEdges() {
+    head = 0;
+    tail = 0;
+    mask.fill(0);
+    for (let x = 0; x < width; x++) {
+      add(x);
+      add((height - 1) * width + x);
+    }
+    for (let y = 1; y < height - 1; y++) {
+      add(y * width);
+      add(y * width + width - 1);
+    }
+    while (head < tail) {
+      const index = queue[head++], x = index % width, y = Math.floor(index / width);
+      for (let dy = -1; dy <= 1; dy++)
+        for (let dx = -1; dx <= 1; dx++)
+          if (x + dx >= 0 && x + dx < width && y + dy >= 0 && y + dy < height)
+            add((y + dy) * width + x + dx);
+    }
+  }
+  function selectedPixels() {
+    let total = 0;
+    for (let i = 0; i < count; i++)
+      if (mask[i] && (!selection || selection[i])) total++;
+    return total;
+  }
+  floodEdges();
+  if (selectedPixels() < 16) {
+    const colors = /* @__PURE__ */ new Map();
+    for (let i = 0; i < count; i++) {
+      if (selection && !selection[i]) continue;
+      if (i >= width && i < count - width && i % width !== 0 && i % width !== width - 1)
+        continue;
+      const p = i * 4, r = pixels[p], g = pixels[p + 1], b = pixels[p + 2];
+      if (r < 16 || r > 239 || Math.max(r, g, b) - Math.min(r, g, b) > 3)
+        continue;
+      const color2 = r << 16 | g << 8 | b;
+      colors.set(color2, (colors.get(color2) ?? 0) + 1);
+    }
+    const color = [...colors].sort((a, b) => b[1] - a[1])[0]?.[0];
+    if (color !== void 0) {
+      const r = color >> 16, g = color >> 8 & 255, b = color & 255;
+      candidate.fill(0);
+      for (let i = 0; i < count; i++) {
+        const p = i * 4;
+        if (Math.max(
+          Math.abs(pixels[p] - r),
+          Math.abs(pixels[p + 1] - g),
+          Math.abs(pixels[p + 2] - b)
+        ) <= 3)
+          candidate[i] = 1;
+      }
+      floodEdges();
+    }
+  }
+  const selected = selection?.reduce((total, value) => total + (value > 0 ? 1 : 0), 0) ?? count;
+  if (tail < 16 && selection && selected >= 16 && selected / count < 0.985)
+    return new Uint8Array(selection);
+  if (tail < 16 || tail / count > 0.985)
+    throw new AppError(
+      "OUTPAINT_REGION",
+      "\u5DF2\u8BFB\u53D6\u5168\u56FE\uFF0C\u8BF7\u5708\u9009\u5F85\u8865\u533A\u57DF\uFF0C\u6216\u4FDD\u7559\u5305\u542B\u539F\u56FE\u7684\u900F\u660E/\u7EAF\u7070\u6269\u5C55\u753B\u5E03\u3002"
+    );
+  if (selection)
+    for (let i = 0; i < count; i++)
+      mask[i] = Math.round(mask[i] * selection[i] / 255);
+  if (selectedPixels() < 16 && selection && selected >= 16 && selected / count < 0.985)
+    return new Uint8Array(selection);
+  return mask;
+}
+
+// ../src/core/workflow-output-size.ts
+function restoreWorkflowOutputSize(workflow, primary, output, catalog) {
+  if (!primary || !output) return workflow;
+  const source = workflow[primary];
+  const destination = workflow[output];
+  if (source?.class_type !== "LoadImage" || !["SaveImage", "PreviewImage"].includes(destination?.class_type))
+    throw new AppError(
+      "OUTPUT_SIZE",
+      "\u4E3B\u56FE\u5165\u53E3\u6216\u56DE\u4F20\u8F93\u51FA\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u5DE5\u4F5C\u6D41\u3002"
+    );
+  const image = destination.inputs.images;
+  if (!Array.isArray(image) || image.length !== 2 || typeof image[0] !== "string" || !Number.isInteger(image[1]) || !workflow[image[0]])
+    throw new AppError(
+      "OUTPUT_SIZE",
+      "\u56DE\u4F20\u8F93\u51FA\u7F3A\u5C11\u6709\u6548\u56FE\u7247\u8FDE\u63A5\uFF0C\u65E0\u6CD5\u5339\u914D\u4E3B\u56FE\u5C3A\u5BF8\u3002"
+    );
+  if (!catalog.GetImageSize || !catalog.ImageScale)
+    throw new AppError(
+      "OUTPUT_SIZE",
+      "\u5185\u6838\u7F3A\u5C11\u6062\u590D\u8F93\u5165\u5C3A\u5BF8\u6240\u9700\u7684 GetImageSize / ImageScale \u8282\u70B9\u3002"
+    );
+  const available = (name) => {
+    let id = name;
+    for (let suffix = 1; workflow[id]; suffix++) id = `${name}_${suffix}`;
+    return id;
+  };
+  const sizeId = available("comfdex_return_size");
+  const scaleId = available("comfdex_return_image");
+  return {
+    ...workflow,
+    [sizeId]: {
+      class_type: "GetImageSize",
+      inputs: { image: [primary, 0] }
+    },
+    [scaleId]: {
+      class_type: "ImageScale",
+      inputs: {
+        image,
+        upscale_method: "lanczos",
+        width: [sizeId, 0],
+        height: [sizeId, 1],
+        crop: "disabled"
+      }
+    },
+    [output]: {
+      ...destination,
+      inputs: { ...destination.inputs, images: [scaleId, 0] }
+    }
+  };
+}
+
+// ../src/core/sdppp-runtime.ts
+function hasComfdexDeclaration(value) {
+  const descriptor = value?.extra?.comfdex;
+  return !!descriptor && typeof descriptor === "object" && ("controls" in descriptor || "profiles" in descriptor);
+}
+
+// ../src/core/workflow-document.ts
+function updateWorkflowInput(workflow, nodeId, field, value) {
+  const node = workflow[nodeId];
+  if (!node || !(field in node.inputs))
+    throw new AppError("WORKFLOW_FIELD", "\u5DE5\u4F5C\u6D41\u53C2\u6570\u5DF2\u66F4\u65B0\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u3002");
+  const meta = { ...node._meta };
+  if (node.class_type === "LoadImage" && field === "image") {
+    delete meta.comfdex_mask;
+    delete meta.comfdex_source;
+  }
+  return {
+    ...workflow,
+    [nodeId]: {
+      ...node,
+      inputs: { ...node.inputs, [field]: value },
+      _meta: meta
+    }
+  };
+}
+function bindCapturedInput(workflow, nodeId, field, input) {
+  const node = workflow[nodeId];
+  if (!node || node.class_type !== "LoadImage" || field !== "image")
+    throw new AppError(
+      "WORKFLOW_IMAGE",
+      "\u6B64\u56FE\u7247\u5165\u53E3\u5DF2\u66F4\u65B0\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u5DE5\u4F5C\u6D41\u3002"
+    );
+  return {
+    ...workflow,
+    [nodeId]: {
+      ...node,
+      inputs: { ...node.inputs, [field]: input.image },
+      _meta: {
+        ...node._meta,
+        comfdex_mask: input.mask,
+        comfdex_source: {
+          documentId: input.document.id,
+          bounds: input.bounds,
+          document: input.document,
+          image: input.image
+        }
+      }
+    }
+  };
+}
+function declaredWorkflowControls(workflow) {
+  return Object.entries(workflow).flatMap(([nodeId, node]) => {
+    const title = node._meta?.title ?? "";
+    if (!title.startsWith("#")) return [];
+    const fields = Object.entries(node.inputs).filter(
+      ([, value]) => ["string", "number", "boolean"].includes(typeof value)
+    );
+    const label = title.replace(/^#\s*(?:\d+[.．、]\s*)?/, "") || node.class_type;
+    return fields.map(([field]) => ({
+      nodeId,
+      field,
+      label: fields.length === 1 ? label : `${label} \xB7 ${field}`,
+      hint: node._meta?.comfdex_hint
+    }));
+  });
+}
+function canvasTypesMatch(first, second) {
+  const a = String(first ?? "");
+  const b = String(second ?? "");
+  return ["", "*", "0"].includes(a) || ["", "*", "0"].includes(b) || a.split(",").some((type) => b.split(",").includes(type));
+}
+function activeCanvasGraph(canvas, catalog) {
+  const nodes = new Map(
+    canvas.nodes.map((node) => [String(node.id), node])
+  );
+  const links = new Map(
+    canvas.links.map((link) => [link[0], link])
+  );
+  const frontendOnly = /* @__PURE__ */ new Set([
+    "MarkdownNote",
+    "Note",
+    "Label (rgthree)",
+    "Fast Groups Bypasser (rgthree)",
+    "Fast Groups Muter (rgthree)",
+    "Fast Bypasser (rgthree)",
+    "Fast Muter (rgthree)"
+  ]);
+  function resolve(nodeId, slot, type, seen = /* @__PURE__ */ new Set()) {
+    const node = nodes.get(nodeId);
+    if (!node)
+      throw new AppError("WORKFLOW_LINK", "\u753B\u5E03\u8FDE\u7EBF\u5F15\u7528\u4E86\u4E0D\u5B58\u5728\u7684\u8282\u70B9\u3002");
+    if (node.mode === 2) return;
+    if (node.mode !== 4 && node.type !== "Reroute") return [nodeId, slot];
+    const key = `${nodeId}:${slot}`;
+    if (seen.has(key))
+      throw new AppError("WORKFLOW_CYCLE", "\u7ED5\u8FC7\u8282\u70B9\u7684\u8FDE\u7EBF\u5305\u542B\u5FAA\u73AF\u3002");
+    seen.add(key);
+    const inputs = node.inputs ?? [];
+    const outputType = node.outputs?.[slot]?.type ?? type;
+    let index = inputs[slot] ? slot : 0;
+    if (node.type !== "Reroute" && type != null && type !== "*" && type !== "") {
+      const sameSlot = inputs[slot];
+      if (sameSlot && canvasTypesMatch(sameSlot.type, outputType) && canvasTypesMatch(sameSlot.type, type)) {
+        index = slot;
+      } else {
+        index = inputs.findIndex((input2) => input2.type === type);
+        if (index === -1)
+          index = inputs.findIndex(
+            (input2) => canvasTypesMatch(input2.type, outputType) && canvasTypesMatch(input2.type, type)
+          );
+      }
+    }
+    const input = inputs[index];
+    if (input?.link == null) return;
+    const link = links.get(input.link);
+    if (!link || String(link[3]) !== nodeId || Number(link[4]) !== index)
+      throw new AppError(
+        "WORKFLOW_LINK",
+        "\u7ED5\u8FC7\u8282\u70B9\u7684\u8FDE\u7EBF\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u91CD\u65B0\u4FDD\u5B58\u753B\u5E03\u3002"
+      );
+    return resolve(String(link[1]), Number(link[2]), input.type ?? type, seen);
+  }
+  const active2 = [...nodes.values()].filter(
+    (node) => node.mode !== 2 && node.mode !== 4 && node.type !== "Reroute" && !frontendOnly.has(node.type)
+  );
+  const connections = /* @__PURE__ */ new Map();
+  const displayOnly = /* @__PURE__ */ new Set([
+    "Image Comparer (rgthree)",
+    "easy showAnything"
+  ]);
+  const outputs = active2.filter(
+    (node) => catalog[node.type]?.output_node && !displayOnly.has(node.type)
+  );
+  const outputNodes = outputs.length ? outputs : active2;
+  const needed = /* @__PURE__ */ new Set();
+  function visit(node) {
+    const id = String(node.id);
+    if (needed.has(id)) return;
+    needed.add(id);
+    const incoming = {};
+    for (const [index, input] of (node.inputs ?? []).entries()) {
+      if (input.link == null) continue;
+      const link = links.get(input.link);
+      if (!link || String(link[3]) !== String(node.id) || Number(link[4]) !== index)
+        throw new AppError(
+          "WORKFLOW_LINK",
+          "\u753B\u5E03\u8FDE\u7EBF\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u91CD\u65B0\u4FDD\u5B58\u5DE5\u4F5C\u6D41\u3002"
+        );
+      const source = resolve(
+        String(link[1]),
+        Number(link[2]),
+        input.type ?? link[5]
+      );
+      if (source) incoming[input.name] = source;
+    }
+    connections.set(id, incoming);
+    for (const [source] of Object.values(incoming)) visit(nodes.get(source));
+  }
+  outputNodes.forEach(visit);
+  return {
+    nodes: active2.filter((node) => needed.has(String(node.id))),
+    connections
+  };
+}
+function canvasNodeTitle(node) {
+  const properties = node.properties ?? {};
+  if (properties.sdppp_visible_if && typeof properties.lm_visible_title === "string")
+    return `#${properties.lm_visible_title.replace(/^[.#]/, "")}`;
+  if (node.title && /^[#.]/.test(node.title)) return node.title;
+  return typeof properties.sdppp_widgetable_title === "string" ? properties.sdppp_widgetable_title : node.title ?? node.type;
+}
+function fieldSchema(definition, field, values) {
+  const direct = definition?.input?.required?.[field] ?? definition?.input?.optional?.[field];
+  if (direct) return direct;
+  const [parent, child] = field.split(".");
+  const root = definition?.input?.required?.[parent] ?? definition?.input?.optional?.[parent];
+  const options = root?.[1];
+  const nested = options?.options?.find(
+    (option) => option.key === values[parent]
+  )?.inputs;
+  return nested?.required?.[child] ?? nested?.optional?.[child];
+}
+function readWorkflowDescriptor(value, workflow, sdppp2) {
+  const explicit = value?.declaration === "comfdex";
+  if (explicit && value.schemaVersion !== 1)
+    throw new AppError(
+      "WORKFLOW_PROFILE",
+      "Comfdex \u58F0\u660E\u7248\u672C\u4E0D\u53D7\u652F\u6301\uFF0C\u8BF7\u68C0\u67E5\u5DE5\u4F5C\u6D41\u58F0\u660E\u3002"
+    );
+  let controls = value?.controls ?? declaredWorkflowControls(workflow);
+  if (explicit) {
+    const declarations = [value.controls === void 0 ? [] : value.controls];
+    if (value.profiles !== void 0) {
+      if (!Array.isArray(value.profiles))
+        throw new AppError(
+          "WORKFLOW_PROFILE",
+          "\u5DE5\u4F5C\u6D41\u7684\u6A21\u578B\u5206\u652F\u58F0\u660E\u683C\u5F0F\u4E0D\u6B63\u786E\u3002"
+        );
+      declarations.push(
+        ...value.profiles.map((profile) => profile?.controls)
+      );
+    }
+    if (declarations.some((list) => !Array.isArray(list)))
+      throw new AppError("WORKFLOW_PROFILE", "\u524D\u53F0\u8282\u70B9\u58F0\u660E\u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
+    controls = declarations.flat();
+  }
+  if (!Array.isArray(controls))
+    throw new AppError("WORKFLOW_PROFILE", "\u524D\u53F0\u8282\u70B9\u58F0\u660E\u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
+  for (const control of controls) {
+    if (!control || typeof control.label !== "string" || control.hint !== void 0 && typeof control.hint !== "string" || control.options && (!Array.isArray(control.options) || control.options.some((option) => typeof option !== "string")) || !workflow[control.nodeId] || !["string", "number", "boolean"].includes(
+      typeof workflow[control.nodeId].inputs[control.field]
+    ))
+      throw new AppError("WORKFLOW_PROFILE", "\u524D\u53F0\u8282\u70B9\u58F0\u660E\u5F15\u7528\u4E86\u65E0\u6548\u53C2\u6570\u3002");
+    if (control.when && (!workflow[control.when.nodeId] || !(control.when.field in workflow[control.when.nodeId].inputs)))
+      throw new AppError("WORKFLOW_PROFILE", "\u524D\u53F0\u8282\u70B9\u7684\u663E\u793A\u6761\u4EF6\u5F15\u7528\u65E0\u6548\u3002");
+  }
+  if (explicit) {
+    const unique = /* @__PURE__ */ new Map();
+    for (const control of controls)
+      unique.set(`${control.nodeId}:${control.field}`, control);
+    controls = [...unique.values()];
+  }
+  const declaration = explicit ? { declaration: "comfdex" } : {};
+  if (!value?.profiles) return { ...declaration, sdppp: sdppp2, controls };
+  if (value.schemaVersion !== 1 || !Array.isArray(value.profiles))
+    throw new AppError("WORKFLOW_PROFILE", "\u5DE5\u4F5C\u6D41\u7684\u6A21\u578B\u5206\u652F\u58F0\u660E\u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
+  const ids = /* @__PURE__ */ new Set();
+  for (const profile of value.profiles) {
+    if (!profile || typeof profile.id !== "string" || ids.has(profile.id) || typeof profile.model !== "string" || typeof profile.mode !== "string" || !Array.isArray(profile.selectors) || !Array.isArray(profile.controls))
+      throw new AppError("WORKFLOW_PROFILE", "\u5DE5\u4F5C\u6D41\u7684\u6A21\u578B\u5206\u652F\u58F0\u660E\u4E0D\u5B8C\u6574\u3002");
+    ids.add(profile.id);
+    for (const field of [...profile.selectors, ...profile.controls]) {
+      if (!workflow[field.nodeId] || !(field.field in workflow[field.nodeId].inputs))
+        throw new AppError("WORKFLOW_PROFILE", "\u6A21\u578B\u5206\u652F\u5F15\u7528\u4E86\u4E0D\u5B58\u5728\u7684\u53C2\u6570\u3002");
+    }
+    if (profile.selectors.some((selector) => typeof selector.value !== "boolean"))
+      throw new AppError("WORKFLOW_PROFILE", "\u6A21\u578B\u5206\u652F\u9009\u62E9\u5668\u9700\u8981\u5E03\u5C14\u503C\u3002");
+    for (const control of profile.controls) {
+      if (typeof control.label !== "string" || !["string", "number", "boolean"].includes(
+        typeof workflow[control.nodeId].inputs[control.field]
+      ) || control.options && (!Array.isArray(control.options) || control.options.some((option) => typeof option !== "string")))
+        throw new AppError("WORKFLOW_PROFILE", "\u6A21\u578B\u5206\u652F\u63A7\u4EF6\u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
+      if (control.when && (!workflow[control.when.nodeId] || !(control.when.field in workflow[control.when.nodeId].inputs)))
+        throw new AppError("WORKFLOW_PROFILE", "\u6A21\u578B\u5206\u652F\u7684\u663E\u793A\u6761\u4EF6\u5F15\u7528\u65E0\u6548\u3002");
+    }
+  }
+  const declared = new Set(
+    controls.map((control) => `${control.nodeId}:${control.field}`)
+  );
+  return {
+    ...declaration,
+    profiles: value.profiles.map((profile) => ({
+      ...profile,
+      controls: profile.controls.filter(
+        (control) => declared.has(`${control.nodeId}:${control.field}`)
+      )
+    })),
+    sdppp: sdppp2,
+    controls
+  };
+}
+function parseWorkflowDocument(text, catalog) {
+  const value = parseWorkflowJson(text);
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new AppError("WORKFLOW_FORMAT", "\u8BF7\u9009\u62E9 ComfyUI \u5DE5\u4F5C\u6D41 JSON\u3002");
+  if (!Array.isArray(value.nodes)) {
+    const workflow2 = parseWorkflow(text);
+    return {
+      workflow: workflow2,
+      descriptor: readWorkflowDescriptor(
+        void 0,
+        workflow2,
+        Object.values(workflow2).some(
+          (node) => /sdppp|sd-ppp/i.test(node.class_type)
+        )
+      )
+    };
+  }
+  if (!value.nodes.length || !Array.isArray(value.links))
+    throw new AppError("WORKFLOW_UI_FORMAT", "\u8282\u70B9\u753B\u5E03\u683C\u5F0F\u4E3A\u7A7A\u6216\u7F3A\u5C11\u8FDE\u7EBF\u3002");
+  if (!catalog)
+    throw new AppError(
+      "WORKFLOW_CATALOG",
+      "\u8BF7\u5148\u8FDE\u63A5 ComfyUI\uFF0C\u8BFB\u53D6\u8282\u70B9\u5217\u8868\u540E\u518D\u5BFC\u5165\u8282\u70B9\u753B\u5E03\u683C\u5F0F\u3002"
+    );
+  const graph = activeCanvasGraph(value, catalog);
+  const workflow = {};
+  for (const node of graph.nodes) {
+    if (!catalog[node.type])
+      throw new AppError(
+        "WORKFLOW_NODE",
+        `\u8282\u70B9 ${node.type} \u65E0\u6CD5\u8F6C\u6362\uFF0C\u8BF7\u6838\u5BF9\u4F9D\u8D56\u6216\u6539\u4E3A\u5BFC\u5165 API JSON\u3002`
+      );
+    const inputs = {};
+    const mappedWidgets = node.inputs?.filter((input) => input.widget) ?? [];
+    const widgets = mappedWidgets.length ? mappedWidgets : Object.entries({
+      ...catalog[node.type].input?.required,
+      ...catalog[node.type].input?.optional
+    }).filter(
+      ([, schema]) => Array.isArray(schema[0]) || ["INT", "FLOAT", "BOOLEAN", "STRING", "COMBO"].includes(
+        String(schema[0])
+      )
+    ).map(([name]) => ({ name }));
+    const values = node.widgets_values;
+    let cursor = 0;
+    if (Array.isArray(values) && values.length && !widgets.length && ![
+      "Power Lora Loader (rgthree)",
+      "easy showAnything",
+      "Image Comparer (rgthree)"
+    ].includes(node.type))
+      throw new AppError(
+        "WORKFLOW_WIDGETS",
+        `\u8282\u70B9 ${node.type} \u7F3A\u5C11\u63A7\u4EF6\u6620\u5C04\uFF0C\u8BF7\u5BFC\u51FA API \u683C\u5F0F\u540E\u5BFC\u5165\u3002`
+      );
+    for (const widget of widgets) {
+      const schema = fieldSchema(catalog[node.type], widget.name, inputs);
+      if (schema?.[1]?.forceInput) continue;
+      if (schema && !Array.isArray(schema[0]) && ![
+        "STRING",
+        "INT",
+        "FLOAT",
+        "BOOLEAN",
+        "COMBO",
+        "COMFY_DYNAMICCOMBO_V3",
+        "GHCOLOR"
+      ].includes(String(schema[0])))
+        continue;
+      if (Array.isArray(values)) {
+        if (cursor >= values.length)
+          throw new AppError(
+            "WORKFLOW_WIDGETS",
+            `\u8282\u70B9 ${node.type} \u7684\u63A7\u4EF6\u503C\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u5BFC\u51FA API \u683C\u5F0F\u3002`
+          );
+        inputs[widget.name] = values[cursor++];
+        if (schema?.[1]?.control_after_generate)
+          cursor++;
+      } else if (values && widget.name in values)
+        inputs[widget.name] = values[widget.name];
+    }
+    if (node.type === "Power Lora Loader (rgthree)" && Array.isArray(values)) {
+      let index = 1;
+      for (const value2 of values) {
+        if (value2 && typeof value2 === "object" && "lora" in value2 && "on" in value2)
+          inputs[`lora_${index++}`] = value2;
+      }
+    }
+    Object.assign(inputs, graph.connections.get(String(node.id)));
+    workflow[String(node.id)] = {
+      class_type: node.type,
+      inputs,
+      _meta: {
+        title: canvasNodeTitle(node),
+        ...typeof node.properties?.["#sdppp_label"] === "string" ? { comfdex_hint: node.properties["#sdppp_label"] } : {}
+      }
+    };
+  }
+  const parsed = parseWorkflow(JSON.stringify(workflow));
+  const controls = declaredWorkflowControls(parsed);
+  for (const control of controls) {
+    const node = value.nodes.find(
+      (node2) => String(node2.id) === control.nodeId
+    );
+    const condition = node?.properties?.sdppp_visible_if;
+    if (condition?.node_id !== void 0 && typeof condition.value === "boolean")
+      control.when = {
+        nodeId: String(condition.node_id),
+        field: "value",
+        value: condition.value
+      };
+  }
+  const sdppp2 = value.nodes.some(
+    (node) => /sdppp|sd-ppp/i.test(node.type) || Object.keys(node.properties ?? {}).some((key) => /sdppp/i.test(key))
+  );
+  return {
+    workflow: parsed,
+    descriptor: readWorkflowDescriptor(
+      hasComfdexDeclaration(value) ? { ...value.extra.comfdex, declaration: "comfdex" } : { controls },
+      parsed,
+      !hasComfdexDeclaration(value) && sdppp2
+    )
+  };
+}
+function prepareBasicWorkflow(document2, toolId, catalog) {
+  if (toolId !== "cutout") return document2;
+  const workflow = { ...document2.workflow };
+  const controls = document2.descriptor.controls ?? declaredWorkflowControls(workflow);
+  const modes = /* @__PURE__ */ new Map();
+  for (const [id, node] of Object.entries(workflow)) {
+    if (node.class_type !== "LMCutoutPreset") continue;
+    const options = comboOptions(
+      catalog?.LMCutoutPreset?.input?.required?.mode
+    ) ?? ["2MP\u8F93\u51FA", "4MP\u8F93\u51FA", "\u539F\u56FE\u5C3A\u5BF8\u8F93\u51FA\uFF084MP\u751F\u6210\u900F\u660E\u901A\u9053\uFF09"];
+    const native = options.find(
+      (option) => option.startsWith("\u539F\u56FE\u5C3A\u5BF8\u8F93\u51FA") && option.includes("4MP")
+    ) ?? options.find((option) => option.startsWith("\u539F\u56FE\u5C3A\u5BF8\u8F93\u51FA"));
+    if (!native)
+      throw new AppError(
+        "CUTOUT_MODE",
+        "\u62A0\u56FE\u8282\u70B9\u7F3A\u5C11\u539F\u56FE\u5C3A\u5BF8\u8F93\u51FA\u6A21\u5F0F\uFF0C\u8BF7\u66F4\u65B0\u8282\u70B9\u540E\u91CD\u65B0\u8BFB\u53D6\u3002"
+      );
+    const choices = options.filter(
+      (option) => ["2MP\u8F93\u51FA", "4MP\u8F93\u51FA", native].includes(option)
+    );
+    modes.set(id, choices);
+    const current = String(node.inputs.mode);
+    workflow[id] = {
+      ...node,
+      inputs: {
+        ...node.inputs,
+        mode: current.startsWith("\u539F\u56FE\u5C3A\u5BF8\u8F93\u51FA") ? native : current
+      }
+    };
+  }
+  return {
+    workflow,
+    descriptor: {
+      ...document2.descriptor,
+      controls: controls.map(
+        (control) => modes.has(control.nodeId) && control.field === "mode" ? {
+          ...control,
+          label: "\u8F93\u51FA\u5C3A\u5BF8",
+          options: modes.get(control.nodeId),
+          hint: "2MP\u30014MP \u4E0E\u539F\u56FE\u5C3A\u5BF8\u4E09\u6863\u3002\u539F\u56FE\u6863\u6CBF\u7528\u900F\u660E\u901A\u9053\u4E0E edge_matted \u8FB9\u7F18\u4F18\u5316\u3002"
+        } : control
+      )
+    }
+  };
+}
+function selectWorkflowProfile(workflow, profile, options) {
+  const copy = parseWorkflow(JSON.stringify(workflow));
+  for (const [nodeId, node] of Object.entries(copy)) {
+    const mask = node._meta?.comfdex_mask;
+    if (!mask || node.class_type !== "LoadImage") continue;
+    let used = false;
+    const maskId = `comfdex_mask_${nodeId}`;
+    for (const target of Object.values(copy))
+      for (const [field, value] of Object.entries(target.inputs)) {
+        if (Array.isArray(value) && value[0] === nodeId && value[1] === 1) {
+          if (field === "alpha" && ["JoinImageWithAlpha", "LMSeedVR2Finish"].includes(target.class_type))
+            continue;
+          target.inputs[field] = [maskId, 0];
+          used = true;
+        }
+      }
+    if (used && copy[maskId])
+      throw new AppError(
+        "WORKFLOW_MASK",
+        "\u5DE5\u4F5C\u6D41\u4E2D\u7684\u906E\u7F69\u8282\u70B9\u540D\u79F0\u51B2\u7A81\uFF0C\u8BF7\u91CD\u65B0\u5BFC\u5165\u3002"
+      );
+    if (used)
+      copy[maskId] = {
+        class_type: "LoadImageMask",
+        inputs: { image: mask, channel: "red" },
+        _meta: { title: ".Comfdex \u56FE\u50CF\u906E\u7F69" }
+      };
+  }
+  if (options?.preserveBranches) return copy;
+  for (const selector of profile?.selectors ?? []) {
+    if (!copy[selector.nodeId] || !(selector.field in copy[selector.nodeId].inputs))
+      throw new AppError(
+        "WORKFLOW_PROFILE",
+        "\u6A21\u578B\u9009\u62E9\u5668\u5DF2\u5931\u6548\uFF0C\u8BF7\u91CD\u65B0\u5BFC\u5165\u5DE5\u4F5C\u6D41\u3002"
+      );
+    copy[selector.nodeId].inputs[selector.field] = selector.value;
+  }
+  const visiting = /* @__PURE__ */ new Set();
+  function booleanValue(value) {
+    if (typeof value === "boolean") return value;
+    if (!Array.isArray(value)) return void 0;
+    const id = String(value[0]);
+    const node = copy[id];
+    if (!node || !["PrimitiveBoolean", "ComfySwitchNode"].includes(node.class_type))
+      return void 0;
+    if (visiting.has(id))
+      throw new AppError("WORKFLOW_CYCLE", "\u5DE5\u4F5C\u6D41\u5305\u542B\u5FAA\u73AF\u9009\u62E9\u5668\u3002");
+    visiting.add(id);
+    let result;
+    if (node.class_type === "PrimitiveBoolean") {
+      result = booleanValue(node.inputs.value);
+    } else {
+      const selected = booleanValue(node.inputs.switch);
+      if (selected !== void 0)
+        result = booleanValue(node.inputs[selected ? "on_true" : "on_false"]);
+    }
+    visiting.delete(id);
+    return result;
+  }
+  for (const node of Object.values(copy)) {
+    if (node.class_type !== "ComfySwitchNode") continue;
+    const selected = booleanValue(node.inputs.switch);
+    if (selected !== void 0)
+      delete node.inputs[selected ? "on_false" : "on_true"];
+  }
+  const outputIds = Object.entries(copy).filter(
+    ([, node]) => ["SaveImage", "PreviewImage"].includes(node.class_type)
+  ).map(([id]) => id);
+  if (!profile || !outputIds.length) return copy;
+  const needed = /* @__PURE__ */ new Set();
+  function visit(id) {
+    if (needed.has(id)) return;
+    const node = copy[id];
+    if (!node) throw new AppError("WORKFLOW_LINK", "\u5206\u652F\u5F15\u7528\u4E86\u4E0D\u5B58\u5728\u7684\u8282\u70B9\u3002");
+    needed.add(id);
+    for (const value of Object.values(node.inputs)) {
+      if (Array.isArray(value) && value.length === 2 && typeof value[0] === "string" && Number.isInteger(value[1]))
+        visit(value[0]);
+    }
+  }
+  outputIds.forEach(visit);
+  return Object.fromEntries(
+    Object.entries(copy).filter(([id]) => needed.has(id))
+  );
+}
+
+// ../src/services/job-progress.ts
+var JobProgress = class {
+  constructor(graph) {
+    __publicField(this, "current", "");
+    __publicField(this, "completed", /* @__PURE__ */ new Set());
+    __publicField(this, "value", 5);
+    __publicField(this, "weights");
+    __publicField(this, "regions");
+    this.regions = new Set(
+      Object.entries(graph).filter(
+        ([, node]) => /RegionEdit|SelectionRegion/.test(node.class_type)
+      ).map(([id]) => id)
+    );
+    this.weights = Object.fromEntries(
+      Object.entries(graph).map(([id, node]) => [
+        id,
+        /RegionEdit|SelectionRegion|Sampler/.test(node.class_type) ? 60 : /Encode|Decode/.test(node.class_type) ? 12 : 1
+      ])
+    );
+  }
+  update(event) {
+    if (event.type === "comfdex_progress" && Number.isFinite(event.fraction)) {
+      this.value = Math.max(
+        this.value,
+        8 + Math.max(0, Math.min(1, event.fraction)) * 82
+      );
+      return { progress: this.value, progressPhase: event.phase };
+    }
+    if (event.type === "execution_cached")
+      event.nodes?.forEach((node) => this.completed.add(node));
+    if (event.type === "executing") {
+      if (this.current) this.completed.add(this.current);
+      this.current = event.node ?? "";
+    }
+    const total = Object.values(this.weights).reduce((sum, weight) => sum + weight, 0) || 1;
+    const finished = [...this.completed].reduce(
+      (sum, node) => sum + (this.weights[node] ?? 0),
+      0
+    );
+    const fraction = event.type === "progress" && !this.regions.has(event.node ?? this.current) && event.max && Number.isFinite(event.value) ? Math.max(0, Math.min(0.95, event.value / event.max)) : 0;
+    const current = (this.weights[event.node ?? this.current] ?? 0) * fraction;
+    this.value = Math.max(
+      this.value,
+      Math.min(90, 8 + 82 * (finished + current) / total)
+    );
+    return { progress: this.value };
+  }
+};
+
+// ../src/ui/catalog.ts
+var tools = [
+  {
+    id: "cutout",
+    section: "basic",
+    name: "\u667A\u80FD\u62A0\u56FE",
+    english: "REMOVE BACKGROUND",
+    description: "\u5206\u79BB\u4E3B\u4F53\u4E0E\u80CC\u666F\uFF0C\u4FDD\u7559\u900F\u660E\u8F93\u51FA\u3002",
+    note: "\u8FB9\u7F18\u7EC6\u5316 / \u900F\u660E\u56FE\u5C42",
+    icon: "cutout",
+    featured: true,
+    workflowNames: ["Qwen\u4E00\u952E\u62A0\u56FE", "Qwen\u62A0\u56FE"]
+  },
+  {
+    id: "outpaint",
+    section: "basic",
+    name: "\u667A\u80FD\u6269\u56FE",
+    english: "EXPAND CANVAS",
+    description: "\u6309\u9009\u533A\u8865\u5168\u753B\u9762\uFF0C\u4FDD\u7559\u9009\u533A\u5916\u7684\u539F\u56FE\u3002",
+    note: "\u9009\u533A\u751F\u6210 / \u533A\u57DF\u5916\u4FDD\u62A4",
+    icon: "expand",
+    workflowNames: ["Qwen\u4E00\u952E\u6269\u56FE"]
+  },
+  {
+    id: "remove",
+    section: "basic",
+    name: "\u5BF9\u8C61\u79FB\u9664",
+    english: "CLEAN UP",
+    description: "\u4EE5\u9009\u533A\u5B9A\u4F4D\uFF0C\u8BA9\u591A\u4F59\u7684\u5143\u7D20\u9000\u573A\u3002",
+    note: "\u9009\u533A\u8F93\u5165 / \u5185\u5BB9\u4FEE\u8865",
+    icon: "erase",
+    workflowNames: ["Qwen\u4E00\u952E\u79FB\u9664", "QWEN\u9009\u533A\u7269\u4F53\u79FB\u9664"]
+  },
+  {
+    id: "upscale",
+    section: "basic",
+    name: "\u8D85\u6E05\u589E\u5F3A",
+    english: "REFINE DETAILS",
+    description: "\u653E\u5927\u753B\u9762\uFF0C\u4E3A\u7EC6\u8282\u63D0\u4F9B\u66F4\u591A\u8868\u8FBE\u3002",
+    note: "800\u4E07\u50CF\u7D20 / \u539F\u56FE\u6821\u8272",
+    icon: "upscale",
+    workflowNames: ["SeedVR2\u65E0\u611F\u8D85\u5206_8MP"]
+  },
+  {
+    id: "image-edit",
+    section: "basic",
+    name: "\u56FE\u50CF\u7F16\u8F91",
+    english: "IMAGE EDITING",
+    description: "\u9009\u62E9\u4E3B\u6A21\u578B\uFF0C\u8BA9\u7F16\u8F91\u53C2\u6570\u8DDF\u968F\u4F60\u7684\u5DE5\u4F5C\u6D41\u3002",
+    note: "FLUX3 / Qwen \xB7 \u5355\u56FE / \u591A\u56FE",
+    icon: "edit",
+    workflowNames: ["Comfdex\u7EDF\u4E00\u7F16\u8F91_FLUX3_Qwen"]
+  }
+];
+
+// ../src/services/tasks.ts
+function canWriteToDocument(expected, current) {
+  return !!expected && !!current && expected.id === current.id && expected.sessionId === current.sessionId && expected.name === current.name && expected.width === current.width && expected.height === current.height && expected.layerIds.every((id) => current.layerIds.includes(id));
+}
+
+// ../src/host/write-result.ts
+async function writeResult(photoshop2, sessionId2, source, target, image, name, options = {}) {
+  let failure;
+  try {
+    return await photoshop2.core.executeAsModal(
+      async (context) => {
+        try {
+          return await writeResultInModal(
+            photoshop2,
+            sessionId2,
+            source,
+            target,
+            image,
+            name,
+            context,
+            options
+          );
+        } catch (error) {
+          failure = error;
+          throw error;
+        }
+      },
+      { commandName: name }
+    );
+  } catch (error) {
+    throw failure ?? error;
+  }
+}
+async function writeResultInModal(photoshop2, sessionId2, source, target, image, name, context, options = {}) {
+  if (!photoshop2.app.documents.length)
+    throw new AppError("PS_DOCUMENT_CHANGED", "\u8BF7\u6253\u5F00\u539F\u6587\u6863\uFF0C\u518D\u70B9\u51FB\u91CD\u8BD5\u56DE\u5199\u3002");
+  const document2 = photoshop2.app.activeDocument;
+  const current = inspectDocument(document2, sessionId2);
+  const layerIds = [];
+  function collect(layers2) {
+    for (const layer of layers2) {
+      layerIds.push(layer.id);
+      if (layer.layers) collect(layer.layers);
+    }
+  }
+  collect(document2.layers);
+  if (!canWriteToDocument(source, { ...current, layerIds }))
+    throw new AppError(
+      "PS_DOCUMENT_CHANGED",
+      "\u539F\u6587\u6863\u5DF2\u5207\u6362\u3001\u5173\u95ED\u6216\u5C3A\u5BF8/\u6765\u6E90\u56FE\u5C42\u5DF2\u6539\u53D8\u3002\u8BF7\u6062\u590D\u539F\u6587\u6863\u540E\u91CD\u8BD5\u56DE\u5199\u3002"
+    );
+  const reference = options.naturalColor ? options.colorReference ?? await captureColorReference(
+    photoshop2,
+    document2,
+    options.colorAnalysisBounds ?? target,
+    options.colorAnalysisExcludedMask
+  ) : void 0;
+  if (reference) options.onColorReference?.(reference);
+  if (context.isCancelled)
+    throw new AppError("PS_CANCELLED", "\u56DE\u5199\u5DF2\u53D6\u6D88\uFF0C\u7ED3\u679C\u5DF2\u4FDD\u7559\u3002");
+  const history = await context.hostControl.suspendHistory({
+    documentID: document2.id,
+    name
+  });
+  let color = { status: "off" };
+  try {
+    const layer = await document2.createLayer({ name });
+    await putDocumentPixels(photoshop2, document2, layer.id, image, target);
+    if (options.naturalColor)
+      color = await applyNaturalColor(
+        photoshop2,
+        document2,
+        layer.id,
+        target,
+        reference,
+        options.naturalColorSettings,
+        options.colorAnalysisBounds,
+        options.colorAnalysisTarget
+      );
+    if (options.naturalColor && color.status !== "applied" && options.colorFallbackImage) {
+      const fallback = options.colorFallbackImage;
+      if (fallback.width !== image.width || fallback.height !== image.height)
+        throw new AppError("PS_WRITE", "\u6269\u56FE\u5907\u7528\u7ED3\u679C\u5C3A\u5BF8\u4E0D\u4E00\u81F4\u3002");
+      await putDocumentPixels(photoshop2, document2, layer.id, fallback, target);
+    }
+    if (context.isCancelled)
+      throw new AppError("PS_CANCELLED", "\u56DE\u5199\u5DF2\u53D6\u6D88\uFF0C\u7ED3\u679C\u5DF2\u4FDD\u7559\u3002");
+    await context.hostControl.resumeHistory(history, true);
+    try {
+      options.onNaturalColor?.(color);
+    } catch {
+    }
+    return layer.id;
+  } catch (error) {
+    try {
+      await context.hostControl.resumeHistory(history, false);
+    } catch {
+      throw new AppError(
+        "PS_ROLLBACK",
+        "\u56DE\u5199\u53CA\u64A4\u9500\u672A\u5B8C\u6210\uFF0C\u8BF7\u5148\u68C0\u67E5\u6587\u6863\u56FE\u5C42\u540E\u91CD\u8F7D\u63D2\u4EF6\uFF0C\u907F\u514D\u91CD\u590D\u56DE\u5199\u3002"
+      );
+    }
+    const details = error && typeof error === "object" && "message" in error ? String(error.message).slice(0, 240) : "\u5BBF\u4E3B\u64CD\u4F5C\u672A\u5B8C\u6210";
+    throw new AppError(
+      "PS_WRITE",
+      `Photoshop \u56DE\u5199\u5931\u8D25\uFF0C\u7ED3\u679C\u5DF2\u4FDD\u7559\u3002${details}`
+    );
+  }
+}
+
+// ../src/host/basic-jobs.ts
+var BasicJobs = class {
+  constructor(photoshop2, sessionId2, cache, naturalColorEnabled = async () => false) {
+    this.photoshop = photoshop2;
+    this.sessionId = sessionId2;
+    this.cache = cache;
+    this.naturalColorEnabled = naturalColorEnabled;
+    __publicField(this, "job", null);
+    __publicField(this, "requestId", "");
+    __publicField(this, "captured");
+    __publicField(this, "target");
+    __publicField(this, "outputRegion");
+    __publicField(this, "croppedOutput", false);
+    __publicField(this, "outputNode");
+    __publicField(this, "losslessWorkflow", false);
+    __publicField(this, "workflowCanvas");
+    __publicField(this, "outpaintCalibration");
+    __publicField(this, "batch");
+    __publicField(this, "result");
+    __publicField(this, "retryAction");
+    __publicField(this, "rollbackFailed", false);
+    __publicField(this, "client");
+    __publicField(this, "unsubscribe");
+    __publicField(this, "cancelled", false);
+    __publicField(this, "runActive", false);
+    __publicField(this, "cancelOperation");
+  }
+  get() {
+    return this.job ? { ...this.job } : null;
+  }
+  recordNaturalColor(result) {
+    if (this.job)
+      this.job.naturalColorResults = [
+        ...this.job.naturalColorResults ?? [],
+        result
+      ];
+  }
+  async colorWriteOptions() {
+    const value = await this.naturalColorEnabled();
+    return typeof value === "boolean" ? { naturalColor: value } : value;
+  }
+  canWriteSdppp() {
+    return this.losslessWorkflow && this.runActive && !this.cancelled && !!this.job && ["queued", "running"].includes(this.job.status);
+  }
+  state(status, message) {
+    const stages = {
+      validating: 0,
+      uploading: 3,
+      queued: 5,
+      running: 8,
+      downloading: 94,
+      writing: 98,
+      completed: 100
+    };
+    if (this.job)
+      Object.assign(this.job, {
+        status,
+        message,
+        progress: Math.max(this.job.progress ?? 0, stages[status] ?? 0)
+      });
+  }
+  start(request) {
+    if (request.requestId === this.requestId && this.job) return this.get();
+    if (this.runActive || this.job && !["completed", "failed", "cancelled"].includes(this.job.status))
+      throw new AppError(
+        "TASK_BUSY",
+        "\u5DF2\u6709\u4EFB\u52A1\u6B63\u5728\u5904\u7406\uFF0C\u8BF7\u7B49\u5F85\u5B8C\u6210\u6216\u5904\u7406\u5F85\u56DE\u5199\u7ED3\u679C\u3002"
+      );
+    if (this.rollbackFailed)
+      throw new AppError("PS_ROLLBACK", "\u8BF7\u5148\u68C0\u67E5\u56DE\u5199\u56FE\u5C42\u5E76\u91CD\u8F7D\u63D2\u4EF6\u3002");
+    normalizeComfyUrl(request.url);
+    if (!tools.some((tool) => tool.id === request.toolId) && request.toolId !== "workflow" || !request.requestId || !Array.isArray(request.values))
+      throw new AppError("TASK_INPUT", "\u8FD0\u884C\u53C2\u6570\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u5DE5\u4F5C\u6D41\u3002");
+    this.requestId = request.requestId;
+    this.cancelled = false;
+    this.runActive = true;
+    this.captured = void 0;
+    this.result = void 0;
+    this.croppedOutput = false;
+    this.outputRegion = void 0;
+    this.outputNode = void 0;
+    this.losslessWorkflow = request.toolId === "workflow" && request.losslessWorkflow === true;
+    this.workflowCanvas = void 0;
+    this.outpaintCalibration = void 0;
+    this.batch = void 0;
+    this.retryAction = void 0;
+    this.job = {
+      id: createUuid(),
+      requestId: request.requestId,
+      toolId: request.toolId,
+      status: "validating",
+      message: "\u6B63\u5728\u6821\u9A8C\u5DE5\u4F5C\u6D41\u2026",
+      progress: 0
+    };
+    void this.run(request).catch((error) => this.fail(error)).finally(() => this.finishRun());
+    return this.get();
+  }
+  fail(error) {
+    if (this.cancelled) {
+      this.cancelState();
+      return;
+    }
+    const stage = this.job?.message.replace(/…$/, "") ?? "\u8FD0\u884C";
+    this.state("failed", `${stage}\u5931\u8D25\u3002${readableError(error)}`);
+  }
+  finishRun() {
+    this.unsubscribe?.();
+    this.unsubscribe = void 0;
+    this.runActive = false;
+    if (this.cancelled) {
+      this.cancelState();
+      this.result = void 0;
+      this.captured = void 0;
+      this.retryAction = void 0;
+      this.batch = void 0;
+    }
+  }
+  async checkpoint() {
+    await this.cancelOperation;
+    if (this.cancelled)
+      throw new AppError("TASK_CANCELLED", "\u5F53\u524D\u4EFB\u52A1\u5DF2\u6253\u65AD\u3002");
+  }
+  cancelState() {
+    if (this.job?.cancelFailed)
+      this.state("cancelling", "\u56DE\u4F20\u5DF2\u53D6\u6D88\uFF0C\u540E\u7AEF\u6253\u65AD\u5C1A\u672A\u786E\u8BA4\u3002\u8BF7\u91CD\u8BD5\u6253\u65AD\u3002");
+    else
+      this.state(
+        this.runActive ? "cancelling" : "cancelled",
+        this.runActive ? "\u6253\u65AD\u5DF2\u786E\u8BA4\uFF0C\u6B63\u5728\u7ED3\u675F\u5F53\u524D\u4EFB\u52A1\u2026" : "\u5DF2\u6253\u65AD\uFF0C\u5F53\u524D\u7ED3\u679C\u56DE\u5199\u5DF2\u53D6\u6D88\u3002"
+      );
+  }
+  async cancelBackend() {
+    try {
+      if (this.job.promptId && this.client)
+        await this.client.interrupt(this.job.promptId);
+      this.job.cancelFailed = false;
+    } catch (error) {
+      this.job.cancelFailed = true;
+      throw error;
+    } finally {
+      this.cancelState();
+    }
+  }
+  async interrupt(id) {
+    if (!this.job || this.job.id !== id || ["writing", "completed", "failed", "cancelled"].includes(this.job.status))
+      throw new AppError("TASK_INTERRUPT", "\u5F53\u524D\u9636\u6BB5\u65E0\u6CD5\u6253\u65AD\u3002");
+    if (this.cancelOperation) {
+      await this.cancelOperation;
+      return this.get();
+    }
+    this.cancelled = true;
+    this.retryAction = void 0;
+    this.state("cancelling", "\u6B63\u5728\u6253\u65AD\u5F53\u524D\u4EFB\u52A1\u2026");
+    this.cancelOperation = this.cancelBackend();
+    try {
+      await this.cancelOperation;
+      if (!this.runActive) this.finishRun();
+      return this.get();
+    } catch (error) {
+      throw error;
+    } finally {
+      this.cancelOperation = void 0;
+    }
+  }
+  async retry(id) {
+    if (!this.job || this.job.id !== id || this.job.status !== "write-pending" || !this.retryAction || this.rollbackFailed)
+      throw new AppError("TASK_RETRY", "\u5F53\u524D\u4EFB\u52A1\u6CA1\u6709\u53EF\u91CD\u8BD5\u7684\u7ED3\u679C\u3002");
+    const action = this.retryAction;
+    this.state("downloading", "\u6B63\u5728\u6062\u590D\u5DF2\u6709\u4EFB\u52A1\u2026");
+    this.runActive = true;
+    void action().catch((error) => this.fail(error)).finally(() => this.finishRun());
+    return this.get();
+  }
+  async run(request) {
+    const client = new ComfyClient(
+      request.url,
+      `${this.sessionId}-${this.job.id}`
+    );
+    this.client = client;
+    if (request.toolId === "workflow") return this.runCustom(request, client);
+    const tool = tools.find((tool2) => tool2.id === request.toolId);
+    if (!request.workflowText) {
+      const files = await client.listWorkflows();
+      if (!files.some((file) => file.path === request.path))
+        throw new AppError("TASK_WORKFLOW", "\u5DE5\u4F5C\u6D41\u5DF2\u79FB\u52A8\u6216\u5220\u9664\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9\u3002");
+    }
+    const catalog = await client.getNodes();
+    await this.checkpoint();
+    const document2 = prepareBasicWorkflow(
+      parseWorkflowDocument(
+        request.workflowText ?? await client.readWorkflow(request.path),
+        catalog
+      ),
+      request.toolId,
+      catalog
+    );
+    const profile = document2.descriptor.profiles?.find(
+      (profile2) => profile2.id === request.profileId
+    );
+    if (document2.descriptor.profiles?.length && !profile)
+      throw new AppError("TASK_PROFILE", "\u6A21\u578B\u5206\u652F\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u3002");
+    let graph = document2.workflow;
+    const controls = document2.descriptor.controls ?? declaredWorkflowControls(graph);
+    for (const value of request.values) {
+      const control = controls.find(
+        (control2) => control2.nodeId === value.nodeId && control2.field === value.field
+      );
+      if (!control)
+        throw new AppError(
+          "TASK_CONTROL",
+          "\u63D0\u4EA4\u4E86\u672A\u58F0\u660E\u7684\u8282\u70B9\u53C2\u6570\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u3002"
+        );
+      const previous = graph[value.nodeId]?.inputs[value.field];
+      if (typeof previous !== typeof value.value || typeof value.value === "number" && !Number.isFinite(value.value))
+        throw new AppError("TASK_CONTROL", "\u8282\u70B9\u53C2\u6570\u7C7B\u578B\u4E0D\u5339\u914D\u3002");
+      if (control?.options && !control.options.includes(String(value.value)))
+        throw new AppError(
+          "TASK_CONTROL",
+          "\u53C2\u6570\u9009\u9879\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u5DE5\u4F5C\u6D41\u3002"
+        );
+      graph = updateWorkflowInput(
+        graph,
+        value.nodeId,
+        value.field,
+        value.value
+      );
+    }
+    const active2 = selectWorkflowProfile(graph, profile);
+    const selectionOutpaint = request.toolId === "outpaint" ? Object.entries(active2).find(
+      ([, node]) => node.class_type === "LMSelectionOutpaintPrepare"
+    ) : void 0;
+    if (!Object.values(active2).some((node) => node.class_type === "SaveImage"))
+      throw new AppError(
+        "OUTPUT_FORMAT",
+        "\u57FA\u7840\u7F16\u8F91\u9700\u8981 SaveImage \u8F93\u51FA\u8282\u70B9\uFF0C\u8BF7\u8C03\u6574\u5DE5\u4F5C\u6D41\u540E\u91CD\u65B0\u8BFB\u53D6\u3002"
+      );
+    const primary = controls.find(
+      (control) => active2[control.nodeId]?.class_type === "LoadImage" && control.field === "image"
+    );
+    if (!primary)
+      throw new AppError(
+        "TASK_IMAGE",
+        "\u5DE5\u4F5C\u6D41\u9700\u8981\u58F0\u660E\u4E00\u4E2A LoadImage \u56FE\u7247\u5165\u53E3\u3002"
+      );
+    this.state("uploading", "\u6B63\u5728\u8BFB\u53D6\u5F53\u524D\u9009\u533A\u2026");
+    const captured = await readInput(this.photoshop, this.sessionId, {
+      ...defaultImageInput(),
+      range: request.fullReference || ["remove", "outpaint"].includes(request.toolId) ? "document" : "selection"
+    });
+    this.captured = captured;
+    await this.checkpoint();
+    this.job.noSelection = !captured.document.selection;
+    this.target = captureBounds(captured.document, defaultImageInput());
+    this.outputRegion = captured.region;
+    if (request.toolId === "remove" && !captured.document.selection)
+      throw new AppError("PS_SELECTION", "\u5BF9\u8C61\u79FB\u9664\u9700\u8981\u5148\u6846\u9009\u8981\u79FB\u9664\u7684\u5185\u5BB9\u3002");
+    if (request.toolId === "outpaint" && !captured.document.selection)
+      throw new AppError(
+        "PS_SELECTION",
+        "\u6269\u56FE\u9700\u8981\u5148\u5708\u9009\u5F85\u8865\u533A\u57DF\uFF0C\u53EF\u5305\u542B\u4E00\u90E8\u5206\u539F\u56FE\u3002"
+      );
+    if (request.toolId === "outpaint") {
+      if (!selectionOutpaint)
+        captured.mask = outpaintMask(
+          captured.image,
+          captured.region.width,
+          captured.region.height,
+          captured.mask
+        );
+      for (let i = 0; i < captured.image.length; i += 4) {
+        if (captured.image[i + 3] < 128) {
+          captured.image[i] = 128;
+          captured.image[i + 1] = 128;
+          captured.image[i + 2] = 128;
+          captured.image[i + 3] = 255;
+        }
+      }
+    }
+    const input = await uploadCapture(captured, client, this.cache);
+    graph = bindCapturedInput(
+      graph,
+      primary.nodeId,
+      primary.field,
+      request.toolId === "upscale" ? { ...input, mask: void 0 } : input
+    );
+    captured.image = new Uint8Array();
+    graph = selectWorkflowProfile(graph, profile);
+    await this.checkpoint();
+    const gridNodes = Object.entries(graph).filter(
+      ([, node]) => ["VAEDeGrid", "ComfdexGridRepair"].includes(node.class_type)
+    );
+    const decodedNodes = gridNodes.length ? gridNodes : Object.entries(graph).filter(
+      ([, node]) => /^VAEDecode/.test(node.class_type)
+    );
+    for (const [id, node] of gridNodes)
+      node.inputs.enabled = request.repairGrid !== false;
+    if (request.repairGrid !== false && decodedNodes.length) {
+      if (!catalog.ComfdexGridRepair)
+        throw new AppError(
+          "REGION_ADAPTER",
+          "\u7F51\u7EB9\u4FEE\u590D\u8282\u70B9\u672A\u52A0\u8F7D\uFF0C\u8BF7\u66F4\u65B0\u5185\u6838\u5E76\u91CD\u542F ComfyUI\u3002"
+        );
+      for (const [id, decoded] of decodedNodes) {
+        if (decoded.class_type === "ComfdexGridRepair") continue;
+        const repairId = `comfdex_grid_${id}`;
+        if (graph[repairId])
+          throw new AppError("WORKFLOW_NODE_ID", "\u7F51\u7EB9\u4FEE\u590D\u8282\u70B9\u540D\u79F0\u51B2\u7A81\u3002");
+        for (const target of Object.values(graph))
+          for (const [field, input2] of Object.entries(target.inputs))
+            if (Array.isArray(input2) && input2[0] === id && input2[1] === 0)
+              target.inputs[field] = [repairId, 0];
+        graph[repairId] = {
+          class_type: "ComfdexGridRepair",
+          inputs: { image: [id, 0], enabled: true }
+        };
+      }
+    }
+    const colorNodes = Object.values(graph).filter(
+      (node) => node.class_type === "LMColorMatch"
+    );
+    if (colorNodes.length) {
+      if (!catalog.ComfdexBoundaryColorMatch || graph.comfdex_color_mask)
+        throw new AppError(
+          "REGION_ADAPTER",
+          "\u63A5\u7F1D\u6821\u8272\u8282\u70B9\u4E0D\u53EF\u7528\uFF0C\u8BF7\u66F4\u65B0\u5185\u6838\u5E76\u91CD\u542F ComfyUI\u3002"
+        );
+      graph.comfdex_color_mask = {
+        class_type: "LoadImageMask",
+        inputs: {
+          image: graph[primary.nodeId]._meta.comfdex_mask,
+          channel: "red"
+        }
+      };
+      for (const node of colorNodes) {
+        node.class_type = "ComfdexBoundaryColorMatch";
+        node.inputs.mask = ["comfdex_color_mask", 0];
+      }
+    }
+    if (["remove", "outpaint"].includes(request.toolId)) {
+      const region = Object.values(graph).find(
+        (node) => node.class_type === "LMQwenRegionEdit"
+      );
+      const maskCropRemoval = request.toolId === "remove" && Object.values(graph).some(
+        (node) => node.class_type === "GH_MaskCropV2"
+      ) && Object.values(graph).some(
+        (node) => node.class_type === "GH_CropRestore"
+      );
+      if (!region && !maskCropRemoval && !selectionOutpaint || region && !catalog.ComfdexSelectionRegion)
+        throw new AppError(
+          "REGION_ADAPTER",
+          "\u9009\u533A\u533A\u57DF\u9002\u914D\u8282\u70B9\u672A\u52A0\u8F7D\uFF0C\u8BF7\u91CD\u542F\u672C\u5730 ComfyUI \u670D\u52A1\u3002"
+        );
+      graph.comfdex_selection = {
+        class_type: "LoadImageMask",
+        inputs: {
+          image: graph[primary.nodeId]._meta.comfdex_mask,
+          channel: "red"
+        }
+      };
+      if (region) {
+        region.class_type = "ComfdexSelectionRegion";
+        region.inputs.mask = ["comfdex_selection", 0];
+        region.inputs.repair_grid = request.repairGrid !== false;
+      }
+      if (selectionOutpaint)
+        graph[selectionOutpaint[0]].inputs.mask = ["comfdex_selection", 0];
+      if (!catalog.ComfdexSelectionOutput)
+        throw new AppError(
+          "REGION_ADAPTER",
+          "\u9009\u533A\u8F93\u51FA\u8282\u70B9\u672A\u52A0\u8F7D\uFF0C\u8BF7\u91CD\u542F\u672C\u5730 ComfyUI \u670D\u52A1\u3002"
+        );
+      for (const [id, node] of Object.entries(graph)) {
+        if (node.class_type !== "SaveImage") continue;
+        let output = node.inputs.images;
+        if (selectionOutpaint) {
+          if (!Array.isArray(output) || graph[String(output[0])]?.class_type !== "LMSelectionOutpaintComposite" || output[1] !== 0)
+            throw new AppError(
+              "REGION_ADAPTER",
+              "\u9009\u533A\u6269\u56FE\u9700\u8981\u4ECE\u539F\u4F4D\u8FD8\u539F\u8282\u70B9\u7684\u5B8C\u6574\u9884\u89C8\u8F93\u51FA\u4FDD\u5B58\u3002"
+            );
+          output = [output[0], 1];
+          this.outputNode ?? (this.outputNode = id);
+          if (!this.outpaintCalibration && catalog.ComfdexOutpaintColorProbe && catalog.PreviewImage) {
+            const probeId = "comfdex_outpaint_color_probe";
+            const rawNode = "comfdex_outpaint_color_raw";
+            const pairNode = "comfdex_outpaint_color_pair";
+            if ([probeId, rawNode, pairNode].some((key) => graph[key]))
+              throw new AppError(
+                "WORKFLOW_NODE_ID",
+                "\u6269\u56FE\u6821\u8272\u53C2\u8003\u8282\u70B9\u540D\u79F0\u51B2\u7A81\u3002"
+              );
+            const composite = graph[String(output[0])];
+            graph[probeId] = {
+              class_type: "ComfdexOutpaintColorProbe",
+              inputs: {
+                image: composite.inputs.image,
+                original: composite.inputs.original,
+                region: composite.inputs.region,
+                x: this.target.x,
+                y: this.target.y,
+                width: this.target.width,
+                height: this.target.height
+              }
+            };
+            graph[rawNode] = {
+              class_type: "PreviewImage",
+              inputs: { images: [probeId, 0] }
+            };
+            graph[pairNode] = {
+              class_type: "PreviewImage",
+              inputs: { images: [probeId, 1] }
+            };
+            this.outpaintCalibration = { rawNode, pairNode };
+          }
+        }
+        const cropId = `comfdex_crop_${id}`;
+        if (graph[cropId])
+          throw new AppError(
+            "WORKFLOW_NODE_ID",
+            "\u5DE5\u4F5C\u6D41\u9009\u533A\u8282\u70B9\u540D\u79F0\u51B2\u7A81\uFF0C\u8BF7\u91CD\u65B0\u5BFC\u5165\u3002"
+          );
+        graph[cropId] = {
+          class_type: "ComfdexSelectionOutput",
+          inputs: {
+            image: output,
+            mask: selectionOutpaint ? [selectionOutpaint[0], 5] : ["comfdex_selection", 0],
+            x: this.target.x,
+            y: this.target.y,
+            width: this.target.width,
+            height: this.target.height
+          }
+        };
+        node.inputs.images = [cropId, 0];
+      }
+      this.outputRegion = this.target;
+      this.croppedOutput = true;
+    }
+    for (const node of Object.values(graph))
+      if (node.class_type === "SaveImage")
+        node.inputs.filename_prefix = `Comfdex/${tool.id}`;
+    await this.submit(graph, catalog, client, tool.name);
+  }
+  async runCustom(request, client) {
+    if (typeof request.workflowText !== "string" || request.values.length)
+      throw new AppError(
+        "TASK_WORKFLOW",
+        "\u81EA\u5B9A\u4E49\u5DE5\u4F5C\u6D41\u5185\u5BB9\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9\u3002"
+      );
+    let graph = parseWorkflow(request.workflowText);
+    if (this.losslessWorkflow && request.workflowCanvasText) {
+      const canvas = parseWorkflowJson(request.workflowCanvasText);
+      if (!Array.isArray(canvas?.nodes) || !Array.isArray(canvas?.links))
+        throw new AppError("TASK_WORKFLOW", "\u5DE5\u4F5C\u6D41\u7684\u539F\u59CB\u753B\u5E03\u4FE1\u606F\u4E0D\u5B8C\u6574\u3002");
+      this.workflowCanvas = canvas;
+    }
+    const inputNodes = request.workflowInputNodes ?? [];
+    if (!Array.isArray(inputNodes) || inputNodes.length > 16 || inputNodes.some(
+      (id) => typeof id !== "string" || graph[id]?.class_type !== "LoadImage"
+    ))
+      throw new AppError(
+        "TASK_IMAGE",
+        "\u8BF7\u9009\u62E9\u6709\u6548\u7684 LoadImage \u4F5C\u4E3A PS \u56FE\u7247\u5165\u53E3\u3002"
+      );
+    if (request.workflowOutputNode || !this.losslessWorkflow) {
+      if (!request.workflowOutputNode || ![
+        "SaveImage",
+        ...this.losslessWorkflow ? ["PreviewImage"] : []
+      ].includes(graph[request.workflowOutputNode]?.class_type))
+        throw new AppError("OUTPUT_FORMAT", "\u8BF7\u9009\u62E9 SaveImage \u4F5C\u4E3A\u56DE\u4F20\u8F93\u51FA\u3002");
+    }
+    this.outputNode = request.workflowOutputNode;
+    if (request.workflowPrimaryInputNode && graph[request.workflowPrimaryInputNode]?.class_type !== "LoadImage")
+      throw new AppError(
+        "TASK_IMAGE",
+        "\u56DE\u4F20\u5BF9\u9F50\u5165\u53E3\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u5DE5\u4F5C\u6D41\u3002"
+      );
+    const catalog = await client.getNodes();
+    await this.checkpoint();
+    if (this.losslessWorkflow && !this.outputNode) {
+      await this.submit(graph, catalog, client, "\u81EA\u5B9A\u4E49\u5DE5\u4F5C\u6D41");
+      return;
+    }
+    this.state("uploading", "\u6B63\u5728\u786E\u8BA4\u53D6\u56FE\u8303\u56F4\u4E0E\u56DE\u4F20\u4F4D\u7F6E\u2026");
+    const primary = request.workflowPrimaryInputNode ?? Object.keys(graph).find((id) => graph[id].class_type === "LoadImage");
+    const node = primary ? graph[primary] : void 0;
+    const source = this.losslessWorkflow ? node?._meta?.comfdex_source : void 0;
+    let captured;
+    if (source && !inputNodes.length) {
+      const current = this.photoshop.app.documents.length ? inspectDocument(this.photoshop.app.activeDocument, this.sessionId) : void 0;
+      const expected = source.document;
+      const area = source.bounds;
+      if (!current || current.id !== source.documentId || source.image && source.image !== node?.inputs.image || expected && (expected.id !== current.id || expected.sessionId !== current.sessionId || expected.width !== current.width || expected.height !== current.height || expected.name !== current.name) || !area || ![area.x, area.y, area.width, area.height].every(
+        Number.isSafeInteger
+      ) || area.width <= 0 || area.height <= 0 || area.width * area.height > 1e8)
+        throw new AppError(
+          "PS_DOCUMENT_CHANGED",
+          "\u53D6\u56FE\u6765\u6E90\u5DF2\u53D8\u5316\uFF0C\u8BF7\u56DE\u5230\u539F\u6587\u6863\u5E76\u91CD\u65B0\u53D6\u56FE\u540E\u8FD0\u884C\u3002"
+        );
+      captured = {
+        document: expected ?? current,
+        region: { ...area },
+        image: new Uint8Array()
+      };
+    } else {
+      captured = await readInput(this.photoshop, this.sessionId, {
+        ...defaultImageInput(),
+        range: request.fullReference ? "document" : "selection"
+      });
+    }
+    this.captured = captured;
+    this.target = source && !inputNodes.length ? { ...captured.region } : captureBounds(captured.document, defaultImageInput());
+    this.outputRegion = captured.region;
+    this.job.noSelection = !captured.document.selection;
+    await this.checkpoint();
+    if (inputNodes.length) {
+      const input = await uploadCapture(captured, client, this.cache);
+      for (const id of new Set(inputNodes)) {
+        const previousMask = graph[id]._meta?.comfdex_mask;
+        const maskNode = graph[`comfdex_mask_${id}`];
+        if (previousMask && maskNode?.class_type === "LoadImageMask" && maskNode._meta?.title === ".Comfdex \u56FE\u50CF\u906E\u7F69" && maskNode.inputs.image === previousMask)
+          maskNode.inputs.image = input.mask;
+        graph = bindCapturedInput(graph, id, "image", input);
+      }
+    }
+    captured.image = new Uint8Array();
+    graph = selectWorkflowProfile(graph, void 0, {
+      preserveBranches: this.losslessWorkflow
+    });
+    if (this.losslessWorkflow)
+      graph = restoreWorkflowOutputSize(
+        graph,
+        primary,
+        this.outputNode,
+        catalog
+      );
+    if (!this.losslessWorkflow)
+      graph[this.outputNode].inputs.filename_prefix = "Comfdex/workflow";
+    await this.checkpoint();
+    await this.submit(graph, catalog, client, "\u81EA\u5B9A\u4E49\u7F16\u8F91");
+  }
+  async submit(graph, catalog, client, label) {
+    this.state(
+      "queued",
+      this.captured ? `${this.captured.document.selection ? "\u9009\u533A\u5DF2\u8BFB\u53D6" : "\u5F53\u524D\u65E0\u9009\u533A\uFF0C\u4F7F\u7528\u6574\u5E45\u753B\u5E03"}\uFF0C\u6B63\u5728\u63D0\u4EA4\u2026` : "\u6B63\u5728\u63D0\u4EA4\u5DE5\u4F5C\u6D41\u2026"
+    );
+    const requestedId = createUuid();
+    this.job.promptId = requestedId;
+    const progress = new JobProgress(graph);
+    let submitted;
+    try {
+      submitted = await client.submit(
+        graph,
+        catalog,
+        requestedId,
+        this.workflowCanvas
+      );
+      this.job.accepted = true;
+      this.job.promptId = submitted.promptId;
+      if (this.cancelled) {
+        await this.cancelOperation?.catch(() => {
+        });
+        await this.cancelBackend();
+      }
+      await this.checkpoint();
+    } catch (error) {
+      if (this.cancelled) throw error;
+      if (!(error instanceof AppError) || !["COMFY_TIMEOUT", "COMFY_NETWORK"].includes(error.code))
+        throw error;
+      this.job.promptId = requestedId;
+      this.retryAction = () => this.collect(client, requestedId, label);
+      this.state(
+        "write-pending",
+        "\u63D0\u4EA4\u54CD\u5E94\u4E2D\u65AD\uFF0C\u5DF2\u4FDD\u7559\u4EFB\u52A1\u6807\u8BC6\u3002\u70B9\u51FB\u91CD\u8BD5\u8BFB\u53D6\u5DF2\u6709\u4EFB\u52A1\u3002"
+      );
+      return;
+    }
+    this.job.promptId = submitted.promptId;
+    try {
+      this.unsubscribe = client.subscribe(submitted.promptId, (event) => {
+        if (this.cancelled || this.cancelOperation || this.job?.promptId !== event.promptId)
+          return;
+        Object.assign(this.job, progress.update(event));
+        if (event.phase) this.job.message = `\u6B63\u5728${event.phase}\u2026`;
+      });
+    } catch {
+    }
+    this.retryAction = () => this.collect(client, submitted.promptId, label);
+    await this.collect(client, submitted.promptId, label);
+  }
+  async collect(client, promptId, label) {
+    const deadline = Date.now() + 45 * 60 * 1e3;
+    try {
+      if (this.losslessWorkflow && !this.outputNode) {
+        let result = await client.getWorkflowResult(promptId);
+        while (!result) {
+          await this.checkpoint();
+          if (Date.now() > deadline)
+            throw new AppError(
+              "TASK_WAIT",
+              "\u5DE5\u4F5C\u6D41\u7B49\u5F85\u8D85\u65F6\uFF0C\u53EF\u91CD\u8BD5\u8BFB\u53D6\u5DF2\u6709\u4EFB\u52A1\u3002",
+              true
+            );
+          this.state("running", "\u5DE5\u4F5C\u6D41\u6B63\u5728\u8FD0\u884C\u2026");
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          result = await client.getWorkflowResult(promptId);
+        }
+        await this.checkpoint();
+        this.job.workflowOutputs = result;
+        this.retryAction = void 0;
+        this.state(
+          "completed",
+          `\u5DE5\u4F5C\u6D41\u5DF2\u5B8C\u6210\u3002${naturalColorSummary(this.job.naturalColorResults)}`
+        );
+        return;
+      }
+      let outputs = await client.getOutputs(promptId);
+      while (!outputs.length) {
+        await this.checkpoint();
+        if (this.job.status !== "running")
+          this.state("running", "ComfyUI \u6B63\u5728\u6392\u961F\u6216\u751F\u6210\uFF0C\u53EF\u7EE7\u7EED\u64CD\u4F5C\u5176\u4ED6\u9762\u677F\u2026");
+        if (Date.now() > deadline)
+          throw new AppError(
+            "TASK_WAIT",
+            "\u7B49\u5F85\u8D85\u8FC7 45 \u5206\u949F\uFF0C\u53EF\u91CD\u8BD5\u8BFB\u53D6\u5DF2\u6709\u4EFB\u52A1\u3002"
+          );
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        outputs = await client.getOutputs(promptId);
+      }
+      await this.checkpoint();
+      const selectedOutputs = outputs.filter(
+        (output2) => (output2.type === "output" || this.losslessWorkflow && output2.type === "temp") && /\.png$/i.test(output2.filename) && (!this.outputNode || output2.nodeId === this.outputNode)
+      );
+      const output = selectedOutputs[0];
+      if (!output)
+        throw new AppError(
+          "OUTPUT_FORMAT",
+          "\u56DE\u5199\u9700\u8981 SaveImage \u8F93\u51FA PNG \u56FE\u7247\u3002"
+        );
+      this.job.output = output;
+      if (this.outpaintCalibration) {
+        this.outpaintCalibration.rawAsset = outputs.find(
+          (asset) => asset.nodeId === this.outpaintCalibration.rawNode && /\.png$/i.test(asset.filename)
+        );
+        this.outpaintCalibration.pairAsset = outputs.find(
+          (asset) => asset.nodeId === this.outpaintCalibration.pairNode && /\.png$/i.test(asset.filename)
+        );
+      }
+      if (this.losslessWorkflow)
+        this.job.workflowOutputs = await client.getWorkflowResult(promptId);
+      if (this.losslessWorkflow && selectedOutputs.length > 1) {
+        this.batch = { assets: selectedOutputs, index: 0, layerIds: [] };
+        this.retryAction = () => this.writeBatch(client, label);
+        await this.writeBatch(client, label);
+        return;
+      }
+      this.state("downloading", "\u6B63\u5728\u4E0B\u8F7D\u5E76\u5BF9\u9F50\u7ED3\u679C\u2026");
+      const bytes = await client.download(output);
+      await this.checkpoint();
+      await this.cache?.write(bytes, `comfdex-${this.job.id}-result.png`);
+      const decoded = decodePng(bytes);
+      this.result = this.alignResult(decoded);
+      this.retryAction = () => this.write(label);
+      await this.write(label);
+    } catch (error) {
+      if (this.cancelled) throw error;
+      if (error instanceof AppError && [
+        "COMFY_EXECUTION",
+        "OUTPUT_EMPTY",
+        "OUTPUT_FORMAT",
+        "PNG_OUTPUT"
+      ].includes(error.code))
+        throw error;
+      this.state(
+        "write-pending",
+        `${readableError(error)} \u5DF2\u4FDD\u7559\u4EFB\u52A1\uFF0C\u53EF\u91CD\u8BD5\u83B7\u53D6/\u56DE\u5199\u3002`
+      );
+    }
+  }
+  alignResult(image) {
+    const target = this.target;
+    if (this.losslessWorkflow && image.width === target.width && image.height === target.height && this.outputRegion.x === target.x && this.outputRegion.y === target.y && this.outputRegion.width === target.width && this.outputRegion.height === target.height)
+      return image;
+    return prepareResult(
+      image,
+      this.outputRegion,
+      target,
+      this.losslessWorkflow || this.croppedOutput ? void 0 : this.captured.mask
+    );
+  }
+  async writeBatch(client, label) {
+    const batch = this.batch;
+    while (batch.index < batch.assets.length) {
+      await this.checkpoint();
+      const asset = batch.assets[batch.index];
+      this.job.output = asset;
+      if (!this.result) {
+        this.state(
+          "downloading",
+          `\u6B63\u5728\u8BFB\u53D6\u7B2C ${batch.index + 1} / ${batch.assets.length} \u5F20\u7ED3\u679C\u2026`
+        );
+        const bytes = await client.download(asset);
+        await this.checkpoint();
+        await this.cache?.write(
+          bytes,
+          `comfdex-${this.job.id}-result-${batch.index + 1}.png`
+        );
+        this.result = this.alignResult(decodePng(bytes));
+      }
+      await this.checkpoint();
+      this.state(
+        "writing",
+        `\u6B63\u5728\u56DE\u5199\u7B2C ${batch.index + 1} / ${batch.assets.length} \u5F20\u7ED3\u679C\u2026`
+      );
+      try {
+        const colorOptions = batch.colorOptions ?? (batch.colorOptions = await this.colorWriteOptions());
+        const layerId = await writeResult(
+          this.photoshop,
+          this.sessionId,
+          this.captured.document,
+          this.target,
+          this.result,
+          `Comfdex \xB7 ${label} \xB7 ${batch.index + 1}`,
+          {
+            ...colorOptions,
+            colorReference: batch.colorReference,
+            onColorReference: (reference) => {
+              batch.colorReference = reference;
+            },
+            onNaturalColor: (result) => this.recordNaturalColor(result)
+          }
+        );
+        batch.layerIds.push(layerId);
+        this.job.layerIds = [...batch.layerIds];
+        this.job.layerId = layerId;
+        batch.index++;
+        this.result = void 0;
+      } catch (error) {
+        this.rollbackFailed = error instanceof AppError && error.code === "PS_ROLLBACK";
+        this.state(
+          "write-pending",
+          `${readableError(error)} \u5DF2\u4FDD\u7559\u7B2C ${batch.index + 1} \u5F20\u7ED3\u679C\uFF0C\u91CD\u8BD5\u4E0D\u4F1A\u91CD\u590D\u5DF2\u5199\u5165\u7684\u56FE\u5C42\u3002`
+        );
+        return;
+      }
+    }
+    this.state(
+      "completed",
+      `\u5DF2\u56DE\u4F20 ${batch.layerIds.length} \u5F20\u3002${naturalColorSummary(this.job.naturalColorResults)}`
+    );
+    this.captured = void 0;
+    this.batch = void 0;
+    this.retryAction = void 0;
+  }
+  async write(label) {
+    await this.checkpoint();
+    this.state("writing", "\u6B63\u5728\u5199\u5165\u539F\u4F4D\u7F6E\u7684\u65B0\u56FE\u5C42\u2026");
+    try {
+      const colorOptions = await this.colorWriteOptions();
+      let image = this.result;
+      let outpaintOptions = {};
+      if (this.job.toolId === "outpaint" && colorOptions.naturalColor) {
+        const probe = this.outpaintCalibration;
+        if (!probe) {
+          outpaintOptions = {
+            colorReference: {
+              reason: "\u6269\u56FE\u771F\u5B9E\u6821\u8272\u53C2\u8003\u672A\u52A0\u8F7D\uFF0C\u8BF7\u91CD\u542F ComfyUI \u52A0\u8F7D\u65B0\u7248 Comfdex \u6269\u5C55\uFF1B\u672C\u6B21\u4FDD\u7559\u5DE5\u4F5C\u6D41\u539F\u8272"
+            }
+          };
+        } else {
+          if (!probe.raw || !probe.options) {
+            if (!probe.rawAsset || !probe.pairAsset)
+              throw new AppError(
+                "OUTPAINT_COLOR",
+                "\u6269\u56FE\u6821\u8272\u53C2\u8003\u5C1A\u672A\u8FD4\u56DE\uFF0C\u7ED3\u679C\u5DF2\u4FDD\u7559\uFF0C\u8BF7\u91CD\u8BD5\u56DE\u5199\u3002"
+              );
+            this.state("writing", "\u6B63\u5728\u5339\u914D\u6269\u56FE\u989C\u8272\u2026");
+            const [rawBytes, pairBytes] = await Promise.all([
+              this.client.download(probe.rawAsset),
+              this.client.download(probe.pairAsset)
+            ]);
+            await this.checkpoint();
+            const raw = decodePng(rawBytes), pair = decodePng(pairBytes);
+            const width = pair.width / 2, height = pair.height;
+            if (!Number.isInteger(width) || width < 1 || width > 360 || height > 360 || raw.width !== this.target.width || raw.height !== this.target.height)
+              throw new AppError(
+                "OUTPAINT_COLOR",
+                "\u6269\u56FE\u6821\u8272\u53C2\u8003\u5C3A\u5BF8\u4E0D\u6B63\u786E\uFF0C\u5DF2\u505C\u6B62\u56DE\u5199\u3002"
+              );
+            const reference = new Uint8Array(width * height * 4);
+            const target = new Uint8Array(reference.length);
+            for (let y = 0; y < height; y++) {
+              reference.set(
+                pair.pixels.subarray(
+                  y * pair.width * 4,
+                  (y * pair.width + width) * 4
+                ),
+                y * width * 4
+              );
+              target.set(
+                pair.pixels.subarray(
+                  (y * pair.width + width) * 4,
+                  (y + 1) * pair.width * 4
+                ),
+                y * width * 4
+              );
+            }
+            probe.raw = raw;
+            probe.options = {
+              colorReference: {
+                sample: { data: reference, width, height, components: 4 }
+              },
+              colorAnalysisTarget: {
+                data: target,
+                width,
+                height,
+                components: 4
+              }
+            };
+          }
+          image = probe.raw;
+          outpaintOptions = {
+            ...probe.options,
+            colorFallbackImage: this.result
+          };
+        }
+      }
+      let color;
+      this.job.layerId = await writeResult(
+        this.photoshop,
+        this.sessionId,
+        this.captured.document,
+        this.target,
+        image,
+        `Comfdex \xB7 ${label}`,
+        {
+          ...colorOptions,
+          ...outpaintOptions,
+          onNaturalColor: (result) => {
+            color = result;
+            this.recordNaturalColor(result);
+          }
+        }
+      );
+      this.state(
+        "completed",
+        `\u5DF2\u56DE\u4F20\uFF0C${naturalColorMessage(color) || "\u5DF2\u5B8C\u6210\u3002"}`
+      );
+      this.result = void 0;
+      this.captured = void 0;
+      this.retryAction = void 0;
+    } catch (error) {
+      this.rollbackFailed = error instanceof AppError && error.code === "PS_ROLLBACK";
+      this.state("write-pending", readableError(error));
+    }
+  }
+};
+
+// ../src/host/image-cache.ts
+var settingsName = "comfdex-image-cache.json";
+var folderName = "Comfdex\u56FE\u7247\u7F13\u5B58";
+var imageName = /^comfdex-[0-9a-f-]{36}(?:-(?:mask|cloud|result(?:-[1-9]\d*)?))?\.(?:png|jpg|webp|gif)$/i;
+var ImageCache = class {
+  constructor(storage2) {
+    this.storage = storage2;
+  }
+  async folder() {
+    const data = await this.storage.localFileSystem.getDataFolder();
+    const settings = (await data.getEntries()).find(
+      (entry) => entry.name === settingsName
+    );
+    if (settings) {
+      const { token } = JSON.parse(await settings.read());
+      try {
+        return await this.storage.localFileSystem.getEntryForPersistentToken(
+          token
+        );
+      } catch {
+        throw new AppError(
+          "CACHE_FOLDER",
+          "\u7F13\u5B58\u6587\u4EF6\u5939\u65E0\u6CD5\u8BBF\u95EE\uFF0C\u8BF7\u5728\u8BBE\u7F6E\u4E2D\u91CD\u65B0\u9009\u62E9\u3002"
+        );
+      }
+    }
+    return (await data.getEntries()).find(
+      (entry) => entry.name === folderName && entry.isFolder
+    ) ?? await data.createFolder(folderName);
+  }
+  async status() {
+    const folder = await this.folder();
+    const files = (await folder.getEntries()).filter(
+      (entry) => entry.isFile && (imageName.test(entry.name) || chatImageName.test(entry.name) || entry.name === CHAT_CACHE_FILE)
+    );
+    let bytes = 0;
+    for (const file of files) bytes += (await file.getMetadata()).size;
+    return {
+      path: folder.nativePath ?? folder.name,
+      count: files.filter((file) => file.name !== CHAT_CACHE_FILE).length,
+      chatFiles: files.filter((file) => file.name === CHAT_CACHE_FILE).length,
+      bytes
+    };
+  }
+  async choose() {
+    const selected = await this.storage.localFileSystem.getFolder();
+    if (!selected) return this.status();
+    const folder = (await selected.getEntries()).find(
+      (entry) => entry.name === folderName && entry.isFolder
+    ) ?? await selected.createFolder(folderName);
+    const token = await this.storage.localFileSystem.createPersistentToken(folder);
+    const data = await this.storage.localFileSystem.getDataFolder();
+    const file = await data.createFile(settingsName, { overwrite: true });
+    await file.write(JSON.stringify({ token }));
+    return this.status();
+  }
+  async reset() {
+    const data = await this.storage.localFileSystem.getDataFolder();
+    const settings = (await data.getEntries()).find(
+      (entry) => entry.name === settingsName
+    );
+    if (settings) await settings.delete();
+    return this.status();
+  }
+  async write(bytes, name) {
+    if (!imageName.test(name) && !chatImageName.test(name))
+      throw new AppError("CACHE_NAME", "\u7F13\u5B58\u56FE\u7247\u540D\u79F0\u4E0D\u5408\u6CD5\u3002");
+    const folder = await this.folder();
+    const file = await folder.createFile(name, { overwrite: true });
+    await file.write(
+      bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+      { format: this.storage.formats.binary }
+    );
+    return file;
+  }
+  async read(name) {
+    if (!imageName.test(name))
+      throw new AppError("CACHE_NAME", "\u7F13\u5B58\u56FE\u7247\u540D\u79F0\u4E0D\u5408\u6CD5\u3002");
+    const file = (await (await this.folder()).getEntries()).find(
+      (entry) => entry.isFile && entry.name === name
+    );
+    if (!file) throw new AppError("CACHE_MISSING", "\u7F13\u5B58\u56FE\u7247\u5DF2\u6E05\u7406\u3002");
+    if ((await file.getMetadata()).size > 100 * 1024 * 1024)
+      throw new AppError("OUTPUT_SIZE", "\u56FE\u7247\u8D85\u8FC7 100 MB\u3002");
+    const bytes = new Uint8Array(
+      await file.read({ format: this.storage.formats.binary })
+    );
+    if (bytes.length > 100 * 1024 * 1024)
+      throw new AppError("OUTPUT_SIZE", "\u56FE\u7247\u8D85\u8FC7 100 MB\u3002");
+    return { file, bytes };
+  }
+  async clear() {
+    const folder = await this.folder();
+    let removed = 0, chatsRemoved = 0;
+    for (const entry of await folder.getEntries()) {
+      if (entry.isFile && (imageName.test(entry.name) || chatImageName.test(entry.name) || entry.name === CHAT_CACHE_FILE)) {
+        await entry.delete();
+        if (entry.name === CHAT_CACHE_FILE) chatsRemoved++;
+        else removed++;
+      }
+    }
+    return { removed, chatsRemoved, ...await this.status() };
+  }
+};
+
+// ../src/host/write-cloud-selection.ts
+async function nativeImage(photoshop2, context, cache, bytes, mime, destination) {
+  const extension = mime === "image/jpeg" ? "jpg" : mime === "image/webp" ? "webp" : mime === "image/gif" ? "gif" : "png";
+  const file = await cache.write(
+    bytes,
+    `comfdex-${createUuid()}-result.${extension}`
+  );
+  const existing = new Set(
+    Array.from(photoshop2.app.documents).map((doc) => doc.id)
+  );
+  let temporary;
+  try {
+    const opened = await photoshop2.app.open(file);
+    if (!opened || existing.has(opened.id))
+      throw new AppError(
+        "CLOUD_DECODE",
+        "\u65E0\u6CD5\u521B\u5EFA\u72EC\u7ACB\u7684\u56FE\u7247\u8BFB\u53D6\u6587\u6863\uFF0C\u7ED3\u679C\u5DF2\u4FDD\u7559\uFF0C\u8BF7\u91CD\u8BD5\u3002"
+      );
+    temporary = opened;
+    await context.hostControl.registerAutoCloseDocument(temporary.id);
+    const width = Number(temporary.width), height = Number(temporary.height);
+    const read = await photoshop2.imaging.getPixels({
+      documentID: temporary.id,
+      sourceBounds: { left: 0, top: 0, right: width, bottom: height },
+      colorSpace: "RGB",
+      colorProfile: "sRGB IEC61966-2.1",
+      componentSize: -1,
+      applyAlpha: false
+    });
+    const pixels = read.imageData;
+    try {
+      if (!pixels || ![3, 4].includes(pixels.components))
+        throw new AppError(
+          "CLOUD_DECODE",
+          "Photoshop \u672A\u80FD\u8BFB\u53D6\u8FD4\u56DE\u56FE\u7247\u7684 RGB \u50CF\u7D20\u3002"
+        );
+      const b = read.sourceBounds;
+      return {
+        width,
+        height,
+        pixels: placePixels(
+          await pixels.getData({ chunky: true, fullRange: true }),
+          pixels.width,
+          pixels.height,
+          pixels.components,
+          b ? {
+            x: Number(b.left),
+            y: Number(b.top),
+            width: Number(b.right) - Number(b.left),
+            height: Number(b.bottom) - Number(b.top)
+          } : { x: 0, y: 0, width, height },
+          { x: 0, y: 0, width, height }
+        )
+      };
+    } finally {
+      pixels?.dispose();
+    }
+  } finally {
+    try {
+      if (temporary) {
+        const temporaryId = temporary.id;
+        await temporary.closeWithoutSaving();
+        try {
+          await context.hostControl.unregisterAutoCloseDocument(temporaryId);
+        } catch {
+        }
+      }
+    } finally {
+      photoshop2.app.activeDocument = destination;
+      try {
+        await file.delete();
+      } catch {
+      }
+    }
+  }
+}
+async function writeCloudSelection(photoshop2, sessionId2, cache, bytes, mime, naturalColor = false) {
+  let failure;
+  try {
+    return await photoshop2.core.executeAsModal(
+      async (context) => {
+        try {
+          if (!photoshop2.app.documents.length)
+            throw new AppError(
+              "PS_DOCUMENT",
+              "\u8BF7\u5148\u6253\u5F00\u8981\u63A5\u6536\u56FE\u7247\u7684 Photoshop \u6587\u6863\u5E76\u5EFA\u7ACB\u9009\u533A\u3002"
+            );
+          const destination = photoshop2.app.activeDocument;
+          const snapshot = inspectDocument(destination, sessionId2);
+          if (!snapshot.selection)
+            throw new AppError(
+              "PS_SELECTION",
+              "\u8BF7\u5148\u5728 Photoshop \u4E2D\u9009\u4E2D\u8981\u63A5\u6536\u56FE\u7247\u7684\u533A\u57DF\uFF0C\u518D\u70B9\u51FB\u7ED3\u679C\u56FE\u7247\u3002"
+            );
+          const target = captureBounds(snapshot, defaultImageInput());
+          const selection = await photoshop2.imaging.getSelection({
+            documentID: snapshot.id,
+            sourceBounds: {
+              left: target.x,
+              top: target.y,
+              right: target.x + target.width,
+              bottom: target.y + target.height
+            }
+          });
+          let mask;
+          try {
+            const pixels = selection.imageData;
+            if (!pixels)
+              throw new AppError(
+                "PS_SELECTION",
+                "\u65E0\u6CD5\u8BFB\u53D6\u5F53\u524D\u9009\u533A\u906E\u7F69\uFF0C\u8BF7\u91CD\u65B0\u5EFA\u7ACB\u9009\u533A\u540E\u518D\u8BD5\u3002"
+              );
+            const b = selection.sourceBounds;
+            const source = b ? {
+              x: Number(b.left),
+              y: Number(b.top),
+              width: Number(b.right) - Number(b.left),
+              height: Number(b.bottom) - Number(b.top)
+            } : target;
+            mask = placePixels(
+              await pixels.getData({ chunky: true, fullRange: true }),
+              pixels.width,
+              pixels.height,
+              pixels.components,
+              source,
+              target,
+              true
+            );
+          } finally {
+            selection.imageData?.dispose();
+          }
+          let image;
+          if (mime === "image/png") {
+            try {
+              image = decodePng(bytes);
+            } catch {
+            }
+          }
+          image ?? (image = await nativeImage(
+            photoshop2,
+            context,
+            cache,
+            bytes,
+            mime,
+            destination
+          ));
+          if (context.isCancelled)
+            throw new AppError("PS_CANCELLED", "\u56DE\u4F20\u5DF2\u53D6\u6D88\uFF0C\u7ED3\u679C\u5DF2\u4FDD\u7559\u3002");
+          const result = prepareResult(image, target, target, mask);
+          const colorOptions = typeof naturalColor === "boolean" ? { naturalColor } : { ...naturalColor };
+          if (colorOptions.naturalColor) {
+            const reference = colorOptions.colorReference ?? await captureColorReference(photoshop2, destination, target);
+            colorOptions.colorReference = reference.sample && !hasReferenceColorVariation(reference.sample) ? { reason: "\u9009\u533A\u539F\u56FE\u4E3A\u7EAF\u8272\u6216\u7F3A\u5C11\u53EF\u5339\u914D\u7684\u8272\u5F69\u3001\u660E\u6697\u53D8\u5316" } : reference;
+          }
+          let color;
+          const layerId = await writeResultInModal(
+            photoshop2,
+            sessionId2,
+            snapshot,
+            target,
+            result,
+            "Comfdex \xB7 \u4E91\u7AEF\u7ED3\u679C\u56DE\u4F20\u9009\u533A",
+            context,
+            {
+              ...colorOptions,
+              onNaturalColor: (result2) => {
+                color = result2;
+              }
+            }
+          );
+          return {
+            layerId,
+            documentId: snapshot.id,
+            bounds: target,
+            naturalColor: color
+          };
+        } catch (error) {
+          failure = error;
+          throw error;
+        }
+      },
+      { commandName: "Comfdex \xB7 \u4E91\u7AEF\u7ED3\u679C\u56DE\u4F20\u9009\u533A" }
+    );
+  } catch (error) {
+    throw failure ?? error;
+  }
+}
+
+// ../src/host/cloud-jobs.ts
+var CloudJobs = class {
+  constructor(photoshop2, cache, adapterFor) {
+    this.photoshop = photoshop2;
+    this.cache = cache;
+    this.adapterFor = adapterFor;
+    __publicField(this, "job", null);
+    __publicField(this, "request");
+    __publicField(this, "baseUrl", "");
+    __publicField(this, "bytes");
+    __publicField(this, "mime", "");
+    __publicField(this, "file");
+    __publicField(this, "remote");
+    __publicField(this, "runActive", false);
+    __publicField(this, "ending", false);
+    __publicField(this, "writePromise");
+    __publicField(this, "writeRequestId", "");
+    __publicField(this, "writeReceipt");
+    __publicField(this, "writeBlocked", false);
+  }
+  ended() {
+    return this.ending || this.job?.status === "cancelled";
+  }
+  finishRun() {
+    this.runActive = false;
+    if (this.request) this.request.images = void 0;
+    if (this.ending && this.job) {
+      this.bytes = void 0;
+      this.file = void 0;
+      this.remote = void 0;
+      Object.assign(this.job, {
+        status: "cancelled",
+        hasImage: false,
+        canRetry: false,
+        message: "\u5DF2\u7ED3\u675F\u672C\u673A\u8DDF\u8E2A\uFF0C\u5DF2\u63D0\u4EA4\u7684\u4E91\u7AEF\u4EFB\u52A1\u53EF\u80FD\u7EE7\u7EED\u5904\u7406\uFF0C\u53EF\u5728\u670D\u52A1\u5546\u63A7\u5236\u53F0\u67E5\u770B\u3002"
+      });
+    }
+  }
+  get() {
+    return this.job ? { ...this.job } : null;
+  }
+  async restoreLatest() {
+    if (this.job) return this.get();
+    const pattern = /^comfdex-([0-9a-f-]{36})-cloud\.(png|jpg|webp|gif)$/i;
+    const entries = (await (await this.cache.folder()).getEntries()).filter(
+      (entry) => entry.isFile && pattern.test(entry.name)
+    );
+    const ordered = [];
+    for (let index = 0; index < entries.length; index++) {
+      try {
+        const metadata = await entries[index].getMetadata();
+        ordered.push({
+          name: entries[index].name,
+          modified: new Date(
+            metadata.dateModified ?? metadata.modificationTime ?? 0
+          ).getTime() || 0,
+          index
+        });
+      } catch {
+      }
+    }
+    ordered.sort((a, b) => b.modified - a.modified || b.index - a.index);
+    for (const entry of ordered) {
+      try {
+        const { file, bytes } = await this.cache.read(entry.name);
+        if (this.job) return this.get();
+        const png = bytes[0] === 137 && bytes[1] === 80;
+        const jpg = bytes[0] === 255 && bytes[1] === 216;
+        const gif = bytes[0] === 71 && bytes[1] === 73 && bytes[2] === 70 && bytes[3] === 56;
+        const webp = bytes[0] === 82 && bytes[1] === 73 && bytes[8] === 87 && bytes[9] === 69;
+        if (!png && !jpg && !gif && !webp) continue;
+        this.bytes = bytes;
+        this.file = file;
+        this.mime = png ? "image/png" : jpg ? "image/jpeg" : gif ? "image/gif" : "image/webp";
+        this.job = {
+          id: pattern.exec(entry.name)[1],
+          toolId: "cloud",
+          status: "completed",
+          hasImage: true,
+          canRetry: false,
+          progress: 100,
+          message: "\u5DF2\u6062\u590D\u6700\u8FD1\u7684\u4E91\u7AEF\u7F13\u5B58\u7ED3\u679C\uFF0C\u53EF\u70B9\u51FB\u56FE\u7247\u56DE\u4F20\u9009\u533A\u3002"
+        };
+        return this.get();
+      } catch {
+      }
+    }
+    return this.get();
+  }
+  clearResult() {
+    if (this.writePromise)
+      throw new AppError("TASK_BUSY", "\u6B63\u5728\u56DE\u4F20\u56FE\u7247\uFF0C\u8BF7\u7A0D\u540E\u6E05\u7406\u7F13\u5B58\u3002");
+    this.bytes = void 0;
+    this.file = void 0;
+    this.remote = void 0;
+    this.writeReceipt = void 0;
+    this.writeRequestId = "";
+    if (this.job) {
+      this.job.hasImage = false;
+      if (this.job.status === "completed")
+        this.job.message = "\u4E91\u7AEF\u56FE\u7247\u7F13\u5B58\u5DF2\u6E05\u7406\u3002";
+    }
+  }
+  state(status, message) {
+    if (this.job && !this.ended()) Object.assign(this.job, { status, message });
+  }
+  start(request) {
+    if (this.request?.requestId === request.requestId && this.job)
+      return this.get();
+    if (this.runActive || this.writePromise || this.job && !["completed", "failed", "cancelled"].includes(this.job.status))
+      throw new AppError(
+        "TASK_BUSY",
+        "\u5DF2\u6709\u4E91\u7AEF\u4EFB\u52A1\uFF0C\u8BF7\u7B49\u5F85\u5B8C\u6210\u6216\u5904\u7406\u5DF2\u6709\u7ED3\u679C\u3002"
+      );
+    if (!request.requestId || !request.serviceId)
+      throw new AppError("CLOUD_INPUT", "\u8BF7\u5148\u9009\u62E9\u670D\u52A1\u4E0E\u6A21\u578B\u3002");
+    this.request = { ...request };
+    this.bytes = void 0;
+    this.file = void 0;
+    this.remote = void 0;
+    this.ending = false;
+    this.writeReceipt = void 0;
+    this.writeRequestId = "";
+    this.job = {
+      id: createUuid(),
+      toolId: "cloud",
+      status: "validating",
+      message: "\u6B63\u5728\u8FDE\u63A5\u56FE\u50CF\u670D\u52A1\u2026",
+      hasImage: false,
+      serviceId: request.serviceId,
+      modelId: request.modelId,
+      canRetry: false
+    };
+    this.runActive = true;
+    void this.run().catch((error) => {
+      this.state("failed", readableError(error));
+      if (this.job)
+        this.job.errorCode = error instanceof AppError ? error.code : "CLOUD_ERROR";
+    }).finally(() => this.finishRun());
+    return this.get();
+  }
+  async run() {
+    const adapter = await this.adapterFor(this.request.serviceId);
+    if (this.ended()) return;
+    this.baseUrl = adapter.baseUrl;
+    this.state("running", "\u56FE\u50CF\u6A21\u578B\u6B63\u5728\u751F\u6210\u2026");
+    try {
+      this.remote = await adapter.startImage(this.request);
+      this.request.images = void 0;
+      if (this.ended()) return;
+    } catch (error) {
+      if (error instanceof AppError && ["API_TIMEOUT", "API_NETWORK"].includes(error.code)) {
+        this.state(
+          "write-pending",
+          `${readableError(error)} \u63D0\u4EA4\u7ED3\u679C\u5C1A\u672A\u786E\u8BA4\uFF0C\u8BF7\u5148\u68C0\u67E5\u670D\u52A1\u5546\u8BB0\u5F55\uFF0C\u907F\u514D\u91CD\u590D\u63D0\u4EA4\u3002`
+        );
+        return;
+      }
+      throw error;
+    }
+    if (!this.remote?.id)
+      throw new AppError(
+        "CLOUD_RESPONSE",
+        "\u56FE\u50CF\u670D\u52A1\u672A\u8FD4\u56DE\u6709\u6548\u7ED3\u679C\u6216\u4EFB\u52A1 ID\uFF0C\u8BF7\u68C0\u67E5\u670D\u52A1\u5546\u8BB0\u5F55\u3002"
+      );
+    this.job.promptId = this.remote.id;
+    this.job.canRetry = true;
+    await this.collect();
+  }
+  async collect() {
+    const deadline = Date.now() + 45 * 60 * 1e3;
+    try {
+      while (this.remote?.status !== "succeeded") {
+        if (this.ended()) return;
+        if (["failed", "violation"].includes(this.remote?.status ?? ""))
+          throw imageServiceError(this.remote) ?? new AppError(
+            "GRS_FAILED",
+            "\u56FE\u50CF\u670D\u52A1\u8FD4\u56DE\u751F\u6210\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u670D\u52A1\u5546\u4EFB\u52A1\u8BB0\u5F55\u3002"
+          );
+        if (this.remote?.status !== "running")
+          throw new AppError(
+            "GRS_RESPONSE",
+            "\u56FE\u50CF\u670D\u52A1\u8FD4\u56DE\u4E86\u672A\u77E5\u4EFB\u52A1\u72B6\u6001\uFF0C\u8BF7\u68C0\u67E5\u670D\u52A1\u5546\u8BB0\u5F55\u3002"
+          );
+        if (Date.now() > deadline)
+          throw new AppError(
+            "GRS_WAIT",
+            "\u7B49\u5F85\u8D85\u8FC7 45 \u5206\u949F\uFF0C\u53EF\u91CD\u8BD5\u8BFB\u53D6\u539F\u4EFB\u52A1\u3002"
+          );
+        this.state(
+          "running",
+          `\u6B63\u5728\u751F\u6210${typeof this.remote?.progress === "number" ? ` ${this.remote.progress}%` : ""}\u2026`
+        );
+        if (typeof this.remote?.progress === "number")
+          this.job.progress = Math.max(
+            this.job.progress ?? 0,
+            Math.min(90, this.remote.progress * 0.9)
+          );
+        await new Promise((resolve) => setTimeout(resolve, 3e3));
+        if (this.ended()) return;
+        const adapter = await this.adapterFor(this.request.serviceId);
+        if (adapter.baseUrl !== this.baseUrl)
+          throw new AppError(
+            "API_CHANGED",
+            "\u4EFB\u52A1\u670D\u52A1\u5730\u5740\u5DF2\u53D8\u5316\uFF0C\u8BF7\u6062\u590D\u539F\u5730\u5740\u540E\u91CD\u8BD5\u83B7\u53D6\u7ED3\u679C\u3002"
+          );
+        this.remote = await adapter.imageStatus(this.job.promptId);
+      }
+      if (this.ended()) return;
+      const source = this.remote.results?.[0];
+      if (!source?.url && !source?.dataUrl)
+        throw new AppError("CLOUD_IMAGE", "\u4EFB\u52A1\u6210\u529F\u4F46\u672A\u8FD4\u56DE\u56FE\u7247\u3002");
+      this.state("downloading", "\u6B63\u5728\u4FDD\u5B58\u751F\u6210\u7ED3\u679C\u5230\u56FE\u7247\u7F13\u5B58\u2026");
+      this.job.progress = 94;
+      if (source.dataUrl) {
+        const match = source.dataUrl.match(
+          /^data:image\/(?:png|jpeg|webp|gif);base64,([A-Za-z0-9+/=]+)$/
+        );
+        if (!match)
+          throw new AppError(
+            "CLOUD_IMAGE_FORMAT",
+            "\u56FE\u50CF\u63A5\u53E3\u8FD4\u56DE\u7684\u56FE\u7247\u683C\u5F0F\u4E0D\u6B63\u786E\u3002"
+          );
+        this.bytes = decodeBase64(match[1]);
+      } else {
+        const target = new URL(source.url);
+        if (target.protocol !== "https:" || target.username || target.password)
+          throw new AppError("GRS_IMAGE_URL", "\u56FE\u50CF\u670D\u52A1\u8FD4\u56DE\u7684\u56FE\u7247\u5730\u5740\u4E0D\u5408\u6CD5\u3002");
+        let timer;
+        const controller = typeof AbortController === "undefined" ? void 0 : new AbortController();
+        try {
+          this.bytes = await Promise.race([
+            (async () => {
+              const response = await fetch(target.toString(), {
+                redirect: "error",
+                signal: controller?.signal
+              }).catch(() => {
+                throw new AppError(
+                  "CLOUD_DOWNLOAD_NETWORK",
+                  "\u751F\u6210\u5DF2\u5B8C\u6210\uFF0C\u4F46\u56FE\u7247\u4E0B\u8F7D\u8FDE\u63A5\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u540E\u91CD\u8BD5\u83B7\u53D6\u539F\u7ED3\u679C\u3002",
+                  true
+                );
+              });
+              if (!response.ok)
+                throw new AppError(
+                  "GRS_DOWNLOAD",
+                  `\u56FE\u7247\u4E0B\u8F7D\u5931\u8D25\uFF08HTTP ${response.status}\uFF09\u3002`
+                );
+              const bytes = new Uint8Array(await response.arrayBuffer());
+              if (bytes.length > 100 * 1024 * 1024)
+                throw new AppError("OUTPUT_SIZE", "\u56FE\u7247\u8D85\u8FC7 100 MB\u3002");
+              return bytes;
+            })(),
+            new Promise((_, reject) => {
+              timer = setTimeout(() => {
+                reject(
+                  new AppError(
+                    "GRS_DOWNLOAD",
+                    "\u56FE\u7247\u4E0B\u8F7D\u8D85\u65F6\uFF0C\u53EF\u91CD\u8BD5\u83B7\u53D6\u5DF2\u6709\u7ED3\u679C\u3002"
+                  )
+                );
+                controller?.abort();
+              }, 6e4);
+            })
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      if (this.ended()) {
+        this.bytes = void 0;
+        return;
+      }
+      const png = this.bytes[0] === 137 && this.bytes[1] === 80;
+      const jpg = this.bytes[0] === 255 && this.bytes[1] === 216;
+      const webp = this.bytes[0] === 82 && this.bytes[8] === 87;
+      const gif = this.bytes[0] === 71 && this.bytes[1] === 73 && this.bytes[2] === 70 && this.bytes[3] === 56;
+      if (!png && !jpg && !webp && !gif)
+        throw new AppError(
+          "GRS_IMAGE_FORMAT",
+          "\u8FD4\u56DE\u6587\u4EF6\u4E0D\u662F PNG\u3001JPEG\u3001WebP \u6216 GIF \u56FE\u7247\u3002"
+        );
+      this.mime = png ? "image/png" : jpg ? "image/jpeg" : gif ? "image/gif" : "image/webp";
+      this.file = await this.cache.write(
+        this.bytes,
+        `comfdex-${this.job.id}-cloud.${png ? "png" : jpg ? "jpg" : gif ? "gif" : "webp"}`
+      );
+      if (this.ended()) {
+        this.bytes = void 0;
+        return;
+      }
+      this.job.hasImage = true;
+      this.job.canRetry = false;
+      this.remote = void 0;
+      this.job.progress = 100;
+      this.state("completed", "\u56FE\u7247\u751F\u6210\u5B8C\u6210\uFF0C\u7ED3\u679C\u5DF2\u4FDD\u5B58\u5230\u7F13\u5B58\u3002");
+    } catch (error) {
+      this.state(
+        ["failed", "violation"].includes(this.remote?.status ?? "") ? "failed" : "write-pending",
+        `${readableError(error)}${this.remote?.status === "failed" || this.remote?.status === "violation" ? "" : " \u53EF\u91CD\u8BD5\u83B7\u53D6\u539F\u4EFB\u52A1\u3002"}`
+      );
+      if (this.job) {
+        this.job.errorCode = error instanceof AppError ? error.code : "CLOUD_DOWNLOAD";
+        if (this.job.status === "failed") this.job.canRetry = false;
+      }
+    }
+  }
+  async retry(id) {
+    if (!this.job || this.job.id !== id || this.job.status !== "write-pending" || !this.remote?.id)
+      throw new AppError(
+        "GRS_RETRY",
+        "\u5F53\u524D\u6CA1\u6709\u53EF\u91CD\u8BD5\u7684\u4E91\u7AEF\u4EFB\u52A1 ID\uFF0C\u8BF7\u68C0\u67E5\u670D\u52A1\u5546\u63A7\u5236\u53F0\u3002"
+      );
+    this.state("downloading", "\u6B63\u5728\u83B7\u53D6\u539F\u4E91\u7AEF\u4EFB\u52A1\u2026");
+    this.runActive = true;
+    void this.collect().finally(() => this.finishRun());
+    return this.get();
+  }
+  end(id) {
+    if (!this.job || this.job.id !== id || ["completed", "failed", "cancelled"].includes(this.job.status))
+      throw new AppError("GRS_TASK", "\u5F53\u524D\u4EFB\u52A1\u72B6\u6001\u65E0\u6CD5\u7ED3\u675F\u8DDF\u8E2A\u3002");
+    this.state(
+      this.runActive ? "cancelling" : "cancelled",
+      "\u6B63\u5728\u7ED3\u675F\u672C\u673A\u8DDF\u8E2A\uFF0C\u5DF2\u63D0\u4EA4\u7684\u4E91\u7AEF\u4EFB\u52A1\u53EF\u80FD\u7EE7\u7EED\u5904\u7406\u3002"
+    );
+    this.ending = true;
+    if (!this.runActive) this.finishRun();
+    return this.get();
+  }
+  preview(id) {
+    if (!this.job || this.job.id !== id || !this.bytes || !this.file)
+      throw new AppError("GRS_IMAGE", "\u5F53\u524D\u6CA1\u6709\u53EF\u9884\u89C8\u7ED3\u679C\u3002");
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const chunks = [];
+    let chunk2 = "";
+    for (let i = 0; i < this.bytes.length; i += 3) {
+      const a = this.bytes[i], b = this.bytes[i + 1] ?? 0, c = this.bytes[i + 2] ?? 0;
+      chunk2 += alphabet[a >> 2] + alphabet[(a & 3) << 4 | b >> 4] + (i + 1 < this.bytes.length ? alphabet[(b & 15) << 2 | c >> 6] : "=") + (i + 2 < this.bytes.length ? alphabet[c & 63] : "=");
+      if (chunk2.length >= 8192) {
+        chunks.push(chunk2);
+        chunk2 = "";
+      }
+    }
+    chunks.push(chunk2);
+    return { dataUrl: `data:${this.mime};base64,${chunks.join("")}` };
+  }
+  async writeSelection(id, requestId, sessionId2, naturalColor = false) {
+    if (this.writeBlocked)
+      throw new AppError(
+        "PS_ROLLBACK",
+        "\u4E0A\u6B21\u56DE\u4F20\u53CA\u64A4\u9500\u672A\u5B8C\u6210\uFF0C\u8BF7\u5148\u68C0\u67E5\u6587\u6863\u56FE\u5C42\u540E\u91CD\u8F7D\u63D2\u4EF6\uFF0C\u907F\u514D\u91CD\u590D\u56DE\u5199\u3002"
+      );
+    if (!this.job || this.job.id !== id || !this.job.hasImage || !this.bytes || !this.file)
+      throw new AppError(
+        "CLOUD_IMAGE",
+        "\u751F\u6210\u7ED3\u679C\u5DF2\u6E05\u7406\u6216\u4E0D\u518D\u53EF\u7528\uFF0C\u8BF7\u91CD\u65B0\u751F\u6210\u56FE\u7247\u3002"
+      );
+    if (typeof requestId !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(requestId))
+      throw new AppError("CLOUD_WRITE_ID", "\u56DE\u4F20\u6807\u8BC6\u65E0\u6548\uFF0C\u8BF7\u91CD\u8F7D\u63D2\u4EF6\u540E\u91CD\u8BD5\u3002");
+    if (this.writePromise) {
+      if (this.writeRequestId === requestId) return this.writePromise;
+      throw new AppError("TASK_BUSY", "\u6B63\u5728\u56DE\u4F20\u8FD9\u5F20\u56FE\u7247\uFF0C\u8BF7\u7B49\u5F85\u5B8C\u6210\u3002");
+    }
+    if (this.writeRequestId === requestId && this.writeReceipt)
+      return { ...this.writeReceipt, bounds: { ...this.writeReceipt.bounds } };
+    this.writeRequestId = requestId;
+    this.writeReceipt = void 0;
+    this.writePromise = writeCloudSelection(
+      this.photoshop,
+      sessionId2,
+      this.cache,
+      this.bytes,
+      this.mime,
+      naturalColor
+    );
+    try {
+      const receipt = await this.writePromise;
+      this.writeReceipt = receipt;
+      return { ...receipt, bounds: { ...receipt.bounds } };
+    } catch (error) {
+      if (error instanceof AppError && error.code === "PS_ROLLBACK")
+        this.writeBlocked = true;
+      throw error;
+    } finally {
+      this.writePromise = void 0;
+    }
+  }
+  async open(id) {
+    if (this.writePromise)
+      throw new AppError("TASK_BUSY", "\u6B63\u5728\u56DE\u4F20\u56FE\u7247\uFF0C\u8BF7\u7B49\u5F85\u5B8C\u6210\u3002");
+    if (!this.job || this.job.id !== id || !this.file)
+      throw new AppError("GRS_IMAGE", "\u5F53\u524D\u6CA1\u6709\u53EF\u6253\u5F00\u7ED3\u679C\u3002");
+    await this.photoshop.core.executeAsModal(
+      () => this.photoshop.app.open(this.file),
+      { commandName: "Comfdex \u6253\u5F00\u4E91\u7AEF\u751F\u6210\u56FE\u7247" }
+    );
+    return { opened: true };
+  }
+};
+
+// ../src/host/chat-cache.ts
+var ChatCache = class {
+  constructor(cache, storage2) {
+    this.cache = cache;
+    this.storage = storage2;
+    __publicField(this, "chain", Promise.resolve());
+    __publicField(this, "cacheId", createUuid());
+  }
+  exclusive(action) {
+    const result = this.chain.then(action);
+    this.chain = result.then(
+      () => {
+      },
+      () => {
+      }
+    );
+    return result;
+  }
+  invalidate() {
+    this.cacheId = createUuid();
+  }
+  async read() {
+    const file = (await (await this.cache.folder()).getEntries()).find(
+      (entry) => entry.name === CHAT_CACHE_FILE && entry.isFile
+    );
+    if (!file) return emptyChatCache(this.cacheId);
+    try {
+      const result = validateChatCache(JSON.parse(await file.read()));
+      this.cacheId = result.cacheId;
+      return result;
+    } catch {
+      throw new AppError(
+        "CHAT_READ",
+        "\u5BF9\u8BDD\u7F13\u5B58\u65E0\u6CD5\u8BFB\u53D6\uFF0C\u8BF7\u4FDD\u7559\u6587\u4EF6\u68C0\u67E5\uFF0C\u6216\u5728\u8BBE\u7F6E\u4E2D\u6E05\u7406\u7F13\u5B58\u3002SKILL \u4E0D\u53D7\u5F71\u54CD\u3002"
+      );
+    }
+  }
+  load() {
+    return this.exclusive(() => this.read());
+  }
+  save(value) {
+    const next = validateChatCache(value);
+    return this.exclusive(async () => {
+      const previous = await this.read();
+      if (next.cacheId !== previous.cacheId)
+        throw new AppError(
+          "CHAT_CLEARED",
+          "\u7F13\u5B58\u4F4D\u7F6E\u5DF2\u66F4\u6539\u6216\u5BF9\u8BDD\u5DF2\u6E05\u7406\uFF0C\u8BF7\u91CD\u65B0\u6253\u5F00\u63D0\u793A\u8BCD\u751F\u6210\u5668\u3002"
+        );
+      const names = (data) => new Set(
+        data.conversations.flatMap(
+          (c) => [...c.images, ...c.messages.flatMap((m) => m.images)].map(
+            (i) => i.name
+          )
+        )
+      );
+      const keep = names(next);
+      const folder = await this.cache.folder();
+      const file = await folder.createFile(CHAT_CACHE_FILE, {
+        overwrite: true
+      });
+      await file.write(JSON.stringify(next));
+      for (const name of names(previous)) {
+        if (!keep.has(name)) {
+          const entry = (await folder.getEntries()).find(
+            (e) => e.isFile && e.name === name
+          );
+          if (entry) await entry.delete();
+        }
+      }
+      return { saved: true };
+    });
+  }
+  async image(name) {
+    if (!chatImageName.test(name))
+      throw new AppError("CHAT_IMAGE", "\u5BF9\u8BDD\u56FE\u7247\u540D\u79F0\u4E0D\u6B63\u786E\u3002");
+    const file = (await (await this.cache.folder()).getEntries()).find(
+      (entry) => entry.isFile && entry.name === name
+    );
+    if (!file)
+      throw new AppError("CHAT_IMAGE", "\u9644\u56FE\u7F13\u5B58\u5DF2\u79FB\u9664\uFF0C\u8BF7\u91CD\u65B0\u52A0\u5165\u56FE\u7247\u3002");
+    const bytes = new Uint8Array(
+      await file.read({ format: this.storage.formats.binary })
+    );
+    if (bytes.length > 18 * 1024 * 1024)
+      throw new AppError("CHAT_IMAGE", "\u9644\u56FE\u8FC7\u5927\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u9009\u533A\u3002");
+    return `data:image/png;base64,${encodeBase64(bytes)}`;
+  }
+  async capture(photoshop2, sessionId2) {
+    return this.exclusive(async () => {
+      let failure;
+      try {
+        return await photoshop2.core.executeAsModal(
+          async () => {
+            try {
+              if (!photoshop2.app.documents.length)
+                throw new AppError("PS_DOCUMENT", "\u8BF7\u5148\u6253\u5F00 Photoshop \u6587\u6863\u3002");
+              const doc = photoshop2.app.activeDocument;
+              const snapshot = inspectDocument(doc, sessionId2);
+              const region = snapshot.selection ?? {
+                x: 0,
+                y: 0,
+                width: snapshot.width,
+                height: snapshot.height
+              };
+              const scale = Math.min(
+                1,
+                1536 / Math.max(region.width, region.height)
+              );
+              const result = await photoshop2.imaging.getPixels({
+                documentID: snapshot.id,
+                sourceBounds: {
+                  left: region.x,
+                  top: region.y,
+                  right: region.x + region.width,
+                  bottom: region.y + region.height
+                },
+                targetSize: {
+                  width: Math.max(1, Math.round(region.width * scale)),
+                  height: Math.max(1, Math.round(region.height * scale))
+                },
+                colorSpace: "RGB",
+                colorProfile: "sRGB IEC61966-2.1",
+                componentSize: -1,
+                applyAlpha: false
+              });
+              const pixels = result.imageData;
+              try {
+                if (!pixels || ![3, 4].includes(pixels.components))
+                  throw new AppError("PS_PIXELS", "\u65E0\u6CD5\u8BFB\u53D6\u9009\u533A RGB \u56FE\u7247\u3002");
+                const data = to8BitPixels(
+                  await pixels.getData({ chunky: true, fullRange: true })
+                );
+                const rgba = new Uint8Array(pixels.width * pixels.height * 4);
+                for (let i = 0; i < pixels.width * pixels.height; i++) {
+                  rgba[i * 4] = data[i * pixels.components];
+                  rgba[i * 4 + 1] = data[i * pixels.components + 1];
+                  rgba[i * 4 + 2] = data[i * pixels.components + 2];
+                  rgba[i * 4 + 3] = pixels.components === 4 ? data[i * 4 + 3] : 255;
+                }
+                const bytes = encodePng(rgba, pixels.width, pixels.height, 4);
+                const name = `comfdex-chat-${createUuid()}.png`;
+                await this.cache.write(bytes, name);
+                const image = {
+                  name,
+                  label: `${snapshot.name} \xB7 ${snapshot.selection ? "\u9009\u533A" : "\u6574\u5E45\u753B\u5E03"}`.slice(
+                    0,
+                    160
+                  ),
+                  width: pixels.width,
+                  height: pixels.height
+                };
+                return {
+                  image,
+                  dataUrl: `data:image/png;base64,${encodeBase64(bytes)}`,
+                  noSelection: !snapshot.selection
+                };
+              } finally {
+                pixels?.dispose();
+              }
+            } catch (error) {
+              failure = error;
+              throw error;
+            }
+          },
+          { commandName: "Comfdex \u5C06\u9009\u533A\u52A0\u5165\u5BF9\u8BDD" }
+        );
+      } catch (error) {
+        throw failure ?? error;
+      }
+    });
+  }
+};
+
+// ../src/host/reference-images.ts
+var ReferenceImages = class {
+  constructor(cache, storage2) {
+    this.cache = cache;
+    this.storage = storage2;
+  }
+  async store(bytes, label, previewDataUrl) {
+    if (!bytes.length || bytes.length > MAX_REFERENCE_BYTES)
+      throw new AppError(
+        "REFERENCE_SIZE",
+        "\u5355\u5F20\u53C2\u8003\u56FE\u6700\u591A 20 MB\uFF0C\u8BF7\u7F29\u5C0F\u56FE\u7247\u6216\u9009\u533A\u540E\u91CD\u8BD5\u3002"
+      );
+    const mime = imageMime(bytes);
+    const name = `comfdex-${createUuid()}.${mime === "image/jpeg" ? "jpg" : mime === "image/webp" ? "webp" : "png"}`;
+    await this.cache.write(bytes, name);
+    return {
+      name,
+      label: label.slice(0, 160),
+      previewDataUrl: previewDataUrl ?? `data:${mime};base64,${encodeBase64(bytes)}`
+    };
+  }
+  async capture(photoshop2, sessionId2) {
+    const captured = await readInput(photoshop2, sessionId2, {
+      ...defaultImageInput(),
+      mask: "none"
+    });
+    const preview = thumbnail(
+      captured.image,
+      captured.region.width,
+      captured.region.height
+    );
+    const image = await this.store(
+      encodePng(
+        captured.image,
+        captured.region.width,
+        captured.region.height,
+        4
+      ),
+      `${captured.document.name} \xB7 ${captured.document.selection ? "\u9009\u533A" : "\u6574\u5E45\u753B\u5E03"}`,
+      preview
+    );
+    return {
+      ...image,
+      previewDataUrl: preview,
+      width: captured.region.width,
+      height: captured.region.height,
+      noSelection: !captured.document.selection
+    };
+  }
+  async pick() {
+    const picked = await this.storage.localFileSystem.getFileForOpening({
+      types: ["png", "jpg", "jpeg", "webp"],
+      allowMultiple: true
+    });
+    if (!picked) return [];
+    const files = Array.isArray(picked) ? picked : [picked];
+    if (files.length > 6)
+      throw new AppError("REFERENCE_COUNT", "\u4E00\u6B21\u6700\u591A\u5BFC\u5165 6 \u5F20\u53C2\u8003\u56FE\u3002");
+    for (const file of files)
+      if ((await file.getMetadata()).size > MAX_REFERENCE_BYTES)
+        throw new AppError("REFERENCE_SIZE", "\u5355\u5F20\u53C2\u8003\u56FE\u6700\u591A 20 MB\u3002");
+    const images = [];
+    for (const file of files)
+      images.push(
+        await this.store(
+          new Uint8Array(
+            await file.read({ format: this.storage.formats.binary })
+          ),
+          file.name
+        )
+      );
+    return images;
+  }
+  async load(names) {
+    if (!Array.isArray(names) || names.length < 1 || names.length > 6 || names.some(
+      (name) => typeof name !== "string" || !/^comfdex-[0-9a-f-]{36}\.(png|jpg|webp)$/i.test(name)
+    ))
+      throw new AppError(
+        "REFERENCE_INPUT",
+        "\u8BF7\u4F7F\u7528 PS \u9009\u533A\u6216\u4E0A\u4F20 1\u20136 \u5F20\u53C2\u8003\u56FE\u3002"
+      );
+    const entries = await (await this.cache.folder()).getEntries();
+    const images = [];
+    let total = 0;
+    for (const name of names) {
+      const file = entries.find(
+        (entry) => entry.isFile && entry.name === name
+      );
+      if (!file)
+        throw new AppError(
+          "REFERENCE_MISSING",
+          "\u53C2\u8003\u56FE\u5DF2\u88AB\u6E05\u7406\u6216\u7F13\u5B58\u76EE\u5F55\u5DF2\u66F4\u6362\uFF0C\u8BF7\u91CD\u65B0\u83B7\u53D6\u9009\u533A\u6216\u4E0A\u4F20\u53C2\u8003\u56FE\u3002"
+        );
+      if ((await file.getMetadata()).size > MAX_REFERENCE_BYTES)
+        throw new AppError("REFERENCE_SIZE", "\u5355\u5F20\u53C2\u8003\u56FE\u6700\u591A 20 MB\u3002");
+      const bytes = new Uint8Array(
+        await file.read({ format: this.storage.formats.binary })
+      );
+      total += bytes.length;
+      if (total > 60 * 1024 * 1024)
+        throw new AppError(
+          "REFERENCE_SIZE",
+          "\u672C\u6B21\u53C2\u8003\u56FE\u5408\u8BA1\u6700\u591A 60 MB\uFF0C\u8BF7\u51CF\u5C11\u56FE\u7247\u3002"
+        );
+      images.push(`data:${imageMime(bytes)};base64,${encodeBase64(bytes)}`);
+    }
+    return images;
+  }
+};
+
+// ../src/services/credentials.ts
+function decodeStoredCredential(value) {
+  let text;
+  if (typeof value === "string") text = value;
+  else {
+    let bytes;
+    if (value instanceof ArrayBuffer || Object.prototype.toString.call(value) === "[object ArrayBuffer]")
+      bytes = new Uint8Array(value);
+    else if (ArrayBuffer.isView(value))
+      bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    else if (Array.isArray(value) && value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255))
+      bytes = new Uint8Array(value);
+    else
+      throw new AppError(
+        "API_CREDENTIAL",
+        "\u4FDD\u5B58\u7684 Key \u65E0\u6CD5\u8BFB\u53D6\uFF0C\u8BF7\u5728\u8BE5\u670D\u52A1\u4E2D\u91CD\u65B0\u4FDD\u5B58 Key\u3002"
+      );
+    if (bytes.length > 8192)
+      throw new AppError(
+        "API_CREDENTIAL",
+        "\u4FDD\u5B58\u7684 Key \u683C\u5F0F\u4E0D\u6B63\u786E\uFF0C\u8BF7\u91CD\u65B0\u4FDD\u5B58\u3002"
+      );
+    text = String.fromCharCode(...bytes);
+  }
+  if (!/^[\x21-\x7e]{1,8192}$/.test(text.trim()))
+    throw new AppError(
+      "API_CREDENTIAL",
+      "\u8BE5\u670D\u52A1\u5C1A\u672A\u4FDD\u5B58\u6709\u6548\u7684 Key\uFF0C\u8BF7\u5728\u6A21\u578B\u670D\u52A1\u4E2D\u91CD\u65B0\u586B\u5199\u5E76\u4FDD\u5B58\u3002"
+    );
+  return text.trim();
+}
+async function readStoredCredential(secure, id) {
+  try {
+    return decodeStoredCredential(await secure.getItem(id));
+  } catch {
+    return void 0;
+  }
+}
+
+// ../src/host/api-config.ts
+async function configureApi(payload, dependencies) {
+  const service = validateApiService(payload?.service);
+  const state = await dependencies.load();
+  const previous = state.apiServices.find((item) => item.id === service.id);
+  if (!previous && state.apiServices.length >= 31)
+    throw new AppError(
+      "API_LIMIT",
+      "\u6700\u591A\u4FDD\u5B58 31 \u4E2A\u670D\u52A1\uFF0C\u8BF7\u5148\u5220\u9664\u4E0D\u518D\u4F7F\u7528\u7684\u670D\u52A1\u3002"
+    );
+  const targetKey = credentialStorageKey(service.id, service.baseUrl);
+  const oldKey = previous ? credentialStorageKey(previous.id, previous.baseUrl) : void 0;
+  const secure = dependencies.secureStorage;
+  async function read(key) {
+    if (!key) return void 0;
+    try {
+      return await readStoredCredential(secure, key);
+    } catch {
+      return void 0;
+    }
+  }
+  const previousTarget = await read(targetKey);
+  const previousSecret = oldKey === targetKey ? previousTarget : await read(oldKey);
+  let replacement;
+  if (payload?.key !== void 0) {
+    if (typeof payload.key !== "string" || !/^[\x21-\x7e]{1,8192}$/.test(payload.key.trim()))
+      throw new AppError(
+        "API_CREDENTIAL",
+        "\u8BF7\u8F93\u5165\u6709\u6548\u7684 Key\uFF0C\u4E0D\u5305\u542B\u7A7A\u683C\u6216\u6362\u884C\u3002"
+      );
+    replacement = payload.key.trim();
+  } else if (previous && oldKey !== targetKey) {
+    const officialSwitch = previous.protocol === "openai-compatible" && service.protocol === "openai-compatible" && miniMaxRegion(previous.baseUrl) && miniMaxRegion(service.baseUrl);
+    if (officialSwitch && previousSecret !== void 0)
+      replacement = previousSecret;
+    else if (previousTarget === void 0)
+      throw new AppError(
+        "API_CREDENTIAL",
+        "\u5730\u5740\u5DF2\u66F4\u6539\uFF0C\u8BF7\u586B\u5199\u8FD9\u4E2A\u5730\u5740\u7684 Key\uFF0C\u518D\u4FDD\u5B58\u6216\u6D4B\u8BD5\u3002"
+      );
+  }
+  const next = {
+    ...state,
+    config: {
+      ...state.config,
+      ...payload?.enableCloud === true ? { localOnly: false } : {}
+    },
+    apiServices: previous ? state.apiServices.map(
+      (item) => item.id === service.id ? service : item
+    ) : [...state.apiServices, service]
+  };
+  try {
+    if (replacement !== void 0) {
+      await secure.setItem(targetKey, replacement);
+      if (decodeStoredCredential(await secure.getItem(targetKey)) !== replacement)
+        throw new AppError(
+          "API_CREDENTIAL",
+          "Key \u4FDD\u5B58\u9A8C\u8BC1\u5931\u8D25\uFF0C\u8BF7\u91CD\u8F7D\u63D2\u4EF6\u540E\u91CD\u65B0\u4FDD\u5B58\u3002"
+        );
+    }
+    await dependencies.save(next);
+  } catch (failure) {
+    if (oldKey && previousSecret !== void 0)
+      await secure.setItem(oldKey, previousSecret);
+    if (replacement !== void 0) {
+      if (previousTarget !== void 0)
+        await secure.setItem(targetKey, previousTarget);
+      else await secure.removeItem(targetKey);
+    }
+    throw failure;
+  }
+  return {
+    state: next,
+    service,
+    hasKey: replacement !== void 0 || previousTarget !== void 0
+  };
+}
+
+// ../src/core/api-import.ts
+function parseApiServiceImport(text) {
+  if (typeof text !== "string" || text.length > 1024 * 1024)
+    throw new AppError("API_IMPORT", "\u670D\u52A1\u914D\u7F6E\u6587\u4EF6\u6700\u591A 1 MB\u3002");
+  let data;
+  try {
+    data = JSON.parse(text.replace(/^\uFEFF/, ""));
+  } catch {
+    throw new AppError("API_IMPORT", "\u670D\u52A1\u914D\u7F6E\u9700\u8981\u6709\u6548\u7684 JSON \u6587\u4EF6\u3002");
+  }
+  const raw = data?.service ?? data;
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.models))
+    throw new AppError(
+      "API_IMPORT",
+      "\u670D\u52A1\u914D\u7F6E\u9700\u8981 name\u3001baseUrl\u3001protocol \u548C models \u5217\u8868\u3002"
+    );
+  const types = {
+    llm: ["chat"],
+    chat: ["chat"],
+    vision: ["chat", "vision"],
+    image: ["image-generate"],
+    "image-generate": ["image-generate"],
+    "image-edit": ["image-edit"]
+  };
+  const service = validateApiService({
+    id: raw.id ?? createUuid(),
+    name: raw.name,
+    baseUrl: raw.baseUrl ?? raw.base_url,
+    protocol: raw.protocol ?? "openai-compatible",
+    preferredModelId: raw.preferredModelId,
+    models: raw.models.map(
+      (model) => typeof model === "string" ? { id: model, label: model, capabilities: [] } : {
+        id: model?.id,
+        label: model?.label ?? model?.id,
+        capabilities: model?.capabilities ?? types[model?.type] ?? []
+      }
+    )
+  });
+  const key = data?.key ?? raw.apiKey ?? raw.key;
+  if (key !== void 0 && (typeof key !== "string" || !/^[\x21-\x7e]{1,8192}$/.test(key.trim())))
+    throw new AppError("API_CREDENTIAL", "\u670D\u52A1\u914D\u7F6E\u4E2D\u7684 Key \u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
+  return { service, ...key !== void 0 ? { key: key.trim() } : {} };
+}
+
+// ../src/release.json
+var release_default = {
+  version: "0.0.27",
+  repository: "Fu256-fx/Comfdex"
+};
+
+// ../src/core/updates.ts
+var PLUGIN_VERSION = release_default.version;
+var UPDATE_REPOSITORY = release_default.repository;
+function stableVersion(value) {
+  if (typeof value !== "string" || !/^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value))
+    throw new AppError(
+      "UPDATE_VERSION",
+      "\u53D1\u5E03\u7248\u672C\u53F7\u65E0\u6548\uFF0C\u8BF7\u4F7F\u7528 v0.0.27 \u8FD9\u6837\u7684\u6B63\u5F0F\u7248\u672C\u6807\u7B7E\u3002"
+    );
+  const version = value.replace(/^v/, "");
+  if (version.split(".").some((part) => !Number.isSafeInteger(Number(part))))
+    throw new AppError("UPDATE_VERSION", "\u53D1\u5E03\u7248\u672C\u53F7\u8D85\u51FA\u652F\u6301\u8303\u56F4\u3002");
+  return version;
+}
+function isNewerVersion(latest, current) {
+  const a = stableVersion(latest).split(".").map(Number);
+  const b = stableVersion(current).split(".").map(Number);
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  return false;
+}
+function repositoryUrl(repository = UPDATE_REPOSITORY) {
+  if (!/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})\/[a-zA-Z0-9_.-]{1,100}$/.test(
+    repository
+  ) || repository.endsWith("/.") || repository.endsWith("/.."))
+    throw new AppError("UPDATE_REPOSITORY", "\u66F4\u65B0\u4ED3\u5E93\u914D\u7F6E\u65E0\u6548\u3002");
+  return `https://github.com/${repository}`;
+}
+function parseUpdateRelease(value, repository = UPDATE_REPOSITORY, currentVersion = PLUGIN_VERSION) {
+  const base = repositoryUrl(repository);
+  const data = value;
+  if (!data || typeof data !== "object" || data.draft !== false || data.prerelease !== false)
+    throw new AppError("UPDATE_RELEASE", "GitHub \u672A\u8FD4\u56DE\u53EF\u7528\u7684\u6B63\u5F0F\u7248\u672C\u3002");
+  const latestVersion = stableVersion(data.tag_name);
+  const tag = encodeURIComponent(data.tag_name);
+  const assetName = `Comfdex-${latestVersion}-PLUGINS.zip`;
+  const expectedDownload = `${base}/releases/download/${tag}/${assetName}`;
+  const assets = Array.isArray(data.assets) ? data.assets : [];
+  const downloadable = assets.some(
+    (asset) => asset && typeof asset === "object" && asset.name === assetName && asset.state === "uploaded" && typeof asset.size === "number" && asset.size > 0 && asset.browser_download_url === expectedDownload
+  );
+  const published = typeof data.published_at === "string" ? Date.parse(data.published_at) : NaN;
+  return {
+    currentVersion: stableVersion(currentVersion),
+    latestVersion,
+    updateAvailable: isNewerVersion(latestVersion, currentVersion),
+    name: typeof data.name === "string" ? data.name.slice(0, 200) : `Comfdex ${latestVersion}`,
+    notes: typeof data.body === "string" ? data.body.trim().slice(0, 16e3) : "",
+    publishedAt: Number.isFinite(published) ? new Date(published).toISOString() : null,
+    releaseUrl: `${base}/releases/tag/${tag}`,
+    downloadUrl: downloadable ? expectedDownload : null,
+    assetName: downloadable ? assetName : null,
+    checkedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+async function checkForUpdate(fetcher = (url, init) => fetch(url, init), timeoutMs = 12e3) {
+  repositoryUrl();
+  const controller = typeof AbortController === "undefined" ? void 0 : new AbortController();
+  let timer;
+  try {
+    const request = async () => {
+      const response = await fetcher(
+        `https://api.github.com/repos/${UPDATE_REPOSITORY}/releases/latest`,
+        {
+          headers: {
+            Accept: "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28"
+          },
+          signal: controller?.signal,
+          redirect: "error",
+          credentials: "omit",
+          cache: "no-store"
+        }
+      );
+      if (response.status === 404)
+        throw new AppError(
+          "UPDATE_NOT_PUBLISHED",
+          "\u6682\u672A\u627E\u5230\u516C\u5F00\u7684\u6B63\u5F0F\u7248\u672C\uFF0C\u8BF7\u786E\u8BA4\u4ED3\u5E93\u5DF2\u516C\u5F00\u5E76\u53D1\u5E03 Release\u3002"
+        );
+      if (response.status === 403 || response.status === 429)
+        throw new AppError(
+          "UPDATE_RATE_LIMIT",
+          "GitHub \u6682\u65F6\u9650\u5236\u4E86\u67E5\u8BE2\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\uFF0C\u4E5F\u53EF\u6253\u5F00\u9879\u76EE\u4E3B\u9875\u67E5\u770B\u7248\u672C\u3002"
+        );
+      if (!response.ok)
+        throw new AppError(
+          "UPDATE_HTTP",
+          `\u68C0\u67E5\u66F4\u65B0\u5931\u8D25\uFF08HTTP ${response.status}\uFF09\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002`,
+          true
+        );
+      const text = await response.text();
+      if (text.length > 1024 * 1024)
+        throw new AppError(
+          "UPDATE_RESPONSE",
+          "\u66F4\u65B0\u4FE1\u606F\u8FC7\u5927\uFF0C\u8BF7\u6253\u5F00\u9879\u76EE\u4E3B\u9875\u67E5\u770B\u3002"
+        );
+      let data;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        throw new AppError(
+          "UPDATE_RESPONSE",
+          "GitHub \u672A\u8FD4\u56DE\u6709\u6548\u7684\u66F4\u65B0\u4FE1\u606F\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002"
+        );
+      }
+      return parseUpdateRelease(data);
+    };
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(
+          new AppError(
+            "UPDATE_TIMEOUT",
+            "\u68C0\u67E5\u66F4\u65B0\u8D85\u65F6\uFF0C\u8BF7\u68C0\u67E5 GitHub \u7F51\u7EDC\u8FDE\u63A5\u540E\u91CD\u8BD5\u3002",
+            true
+          )
+        );
+        controller?.abort();
+      }, timeoutMs);
+    });
+    return await Promise.race([request(), timeout]);
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    throw new AppError(
+      "UPDATE_NETWORK",
+      "\u65E0\u6CD5\u8FDE\u63A5 GitHub\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\uFF0C\u6216\u6253\u5F00\u9879\u76EE\u4E3B\u9875\u624B\u52A8\u67E5\u770B\u3002",
+      true
+    );
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+// ../src/host/index.ts
+var { entrypoints, storage, shell } = require("uxp");
+var photoshop = require("photoshop");
+var sdppp = new SdpppPhotoshop(
+  photoshop,
+  async () => ({
+    ...await colorWriteOptions(),
+    onNaturalColor: (result) => jobs.recordNaturalColor(result)
+  }),
+  () => jobs.canWriteSdppp()
+);
+var sessionId = createUuid();
+var imageCache = new ImageCache(storage);
+var chatCache = new ChatCache(imageCache, storage);
+var referenceImages = new ReferenceImages(imageCache, storage);
+var chatActive = 0;
+var cacheChanging = false;
+var jobs = new BasicJobs(photoshop, sessionId, imageCache, colorWriteOptions);
+var cloudJobs = new CloudJobs(photoshop, imageCache, apiAdapter);
+var currentEngine = "local";
+var filename = "comfdex-state-v1.json";
+var view;
+var writeChain = Promise.resolve();
+var storageLocked = false;
+var diagnosticWrites = Promise.resolve();
+var lastUpdate;
+var updateRequest;
+var connectionDiagnostics = [];
+function recordConnection(operation, url, started, error) {
+  const appError = error instanceof AppError ? error : void 0;
+  const cause = operation.startsWith("api.") ? error : appError?.cause ?? error;
+  const details = cause && typeof cause === "object" ? cause : void 0;
+  connectionDiagnostics.push({
+    at: (/* @__PURE__ */ new Date()).toISOString(),
+    version: PLUGIN_VERSION,
+    operation,
+    url,
+    ok: !error,
+    elapsedMs: Date.now() - started,
+    ...error ? {
+      code: appError?.code ?? "HOST_ERROR",
+      errorName: String(details?.name ?? "Error").slice(0, 80),
+      errorMessage: String(
+        details?.message ?? "No diagnostic message"
+      ).slice(0, 300)
+    } : {}
+  });
+  if (connectionDiagnostics.length > 8) connectionDiagnostics.shift();
+  const text = JSON.stringify(connectionDiagnostics, null, 2);
+  diagnosticWrites = diagnosticWrites.then(async () => {
+    const folder = await storage.localFileSystem.getDataFolder();
+    const file = await folder.createFile(
+      "comfdex-connection-diagnostic.json",
+      { overwrite: true }
+    );
+    await file.write(text);
+  }).catch(() => {
+  });
+}
+var allowed = /* @__PURE__ */ new Set([
+  "hello",
+  "ps.inspect",
+  "sdppp.inspect",
+  "sdppp.call",
+  "ps.capture",
+  "reference.capture",
+  "reference.pick",
+  "comfy.image.preview",
+  "job.start",
+  "job.get",
+  "job.retry",
+  "job.interrupt",
+  "state.load",
+  "state.save",
+  "update.check",
+  "update.open",
+  "comfy.ping",
+  "comfy.nodes",
+  "comfy.workflows",
+  "comfy.workflow.read",
+  "comfy.runtime.authorize",
+  "bridge.ping",
+  "comfy.open",
+  "api.key.status",
+  "api.key.set",
+  "api.key.remove",
+  "api.models",
+  "api.chat",
+  "api.configure",
+  "api.import",
+  "api.minimax.switch",
+  "chat.load",
+  "chat.save",
+  "chat.capture",
+  "chat.image",
+  "skill.pick",
+  "workflow.pick",
+  "cache.status",
+  "cache.choose",
+  "cache.reset",
+  "cache.clear",
+  "cloud.start",
+  "cloud.preview",
+  "cloud.open",
+  "cloud.writeSelection",
+  "cloud.restore",
+  "cloud.end"
+]);
+function inspect() {
+  const document2 = photoshop.app.documents.length ? photoshop.app.activeDocument : null;
+  return {
+    connected: true,
+    version: photoshop.app.version,
+    bridgeVersion: 1,
+    document: document2 ? inspectDocument(document2, sessionId) : null
+  };
+}
+async function loadState() {
+  const folder = await storage.localFileSystem.getDataFolder();
+  const entries = await folder.getEntries();
+  const file = entries.find((entry) => entry.name === filename);
+  if (!file) return defaultState();
+  try {
+    return restoreState(JSON.parse(await file.read()));
+  } catch {
+    storageLocked = true;
+    throw new AppError(
+      "STORAGE_READ",
+      "\u63D2\u4EF6\u914D\u7F6E\u65E0\u6CD5\u8BFB\u53D6\u3002\u4E3A\u4FDD\u62A4\u539F\u6570\u636E\uFF0C\u5DF2\u505C\u6B62\u4FDD\u5B58\uFF0C\u8BF7\u4FDD\u7559\u5907\u4EFD\u540E\u5904\u7406\u3002"
+    );
+  }
+}
+async function colorWriteOptions() {
+  const { config } = await loadState();
+  return {
+    naturalColor: config.naturalColor !== false,
+    naturalColorSettings: config.naturalColorSettings
+  };
+}
+async function saveState(payload) {
+  if (storageLocked)
+    throw new AppError("STORAGE_LOCKED", "\u914D\u7F6E\u8BFB\u53D6\u5931\u8D25\uFF0C\u5DF2\u963B\u6B62\u8986\u76D6\u539F\u6570\u636E\u3002");
+  const state = restoreState(payload);
+  if (JSON.stringify(state).length > 8 * 1024 * 1024)
+    throw new AppError(
+      "STORAGE_LIMIT",
+      "\u672C\u5730\u9884\u8BBE\u5DF2\u8D85\u8FC7\u9996\u7248\u5B58\u50A8\u9650\u5236\uFF0C\u8BF7\u51CF\u5C11\u9884\u8BBE\u6570\u91CF\u3002"
+    );
+  for (const preset of state.presets) {
+    if (preset.canvasText) {
+      const canvas = parseWorkflowJson(preset.canvasText);
+      if (!Array.isArray(canvas?.nodes) || !Array.isArray(canvas?.links))
+        throw new AppError("WORKFLOW_UI_FORMAT", "SDPPP \u9884\u8BBE\u7F3A\u5C11\u5B8C\u6574\u753B\u5E03\u3002");
+    } else parseWorkflow(JSON.stringify(preset.workflow));
+  }
+  const write = writeChain.then(async () => {
+    const folder = await storage.localFileSystem.getDataFolder();
+    const entries = await folder.getEntries();
+    const previous = entries.find((entry) => entry.name === filename);
+    if (previous) {
+      const content = await previous.read();
+      let oldState;
+      try {
+        oldState = restoreState(JSON.parse(content));
+      } catch {
+        storageLocked = true;
+        throw new AppError("STORAGE_READ", "\u5DF2\u6709\u914D\u7F6E\u65E0\u6CD5\u8BFB\u53D6\uFF0C\u5DF2\u963B\u6B62\u8986\u76D6\u3002");
+      }
+      const backup = await folder.createFile("comfdex-state-v1.backup.json", {
+        overwrite: true
+      });
+      await backup.write(content);
+      for (const old of oldState.apiServices) {
+        if (state.apiServices.some(
+          (service) => service.id === old.id && service.baseUrl === old.baseUrl
+        ))
+          continue;
+        const staleKey = credentialStorageKey(old.id, old.baseUrl);
+        let exists = false;
+        try {
+          await storage.secureStorage.getItem(staleKey);
+          exists = true;
+        } catch {
+        }
+        if (exists) await storage.secureStorage.removeItem(staleKey);
+      }
+    }
+    const file = await folder.createFile(filename, { overwrite: true });
+    await file.write(JSON.stringify(state));
+  });
+  writeChain = write.catch(() => {
+  });
+  await write;
+}
+async function apiAdapter(id) {
+  const state = await loadState();
+  if (state.config.localOnly)
+    throw new AppError("LOCAL_ONLY", "\u4EC5\u672C\u5730\u6A21\u5F0F\u5DF2\u5F00\u542F\uFF0C\u4E91\u7AEF API \u8BF7\u6C42\u88AB\u7981\u7528\u3002");
+  const service = state.apiServices.find((item) => item.id === id);
+  if (!service) throw new AppError("API_CONFIG", "\u8BF7\u5148\u4FDD\u5B58 API \u670D\u52A1\u914D\u7F6E\u3002");
+  const key = await readStoredCredential(
+    storage.secureStorage,
+    credentialStorageKey(service.id, service.baseUrl)
+  );
+  if (!key)
+    throw new AppError(
+      "API_CREDENTIAL",
+      `\u670D\u52A1\u300C${service.name}\u300D\u5C1A\u672A\u4FDD\u5B58\u6709\u6548\u7684 Key\u3002\u8BF7\u5728\u8BBE\u7F6E \u2192 \u6A21\u578B\u670D\u52A1\u4E2D\u9009\u62E9\u8FD9\u4E2A\u670D\u52A1\uFF0C\u91CD\u65B0\u586B\u5199\u5E76\u4FDD\u5B58\u3002`
+    );
+  return new ApiDiscoveryAdapter(
+    service,
+    key,
+    state.apiServices.map((item) => new URL(item.baseUrl).origin)
+  );
+}
+function active(job) {
+  return !!job && !["completed", "failed", "cancelled"].includes(job.status);
+}
+async function dispatch(op, payload) {
+  switch (op) {
+    case "sdppp.inspect":
+      return sdppp.inspect();
+    case "sdppp.call": {
+      if (["sendImages", "sendText", "runPhotoshopActionOnLayer"].includes(
+        payload?.action
+      ) && !jobs.canWriteSdppp())
+        throw new AppError(
+          "SDPPP_TASK",
+          "\u53EA\u6709\u5F53\u524D\u8FD0\u884C\u7684\u81EA\u5B9A\u4E49\u5DE5\u4F5C\u6D41\u53EF\u4EE5\u4FEE\u6539 Photoshop \u6587\u6863\u3002"
+        );
+      return sdppp.call(payload?.action, payload?.params ?? {});
+    }
+    case "bridge.ping":
+      return { ok: true };
+    case "hello":
+    case "ps.inspect":
+      return inspect();
+    case "ps.capture": {
+      if (cacheChanging)
+        throw new AppError(
+          "CACHE_BUSY",
+          "\u6B63\u5728\u6E05\u7406\u6216\u66F4\u6362\u7F13\u5B58\uFF0C\u8BF7\u7A0D\u540E\u8BFB\u53D6\u53C2\u8003\u56FE\u3002"
+        );
+      chatActive++;
+      try {
+        return await captureInput(
+          photoshop,
+          sessionId,
+          payload?.options,
+          new ComfyClient(payload?.url, sessionId),
+          imageCache,
+          payload?.maskChannel
+        );
+      } finally {
+        chatActive--;
+      }
+    }
+    case "reference.capture":
+    case "reference.pick": {
+      if (cacheChanging)
+        throw new AppError(
+          "CACHE_BUSY",
+          "\u6B63\u5728\u6E05\u7406\u6216\u66F4\u6362\u7F13\u5B58\uFF0C\u8BF7\u7A0D\u540E\u8BFB\u53D6\u53C2\u8003\u56FE\u3002"
+        );
+      chatActive++;
+      try {
+        return await (op === "reference.capture" ? referenceImages.capture(photoshop, sessionId) : referenceImages.pick());
+      } finally {
+        chatActive--;
+      }
+    }
+    case "comfy.image.preview": {
+      const bytes = await new ComfyClient(payload?.url, sessionId).inputImage(
+        payload?.name
+      );
+      return {
+        dataUrl: `data:${imageMime(bytes)};base64,${encodeBase64(bytes)}`
+      };
+    }
+    case "job.start":
+      if (cacheChanging)
+        throw new AppError("CACHE_BUSY", "\u6B63\u5728\u6E05\u7406\u6216\u66F4\u6362\u7F13\u5B58\uFF0C\u8BF7\u7A0D\u540E\u8FD0\u884C\u3002");
+      if (active(cloudJobs.get()))
+        throw new AppError("TASK_BUSY", "\u8BF7\u5148\u5904\u7406\u5F53\u524D\u4E91\u7AEF\u4EFB\u52A1\u3002");
+      currentEngine = "local";
+      return jobs.start(payload);
+    case "job.get":
+      return currentEngine === "cloud" ? cloudJobs.get() : jobs.get();
+    case "job.retry":
+      return currentEngine === "cloud" ? cloudJobs.retry(payload?.id) : jobs.retry(payload?.id);
+    case "job.interrupt":
+      return currentEngine === "cloud" ? cloudJobs.end(payload?.id) : jobs.interrupt(payload?.id);
+    case "cloud.start": {
+      if (cacheChanging)
+        throw new AppError("CACHE_BUSY", "\u6B63\u5728\u6E05\u7406\u6216\u66F4\u6362\u7F13\u5B58\uFF0C\u8BF7\u7A0D\u540E\u8FD0\u884C\u3002");
+      if (active(jobs.get()))
+        throw new AppError("TASK_BUSY", "\u8BF7\u5148\u5904\u7406\u5F53\u524D\u672C\u5730\u4EFB\u52A1\u3002");
+      (await apiAdapter(payload?.serviceId)).validateImage(payload);
+      chatActive++;
+      try {
+        const names = payload?.referenceImages ?? [];
+        if (!Array.isArray(names) || names.length > 6)
+          throw new AppError("REFERENCE_COUNT", "\u672C\u6B21\u6700\u591A\u4F7F\u7528 6 \u5F20\u8F93\u5165\u56FE\u7247\u3002");
+        const source = payload?.sourceImage ?? (payload?.useSelection !== false ? (await referenceImages.capture(photoshop, sessionId)).name : void 0);
+        const images = await referenceImages.load([
+          ...source ? [source] : [],
+          ...names
+        ]);
+        currentEngine = "cloud";
+        return cloudJobs.start({ ...payload, images });
+      } finally {
+        chatActive--;
+      }
+    }
+    case "cloud.preview":
+      return cloudJobs.preview(payload?.id);
+    case "cloud.restore": {
+      if (cacheChanging || active(jobs.get()) || active(cloudJobs.get()))
+        return null;
+      chatActive++;
+      try {
+        const restored = await cloudJobs.restoreLatest();
+        if (active(jobs.get())) return null;
+        if (restored?.hasImage) currentEngine = "cloud";
+        return restored;
+      } finally {
+        chatActive--;
+      }
+    }
+    case "cloud.open":
+      return cloudJobs.open(payload?.id);
+    case "cloud.writeSelection": {
+      if (cacheChanging || active(jobs.get()) || active(cloudJobs.get()))
+        throw new AppError(
+          "TASK_BUSY",
+          "\u8BF7\u7B49\u5F85\u5F53\u524D\u4EFB\u52A1\u6216\u7F13\u5B58\u64CD\u4F5C\u5B8C\u6210\u540E\u518D\u56DE\u4F20\u56FE\u7247\u3002"
+        );
+      chatActive++;
+      try {
+        return await cloudJobs.writeSelection(
+          payload?.id,
+          payload?.requestId,
+          sessionId,
+          await colorWriteOptions()
+        );
+      } finally {
+        chatActive--;
+      }
+    }
+    case "cloud.end":
+      return cloudJobs.end(payload?.id);
+    case "state.load":
+      return loadState();
+    case "state.save":
+      await saveState(payload);
+      return { saved: true };
+    case "chat.load":
+      return chatCache.load();
+    case "chat.save":
+      return chatCache.save(payload);
+    case "chat.capture":
+      if (cacheChanging)
+        throw new AppError(
+          "CACHE_BUSY",
+          "\u6B63\u5728\u6E05\u7406\u6216\u66F4\u6362\u7F13\u5B58\uFF0C\u8BF7\u7A0D\u540E\u52A0\u5165\u9009\u533A\u3002"
+        );
+      chatActive++;
+      try {
+        return await chatCache.capture(photoshop, sessionId);
+      } finally {
+        chatActive--;
+      }
+    case "chat.image":
+      return { dataUrl: await chatCache.image(payload?.name) };
+    case "skill.pick": {
+      const selection = await storage.localFileSystem.getFileForOpening({
+        types: ["md", "txt", "json"],
+        allowMultiple: true
+      });
+      if (!selection) return [];
+      const files = Array.isArray(selection) ? selection : [selection];
+      if (files.length > 100)
+        throw new AppError("SKILL_LIMIT", "\u4E00\u6B21\u6700\u591A\u5BFC\u5165 100 \u4E2A SKILL\u3002");
+      const results = [];
+      let totalBytes = 0;
+      for (const file of files) {
+        const size = (await file.getMetadata()).size;
+        totalBytes += size;
+        if (size > MAX_SKILL_BYTES || totalBytes > 4 * 1024 * 1024)
+          throw new AppError(
+            "SKILL_SIZE",
+            "\u5355\u4E2A SKILL \u6587\u4EF6\u6700\u591A 512 KB\uFF0C\u4E00\u6B21\u6700\u591A 4 MB\u3002"
+          );
+        results.push({ name: file.name, text: await file.read() });
+      }
+      return results;
+    }
+    case "cache.status":
+      return imageCache.status();
+    case "cache.choose":
+    case "cache.reset":
+      if (chatActive || cacheChanging || active(jobs.get()) || active(cloudJobs.get()))
+        throw new AppError("CACHE_BUSY", "\u8BF7\u7B49\u5F53\u524D\u4EFB\u52A1\u5B8C\u6210\u540E\u518D\u66F4\u6362\u7F13\u5B58\u4F4D\u7F6E\u3002");
+      cacheChanging = true;
+      try {
+        return await chatCache.exclusive(async () => {
+          const result = await (op === "cache.choose" ? imageCache.choose() : imageCache.reset());
+          chatCache.invalidate();
+          return result;
+        });
+      } finally {
+        cacheChanging = false;
+      }
+    case "cache.clear": {
+      if (active(jobs.get()) || active(cloudJobs.get()) || chatActive || cacheChanging)
+        throw new AppError(
+          "CACHE_BUSY",
+          "\u8BF7\u5148\u7B49\u5F85\u5F53\u524D\u4EFB\u52A1\u3001\u5BF9\u8BDD\u56DE\u590D\u6216\u8BFB\u53D6\u9009\u533A\u5B8C\u6210\uFF0C\u518D\u6E05\u7406\u7F13\u5B58\u3002"
+        );
+      cacheChanging = true;
+      try {
+        let serverRemoved = 0, warning = "";
+        try {
+          serverRemoved = (await new ComfyClient(
+            (await loadState()).config.comfyUrl,
+            sessionId
+          ).clearImageCache()).removed;
+        } catch (error) {
+          warning = `ComfyUI \u7F13\u5B58\u6E05\u7406\u672A\u5B8C\u6210\u3002${readableError(error)}`;
+        }
+        const cleared = await chatCache.exclusive(async () => {
+          const result = await imageCache.clear();
+          chatCache.invalidate();
+          return result;
+        });
+        cloudJobs.clearResult();
+        return { ...cleared, serverRemoved, warning };
+      } finally {
+        cacheChanging = false;
+      }
+    }
+    case "workflow.pick": {
+      const file = await storage.localFileSystem.getFileForOpening({
+        types: ["json"],
+        allowMultiple: false
+      });
+      if (!file) return null;
+      const metadata = await file.getMetadata();
+      if (metadata.size > MAX_WORKFLOW_BYTES)
+        throw new AppError("WORKFLOW_SIZE", "\u5DE5\u4F5C\u6D41\u6587\u4EF6\u4E0D\u80FD\u8D85\u8FC7 2 MB\u3002");
+      const text = await file.read();
+      parseWorkflowJson(text);
+      return { name: file.name, text };
+    }
+    case "api.configure":
+      return configureApi(payload, {
+        load: loadState,
+        save: saveState,
+        secureStorage: storage.secureStorage
+      });
+    case "api.import": {
+      const file = await storage.localFileSystem.getFileForOpening({
+        types: ["json"],
+        allowMultiple: false
+      });
+      if (!file) return null;
+      if ((await file.getMetadata()).size > 1024 * 1024)
+        throw new AppError("API_IMPORT", "\u670D\u52A1\u914D\u7F6E\u6587\u4EF6\u6700\u591A 1 MB\u3002");
+      return configureApi(parseApiServiceImport(await file.read()), {
+        load: loadState,
+        save: saveState,
+        secureStorage: storage.secureStorage
+      });
+    }
+    case "api.minimax.switch": {
+      if (!["cn", "global"].includes(payload?.region))
+        throw new AppError("API_REGION", "\u8BF7\u9009\u62E9 MiniMax \u56FD\u5185\u7AD9\u6216\u56FD\u9645\u7AD9\u3002");
+      const state = await loadState();
+      const service = state.apiServices.find((item) => item.id === payload?.id);
+      if (!service || service.protocol !== "openai-compatible" || !miniMaxRegion(service.baseUrl))
+        throw new AppError(
+          "API_REGION",
+          "\u6B64\u64CD\u4F5C\u4EC5\u652F\u6301\u5DF2\u4FDD\u5B58\u7684 MiniMax \u5B98\u65B9 OpenAI \u517C\u5BB9\u63A5\u53E3\u3002"
+        );
+      const updated = { ...service, baseUrl: miniMaxBaseUrl(payload.region) };
+      const oldKey = credentialStorageKey(service.id, service.baseUrl);
+      const newKey = credentialStorageKey(service.id, updated.baseUrl);
+      let secret, previousTarget;
+      try {
+        secret = await storage.secureStorage.getItem(oldKey);
+      } catch {
+      }
+      if (oldKey !== newKey) {
+        try {
+          previousTarget = await storage.secureStorage.getItem(newKey);
+        } catch {
+        }
+      }
+      try {
+        if (secret !== void 0 && oldKey !== newKey)
+          await storage.secureStorage.setItem(newKey, secret);
+        await saveState({
+          ...state,
+          apiServices: state.apiServices.map(
+            (item) => item.id === service.id ? updated : item
+          )
+        });
+      } catch (error) {
+        if (oldKey !== newKey) {
+          if (secret !== void 0)
+            await storage.secureStorage.setItem(oldKey, secret);
+          if (previousTarget !== void 0)
+            await storage.secureStorage.setItem(newKey, previousTarget);
+          else if (secret !== void 0)
+            await storage.secureStorage.removeItem(newKey);
+        }
+        throw error;
+      }
+      return {
+        service: updated,
+        hasKey: secret !== void 0 || previousTarget !== void 0
+      };
+    }
+    case "api.key.status": {
+      const service = (await loadState()).apiServices.find(
+        (item) => item.id === payload?.id
+      );
+      if (!service) throw new AppError("API_CONFIG", "\u8BF7\u5148\u4FDD\u5B58\u670D\u52A1\u914D\u7F6E\u3002");
+      const key = credentialStorageKey(service.id, service.baseUrl);
+      try {
+        return {
+          configured: !!await readStoredCredential(
+            storage.secureStorage,
+            key
+          )
+        };
+      } catch {
+        return { configured: false };
+      }
+    }
+    case "api.key.set": {
+      const service = (await loadState()).apiServices.find(
+        (item) => item.id === payload?.id
+      );
+      if (!service) throw new AppError("API_CONFIG", "\u8BF7\u5148\u4FDD\u5B58\u670D\u52A1\u914D\u7F6E\u3002");
+      const key = credentialStorageKey(service.id, service.baseUrl);
+      if (typeof payload?.key !== "string" || !/^[\x21-\x7e]{1,8192}$/.test(payload.key.trim()))
+        throw new AppError(
+          "API_CREDENTIAL",
+          "\u8BF7\u8F93\u5165\u6709\u6548 Key\uFF0C\u4E0D\u5305\u542B\u7A7A\u683C\u6216\u6362\u884C\u3002"
+        );
+      await storage.secureStorage.setItem(key, payload.key.trim());
+      if (decodeStoredCredential(await storage.secureStorage.getItem(key)) !== payload.key.trim())
+        throw new AppError(
+          "API_CREDENTIAL",
+          "Key \u4FDD\u5B58\u9A8C\u8BC1\u5931\u8D25\uFF0C\u8BF7\u91CD\u8F7D\u63D2\u4EF6\u540E\u91CD\u65B0\u4FDD\u5B58\u3002"
+        );
+      return { saved: true };
+    }
+    case "api.key.remove": {
+      const service = (await loadState()).apiServices.find(
+        (item) => item.id === payload?.id
+      );
+      if (!service) throw new AppError("API_CONFIG", "\u8BF7\u5148\u4FDD\u5B58\u670D\u52A1\u914D\u7F6E\u3002");
+      await storage.secureStorage.removeItem(
+        credentialStorageKey(service.id, service.baseUrl)
+      );
+      return { removed: true };
+    }
+    case "api.models":
+    case "api.chat": {
+      if (op === "api.models") {
+        const service = (await loadState()).apiServices.find(
+          (item) => item.id === payload?.id
+        );
+        if (service?.protocol === "grsai")
+          return {
+            models: await new ApiDiscoveryAdapter(service, "", []).listModels()
+          };
+      }
+      if (op === "api.chat" && cacheChanging)
+        throw new AppError(
+          "CACHE_BUSY",
+          "\u6B63\u5728\u6E05\u7406\u6216\u66F4\u6362\u7F13\u5B58\uFF0C\u8BF7\u7A0D\u540E\u53D1\u9001\u6D88\u606F\u3002"
+        );
+      if (op === "api.chat" && (!Array.isArray(payload?.messages) || !payload.messages.length || payload.messages.length > 40))
+        throw new AppError("API_MESSAGES", "\u5BF9\u8BDD\u8BF7\u6C42\u9700\u8981 1\u201340 \u6761\u6D88\u606F\u3002");
+      if (op === "api.chat") chatActive++;
+      try {
+        const adapter = await apiAdapter(payload?.id);
+        const started = Date.now();
+        try {
+          const result = op === "api.models" ? { models: await adapter.listModels() } : await adapter.execute({
+            kind: "chat",
+            modelId: payload?.modelId,
+            messages: await Promise.all(
+              (Array.isArray(payload?.messages) ? payload.messages : []).map(async (message) => ({
+                role: message?.role,
+                text: message?.text,
+                ...message?.images !== void 0 ? {
+                  images: await Promise.all(
+                    (Array.isArray(message.images) && message.images.length <= 4 ? message.images : (() => {
+                      throw new AppError(
+                        "CHAT_IMAGE",
+                        "\u6BCF\u6761\u6D88\u606F\u6700\u591A\u52A0\u5165 4 \u5F20\u9644\u56FE\u3002"
+                      );
+                    })()).map((name) => chatCache.image(name))
+                  )
+                } : {}
+              }))
+            ),
+            uploadConsent: payload?.uploadConsent === true
+          });
+          recordConnection(op, adapter.baseUrl, started);
+          return result;
+        } catch (error) {
+          recordConnection(op, adapter.baseUrl, started, error);
+          throw error;
+        }
+      } finally {
+        if (op === "api.chat") chatActive--;
+      }
+    }
+    case "comfy.ping": {
+      const url = normalizeComfyUrl(payload?.url);
+      const started = Date.now();
+      try {
+        const result = await new ComfyClient(url, sessionId).health();
+        recordConnection("health", url, started);
+        return result;
+      } catch (error) {
+        recordConnection("health", url, started, error);
+        throw error;
+      }
+    }
+    case "comfy.nodes": {
+      const url = normalizeComfyUrl(payload?.url);
+      const started = Date.now();
+      try {
+        const nodes = await new ComfyClient(url, sessionId).getNodes();
+        recordConnection("nodes", url, started);
+        return { nodes, nodeCount: Object.keys(nodes).length };
+      } catch (error) {
+        recordConnection("nodes", url, started, error);
+        throw error;
+      }
+    }
+    case "comfy.workflows":
+      return new ComfyClient(payload?.url, sessionId).listWorkflows();
+    case "comfy.runtime.authorize": {
+      const url = normalizeComfyUrl(payload?.url);
+      const started = Date.now();
+      try {
+        const result = await new ComfyClient(url, sessionId).authorizeRuntime(
+          payload?.token
+        );
+        recordConnection("runtime.authorize", url, started);
+        return result;
+      } catch (error) {
+        recordConnection("runtime.authorize", url, started, error);
+        throw error;
+      }
+    }
+    case "comfy.workflow.read":
+      return new ComfyClient(payload?.url, sessionId).readWorkflow(
+        payload?.path
+      );
+    case "update.check": {
+      if (!updateRequest) {
+        lastUpdate = void 0;
+        updateRequest = checkForUpdate().then((result) => {
+          lastUpdate = result;
+          return result;
+        }).finally(() => {
+          updateRequest = void 0;
+        });
+      }
+      return updateRequest;
+    }
+    case "update.open": {
+      const target = payload?.target;
+      const url = target === "repository" ? repositoryUrl() : target === "release" ? lastUpdate?.releaseUrl : target === "download" && lastUpdate?.updateAvailable ? lastUpdate.downloadUrl : void 0;
+      if (!url)
+        throw new AppError(
+          "UPDATE_LINK",
+          "\u8BF7\u5148\u68C0\u67E5\u66F4\u65B0\uFF0C\u518D\u6253\u5F00\u53EF\u7528\u7684\u53D1\u5E03\u9875\u6216\u5B89\u88C5\u5305\u3002"
+        );
+      const error = await shell.openExternal(url);
+      if (error)
+        throw new AppError(
+          "BROWSER_OPEN",
+          "\u65E0\u6CD5\u6253\u5F00\u6D4F\u89C8\u5668\uFF0C\u8BF7\u91CD\u8BD5\u6216\u624B\u52A8\u8BBF\u95EE GitHub \u9879\u76EE\u4E3B\u9875\u3002"
+        );
+      return { opened: true };
+    }
+    case "comfy.open": {
+      const url = normalizeComfyUrl(payload?.url);
+      const error = await shell.openExternal(url);
+      if (error)
+        throw new AppError(
+          "BROWSER_OPEN",
+          "\u65E0\u6CD5\u6253\u5F00\u6D4F\u89C8\u5668\uFF0C\u8BF7\u624B\u52A8\u590D\u5236 ComfyUI \u5730\u5740\u3002"
+        );
+      return { opened: true };
+    }
+    default:
+      throw new AppError("OPERATION_INVALID", "\u4E0D\u652F\u6301\u6B64\u64CD\u4F5C\u3002");
+  }
+}
+async function onMessage(event) {
+  if (event.source !== view) return;
+  const message = event.data;
+  if (!message || message.channel !== "comfdex:v1" || message.direction !== "request" || typeof message.id !== "string" || !/^cd-[0-9]+-[0-9]+$/.test(message.id) || !allowed.has(message.op))
+    return;
+  const response = {
+    channel: "comfdex:v1",
+    direction: "response",
+    id: message.id
+  };
+  try {
+    response.ok = true;
+    response.result = await dispatch(message.op, message.payload);
+  } catch (error) {
+    response.ok = false;
+    response.error = {
+      code: error instanceof AppError ? error.code : "HOST_ERROR",
+      message: readableError(error)
+    };
+  }
+  try {
+    view?.postMessage(response, "*");
+  } catch {
+  }
+}
+function create() {
+  if (view) return;
+  view = document.getElementById("comfdex-webview");
+  window.addEventListener("message", onMessage);
+  view.addEventListener("loaderror", () => {
+    const error = document.getElementById("host-error");
+    if (error) {
+      error.style.display = "block";
+      error.textContent = "Comfdex \u754C\u9762\u672A\u52A0\u8F7D\uFF0C\u8BF7\u786E\u8BA4 Photoshop \u652F\u6301 UXP 8+\uFF0C\u5E76\u91CD\u65B0\u52A0\u8F7D\u63D2\u4EF6\u3002";
+    }
+  });
+  view.setAttribute("src", "plugin:/webview/index.html");
+}
+entrypoints.setup({
+  panels: {
+    "comfdex-panel": {
+      create,
+      show: create,
+      destroy() {
+        window.removeEventListener("message", onMessage);
+        view = null;
+      }
+    }
+  }
+});

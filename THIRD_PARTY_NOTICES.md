@@ -1,0 +1,56 @@
+# Third-party notices
+
+Comfdex is independently implemented and licensed under GPL-3.0-only. No SDPPP source, SDK, logo, configuration, or Python extension is distributed with it. Comfdex is an independent third-party plugin, not an official Adobe, ComfyUI, or SDPPP product.
+
+## 耀AI · 自然校色 0.18.0
+
+作者：吻君（耀AI）。经用户明确告知原作者已同意接入，本版本集成用户提供的耀AI自然校色原始算法，
+文件 `src/vendor/natural-color/algorithm.js` 保持不变。Photoshop 曲线创建适配参考原包实现。
+原作者归属、原包版本及文件哈希见 `Comfdex/licenses/natural-color.txt`。
+本第三方组件的许可不由 Comfdex 的 GPL 声明替代。
+
+## Distributed JavaScript
+
+| Component | Version | License | Modified |
+|---|---|---|---|
+| React | 18.3.1 | MIT | No; production build bundled |
+| React DOM | 18.3.1 | MIT | No; production build bundled |
+| fflate | 0.8.2 | MIT | PNG compression in the host and SKILL ZIP import in the WebView |
+| scheduler | 0.23.2 | MIT | No; production build bundled |
+| loose-envify / js-tokens | 1.4.0 / 4.0.0 | MIT | Unmodified runtime dependency tree; production optimizer may omit unused code |
+
+React and its bundled dependencies retain their license comments in `webview/app.js`. Complete installed runtime license files are copied into `Comfdex/licenses` by the build tool.
+
+React, React DOM, scheduler: Copyright (c) Facebook, Inc. and its affiliates.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+## Development tools (not loaded by Photoshop)
+Socket.IO client, Socket.IO parser, Engine.IO client/parser and @socket.io/component-emitter are used for the local SDPPP protocol connection under their MIT licenses. Their license files are included in `Comfdex/licenses`. Comfdex loads declaration formatters from the user's installed ComfyUI SDPPP extension at runtime; the formatter source and SDPPP Photoshop SDK are not bundled.
+
+
+| Component | Version | License |
+|---|---|---|
+| esbuild | 0.25.12 | MIT |
+| TypeScript | 5.8.3 | Apache-2.0 |
+| Playwright | 1.56.1 | Apache-2.0 |
+| Prettier | 3.6.2 | MIT |
+| @types/react | 18.3.18 | MIT |
+| @types/react-dom | 18.3.5 | MIT |
+| @types/node | 22.10.2 | MIT |
+| csstype / @types/prop-types / undici-types | resolved in package-lock.json | MIT |
+
+Tool licenses and copyright statements remain in their npm packages. `package-lock.json` pins the complete dependency tree. No third-party font is bundled. All brand geometry and UI icons are original code-native SVGs.
+
+
+## 完成提示音
+
+assets/codex-notification.wav 来自本机 Codex 安装，由用户指定用于本机 Comfdex 的完成提示。
+
+## 本机内置提示词模板
+
+本机用户指定将 `D:\DSH\夏三七SKILL` 中的 9 个 SKILL 模板随插件提供。原始模板及其来源说明保存在 `src/data/prompt-skills.json` 中，界面使用简明名称。模板文本保留原作者的来源标注，不将这些模板的许可解释为 Comfdex 源码许可；本次用于用户指定的本机安装。

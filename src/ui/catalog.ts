@@ -1,0 +1,174 @@
+import type { SectionId, ServerWorkflow } from "../types";
+export const sections: {
+  id: SectionId;
+  number: string;
+  label: string;
+  english: string;
+  description: string;
+}[] = [
+  {
+    id: "basic",
+    number: "01",
+    label: "基础编辑",
+    english: "ESSENTIAL TOOLS",
+    description: "把日常修图，交给更顺手的工具。",
+  },
+  {
+    id: "workflow",
+    number: "02",
+    label: "自定义工作流",
+    english: "YOUR OWN PROCESS",
+    description: "集中管理全部工作流，自由选择处理方式。",
+  },
+  {
+    id: "prompt",
+    number: "03",
+    label: "提示词生成器",
+    english: "WORDS INTO VISION",
+    description: "整理灵感，为下一次创作找到准确的表达。",
+  },
+  {
+    id: "cloud",
+    number: "04",
+    label: "云端生图",
+    english: "BEYOND LOCAL",
+    description: "用当前选区与参考图，描述你想要的修改。",
+  },
+];
+export interface Tool {
+  id: string;
+  section: SectionId;
+  name: string;
+  english: string;
+  description: string;
+  note: string;
+  icon: string;
+  featured?: boolean;
+  workflowNames?: string[];
+}
+export const tools: Tool[] = [
+  {
+    id: "cutout",
+    section: "basic",
+    name: "智能抠图",
+    english: "REMOVE BACKGROUND",
+    description: "分离主体与背景，保留透明输出。",
+    note: "边缘细化 / 透明图层",
+    icon: "cutout",
+    featured: true,
+    workflowNames: ["Qwen一键抠图", "Qwen抠图"],
+  },
+  {
+    id: "outpaint",
+    section: "basic",
+    name: "智能扩图",
+    english: "EXPAND CANVAS",
+    description: "按选区补全画面，保留选区外的原图。",
+    note: "选区生成 / 区域外保护",
+    icon: "expand",
+    workflowNames: ["Qwen一键扩图"],
+  },
+  {
+    id: "remove",
+    section: "basic",
+    name: "对象移除",
+    english: "CLEAN UP",
+    description: "以选区定位，让多余的元素退场。",
+    note: "选区输入 / 内容修补",
+    icon: "erase",
+    workflowNames: ["Qwen一键移除", "QWEN选区物体移除"],
+  },
+  {
+    id: "upscale",
+    section: "basic",
+    name: "超清增强",
+    english: "REFINE DETAILS",
+    description: "放大画面，为细节提供更多表达。",
+    note: "800万像素 / 原图校色",
+    icon: "upscale",
+    workflowNames: ["SeedVR2无感超分_8MP"],
+  },
+  {
+    id: "image-edit",
+    section: "basic",
+    name: "图像编辑",
+    english: "IMAGE EDITING",
+    description: "选择主模型，让编辑参数跟随你的工作流。",
+    note: "FLUX3 / Qwen · 单图 / 多图",
+    icon: "edit",
+    workflowNames: ["Comfdex统一编辑_FLUX3_Qwen"],
+  },
+];
+export function resolveToolWorkflow(
+  tool: Tool,
+  files: ServerWorkflow[],
+): ServerWorkflow | undefined {
+  for (const name of tool.workflowNames ?? []) {
+    const matches = files.filter(
+      (file) =>
+        file.path
+          .split("/")
+          .pop()
+          ?.replace(/\.json$/i, "")
+          .toLowerCase() === name.toLowerCase(),
+    );
+    if (matches.length)
+      return matches.find((file) => !file.path.includes("/")) ?? matches[0];
+  }
+  return undefined;
+}
+export const promptTemplates = [
+  {
+    id: "freeze-person",
+    name: "冻结人物",
+    text: `请结合当前参考图，将下列目标整理成详细、可直接交给图像编辑模型执行的中文提示词。
+
+目标：冻结人物，人物部分保持原样，仅调整我指定的内容。
+指定修改内容：【请在这里补充】
+
+必须写入以下约束：
+1. 锁定画面中的全部人物，包括身份、五官、表情、发型、发丝、肤质、体型、动作、手指、服装剪裁、颜色、纹理、图案、文字、饰品和道具，不重新设计或重新绘制人物。
+2. 保持人物原有位置、大小、轮廓、透视、遮挡关系、受光和清晰度。禁止全局调色、磨皮、美颜、液化或更换服饰，以免改变锁定区域。
+3. 只操作指定的对象或区域，其余部分保持原样。保护人物边缘和半透明发丝，不出现侵蚀、漏改、白边或重影。
+4. 补全内容的材质、透视、光照、锐度和噪点应与周围画面一致；需要严格像素不变时，以原人物区域覆盖或遮罩合成完成保护。
+5. 输出明确的修改范围、步骤、禁止修改项和检查标准。若指定内容尚未补充，只简短询问需要改什么，不自行增加改动。`,
+  },
+  {
+    id: "freeze-background",
+    name: "冻结背景",
+    text: `请结合当前参考图，将下列目标整理成详细、可直接交给图像编辑模型执行的中文提示词。
+
+目标：冻结背景，背景部分保持原样，仅调整我指定的内容。
+指定修改内容：【请在这里补充】
+
+必须写入以下约束：
+1. 锁定原背景的构图、物体、建筑、地面、天空、纹理、颜色、光照、阴影、景深和透视，不替换背景、不增删环境元素、不改变镜头和裁切。
+2. 只修改明确指定的人物或前景区域；未指明的人物特征、服饰、道具和文字仍保持原样，禁止全局滤镜、全局曝光或全局白平衡调整。
+3. 保持人物与原背景的遮挡和位置关系。边缘处理不得改写相邻背景；需要修补人物原位置时，只补全此次修改真正暴露的最小区域。
+4. 如需匹配环境，只在被允许的前景区域中调整受光、颜色和清晰度，不通过改变背景来迁就人物。需要严格像素不变时，以原背景覆盖或遮罩合成保护。
+5. 输出修改范围、执行顺序、禁止项和背景前后检查标准。若指定内容尚未补充，只询问需要修改的内容。`,
+  },
+  {
+    id: "blend-lighting",
+    name: "人物溶图 · 只调光影",
+    text: `请根据当前参考图生成一份详细的“人物融入背景”修图提示词，目标是消除贴图感，只匹配光影，不改变人物及服饰设计。
+
+请先分析背景的主光方向、光源高度、软硬程度、色温、明暗对比、环境反射与地面接触关系，再给出人物局部调整步骤。
+1. 锁定人物身份、五官、表情、姿势、身体比例、位置和轮廓；锁定服装的款式、剪裁、固有色、纹样、文字、褶皱结构、饰品、道具及材质细节。禁止换装、改造型、重绘纹样、磨皮或添加装饰。
+2. 仅调整人物受光、局部曝光、光比、白平衡、环境映色、必要的边缘光与接触阴影，使其符合背景。衣服可以随真实受光改变明暗，但不能改变本来的颜色设计和纹理。
+3. 保留背景原样；只在人物脚下或物体接触处的最小必要范围增加自然落影。阴影方向、软硬、透明度与环境一致，不出现悬浮、重复阴影或夸张光晕。
+4. 对抠图边缘只处理色污染、白边和不自然的局部过渡，保留细发丝与半透明细节，不侵蚀轮廓。保持原图景深和清晰度关系，不通过强模糊遮掩接缝。
+5. 逐项检查光向、色温、落地感和服饰细节。输出可直接执行的完整中文提示词，不虚构图片中未能确认的灯位或场景。`,
+  },
+  {
+    id: "white-studio",
+    name: "白色高亮背景棚",
+    text: `请结合当前参考图，生成详细的“更换为白色高亮摄影棚背景”图像编辑提示词。
+
+1. 将原背景替换为干净、明亮的白色无缝背景棚，使用平滑的墙地过渡或自然的白色棚拍空间。背景接近纯白，光线均匀柔和，不保留原环境杂物，不添加文字、标志或装饰。
+2. 保留人物身份、五官、表情、发型、姿态、体型、服装剪裁、固有色、纹样、文字、饰品和道具，不改变构图、人物大小、位置及镜头透视。
+3. 人物采用与白棚一致的柔和受光，仅进行必要的局部曝光和环境反射匹配。人物皮肤、白色衣服和高光仍要保留层次，禁止用整体过曝把人物和服饰细节冲掉。
+4. 保留真实发丝和半透明边缘，清除原背景残色与白边，不出现硬切轮廓。脚下或接触面保留轻柔、方向合理的接触阴影，避免人物漂浮；不要生成镜面地板或额外倒影，除非另有要求。
+5. 输出具体编辑步骤、人物保护规则、背景要求和验收标准；只更换背景与进行必要光影匹配，不新增与目标无关的改动。`,
+  },
+];

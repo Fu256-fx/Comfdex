@@ -1,0 +1,181 @@
+import { AppError } from "./errors";
+import type { AppConfig, StoredState, ThemeId } from "../types";
+import { validateApiService } from "../services/api-center";
+import { parseWorkflowJson } from "./workflows";
+import { defaultGrsService, grsGptModels } from "../services/grsai";
+import { defaultDeepSeekService } from "../services/deepseek";
+import { restorePromptSkills } from "./prompt-chat";
+import {
+  DEFAULT_NATURAL_COLOR_SETTINGS,
+  normalizeNaturalColorSettings,
+} from "./natural-color";
+export const DEFAULT_CONFIG: AppConfig = {
+  schemaVersion: 1,
+  comfyUrl: "http://localhost:8188",
+  localOnly: true,
+  theme: "ps-blue",
+  grsDefaultAdded: true,
+  grsImageCatalogVersion: 1,
+  repairGrid: true,
+  completionSound: true,
+  naturalColor: true,
+  naturalColorSettings: { ...DEFAULT_NATURAL_COLOR_SETTINGS },
+};
+export const defaultState = (): StoredState => ({
+  schemaVersion: 1,
+  config: {
+    ...DEFAULT_CONFIG,
+    naturalColorSettings: { ...DEFAULT_NATURAL_COLOR_SETTINGS },
+  },
+  presets: [],
+  favorites: [],
+  promptSkills: [],
+  apiServices: [defaultDeepSeekService(), defaultGrsService()],
+  basicWorkflows: {},
+});
+// Native Photoshop can reject numeric loopback permissions while localhost
+// works. Validate first, then use the same canonical host for HTTP and WS.
+export function normalizeComfyUrl(value: string): string {
+  let url: URL;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    throw new AppError(
+      "URL_INVALID",
+      "请输入完整的 ComfyUI 地址，例如 http://localhost:8188。",
+    );
+  }
+  if (
+    url.protocol !== "http:" ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    !["", "/"].includes(url.pathname)
+  ) {
+    throw new AppError(
+      "URL_INVALID",
+      "地址只包含协议、主机和端口，请移除路径、密码及查询参数。",
+    );
+  }
+  if (
+    !["127.0.0.1", "localhost"].includes(url.hostname) ||
+    !["8188", "8189"].includes(url.port)
+  ) {
+    throw new AppError(
+      "URL_PERMISSION",
+      "本首版仅支持本机 8188 / 8189 端口；其他服务器将在后续版本接入。",
+    );
+  }
+  return `http://localhost:${url.port}`;
+}
+export function restoreState(value: unknown): StoredState {
+  if (!value || typeof value !== "object") return defaultState();
+  const data = value as Partial<StoredState>;
+  if (data.schemaVersion !== 1)
+    throw new AppError(
+      "STORAGE_VERSION",
+      "配置来自其他版本；为保护原数据，已停止读取，请保留备份后升级。",
+    );
+  const state = defaultState();
+  if (data.config)
+    state.config = {
+      ...DEFAULT_CONFIG,
+      comfyUrl: normalizeComfyUrl(data.config.comfyUrl),
+      localOnly: data.config.localOnly !== false,
+      grsDefaultAdded: true,
+      grsImageCatalogVersion: 1,
+      repairGrid: true,
+      completionSound: data.config.completionSound !== false,
+      naturalColor: data.config.naturalColor !== false,
+      naturalColorSettings: normalizeNaturalColorSettings(
+        data.config.naturalColorSettings,
+      ),
+      ...(typeof data.config.cloudModelKey === "string" &&
+      data.config.cloudModelKey.length <= 400
+        ? { cloudModelKey: data.config.cloudModelKey }
+        : {}),
+      theme: ["codex", "claude", "harness", "ps-blue"].includes(
+        data.config.theme,
+      )
+        ? (data.config.theme as ThemeId)
+        : "ps-blue",
+    };
+  if (Array.isArray(data.presets))
+    state.presets = data.presets
+      .filter(
+        (p) =>
+          p?.schemaVersion === 1 &&
+          typeof p.id === "string" &&
+          typeof p.name === "string" &&
+          p.workflow &&
+          Array.isArray(p.bindings) &&
+          Array.isArray(p.outputs),
+      )
+      .slice(0, 100);
+  if (Array.isArray(data.favorites))
+    state.favorites = data.favorites
+      .filter(
+        (p) =>
+          typeof p?.id === "string" &&
+          typeof p.name === "string" &&
+          typeof p.text === "string",
+      )
+      .slice(0, 100);
+  if (Array.isArray(data.apiServices))
+    state.apiServices = data.apiServices.slice(0, 31).map(validateApiService);
+  state.promptSkills = restorePromptSkills(data.promptSkills);
+  if (
+    data.config?.grsDefaultAdded !== true &&
+    !state.apiServices.some((service) => service.protocol === "grsai")
+  )
+    state.apiServices.push(defaultGrsService());
+  if (data.config?.grsImageCatalogVersion !== 1) {
+    state.apiServices = state.apiServices.map((service) =>
+      service.protocol !== "grsai"
+        ? service
+        : {
+            ...service,
+            models: [
+              ...service.models.map((model) =>
+                grsGptModels.some((entry) => entry.id === model.id)
+                  ? {
+                      ...model,
+                      capabilities: [
+                        ...new Set([
+                          ...model.capabilities,
+                          "image-generate" as const,
+                        ]),
+                      ],
+                    }
+                  : model,
+              ),
+              ...grsGptModels
+                .filter(
+                  (entry) =>
+                    !service.models.some((model) => model.id === entry.id),
+                )
+                .slice(0, Math.max(0, 500 - service.models.length))
+                .map((model) => ({
+                  ...model,
+                  capabilities: [...model.capabilities],
+                })),
+            ],
+          },
+    );
+  }
+  for (const [id, binding] of Object.entries(data.basicWorkflows ?? {})) {
+    if (
+      !["cutout", "outpaint", "remove", "upscale", "image-edit"].includes(id) ||
+      typeof binding?.name !== "string" ||
+      typeof binding.text !== "string"
+    )
+      continue;
+    parseWorkflowJson(binding.text);
+    state.basicWorkflows[id] = {
+      name: binding.name.slice(0, 200),
+      text: binding.text,
+    };
+  }
+  return state;
+}

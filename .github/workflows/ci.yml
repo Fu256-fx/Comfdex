@@ -1,0 +1,27 @@
+name: Check plugin
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: 辅助工具（可删除）
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: 辅助工具（可删除）/package-lock.json
+      - run: npm ci
+      - run: npm run version:check
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+      - run: npm run verify:updates
+      - run: npm run package:plugins

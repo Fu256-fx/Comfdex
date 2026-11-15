@@ -1,0 +1,587 @@
+.connection-settings {
+  width: min(560px, calc(100% - 24px));
+  max-width: 560px;
+  height: min(740px, calc(100% - 28px));
+  max-height: calc(100% - 28px);
+  overflow: hidden;
+  margin: auto;
+  font: inherit;
+}
+.connection-settings[open] {
+  display: flex;
+  flex-direction: column;
+}
+.connection-settings .connection-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 19px 20px 15px;
+  flex-shrink: 0;
+}
+.connection-header h2 {
+  font-size: 19px;
+  font-weight: 550;
+  letter-spacing: -0.35px;
+  margin: 0;
+}
+.connection-header p {
+  font-size: 11px;
+  color: var(--cd-text-secondary);
+  margin-top: 5px;
+}
+.connection-header .icon-button {
+  width: 30px;
+  height: 30px;
+}
+.connection-tabs {
+  display: flex;
+  gap: 20px;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--cd-border);
+  flex-shrink: 0;
+}
+.connection-tabs > button {
+  font-size: 12px;
+  padding: 12px 0 11px;
+  border-bottom: 2px solid transparent;
+  color: var(--cd-text-secondary);
+  white-space: nowrap;
+}
+.connection-tabs > button[aria-selected="true"] {
+  color: var(--cd-blue);
+  border-bottom-color: var(--cd-blue);
+}
+.connection-content {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.connection-content > section {
+  height: 100%;
+}
+.connection-content > section[hidden] {
+  display: none;
+}
+.settings-pane {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.settings-form-scroll {
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 18px 20px;
+  flex: 1;
+  min-height: 0;
+  scroll-padding: 16px;
+}
+.connection-settings .field {
+  gap: 6px;
+  margin: 0 0 13px;
+}
+.connection-settings .field-label {
+  font-size: 11px;
+  font-weight: 500;
+}
+.connection-settings input:not([type="checkbox"]),
+.connection-settings select {
+  width: 100%;
+  min-width: 0;
+  padding: 9px 10px;
+  font-size: 12px;
+  border-radius: 6px;
+  line-height: 1.45;
+}
+.connection-settings input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+}
+.connection-settings .checkbox-row {
+  font-size: 11px;
+  gap: 7px;
+  line-height: 1.6;
+}
+.connection-settings .icon-button {
+  flex-shrink: 0;
+}
+.service-switch-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 17px;
+}
+.service-switch-row select {
+  font-weight: 550;
+  background: var(--cd-surface);
+}
+.service-switch-row .icon-button {
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--cd-border);
+  border-radius: 6px;
+}
+.settings-two-columns {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.settings-model-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.settings-model-label > label {
+  font-size: 11px;
+  color: var(--cd-text-secondary);
+}
+.settings-model-label .text-button {
+  font-size: 10px;
+  gap: 5px;
+}
+.settings-model-input {
+  display: flex;
+  align-items: center;
+  border: 1px solid var(--cd-border);
+  border-radius: 6px;
+  background: var(--cd-control-bg);
+}
+.settings-model-input:focus-within {
+  border-color: var(--cd-blue);
+}
+.settings-model-input > input {
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+.settings-model-input > .icon-button {
+  width: 32px;
+  height: 32px;
+  margin-right: 3px;
+}
+.settings-model-options {
+  border: 1px solid var(--cd-border);
+  padding: 8px;
+  border-radius: 6px;
+  margin-top: 7px;
+  background: var(--cd-bg);
+}
+.settings-model-options > input {
+  padding: 7px 9px !important;
+  font-size: 11px !important;
+  margin-bottom: 6px;
+}
+.settings-model-options > div {
+  max-height: 190px;
+  overflow: auto;
+}
+.settings-model-options button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 8px;
+  text-align: left;
+  font-size: 11px;
+  border-radius: 4px;
+}
+.settings-model-options button span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.settings-model-options button:hover,
+.settings-model-options button[aria-selected="true"] {
+  background: var(--cd-surface);
+  color: var(--cd-blue);
+}
+.settings-model-options p {
+  color: var(--cd-text-secondary);
+  font-size: 11px;
+  padding: 9px;
+  line-height: 1.7;
+}
+.settings-model-options > .model-batch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  overflow: visible;
+  max-height: none;
+  padding: 3px 0 7px;
+  font-size: 10px;
+  color: var(--cd-text-secondary);
+}
+.model-batch-actions > .text-button {
+  width: auto;
+  padding: 5px 0;
+  font-size: 10px;
+}
+.model-catalog-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 4px;
+  border-radius: 4px;
+}
+.model-catalog-row > input {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  accent-color: var(--cd-blue);
+}
+.model-catalog-row > .model-catalog-pick {
+  flex: 1;
+  min-width: 0;
+}
+.model-catalog-row[aria-selected="true"] {
+  background: var(--cd-surface);
+}
+.model-added {
+  flex-shrink: 0;
+  font-size: 9px;
+  color: var(--cd-text-secondary);
+}
+.settings-model-purpose {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 11px 0 14px;
+}
+.settings-model-purpose > label:first-child {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 10px;
+  color: var(--cd-text-secondary);
+}
+.settings-model-purpose select {
+  width: auto;
+  font-size: 10px;
+  padding: 6px 4px;
+  background: transparent;
+  border-color: transparent;
+  max-width: 145px;
+}
+.settings-model-purpose > .checkbox-row {
+  flex-shrink: 0;
+}
+.settings-advanced {
+  border-top: 1px solid var(--cd-border);
+  margin-top: 14px;
+  padding-top: 12px;
+}
+.settings-advanced > summary,
+.settings-cache-location > summary {
+  cursor: pointer;
+  font-size: 10px;
+  color: var(--cd-text-secondary);
+  padding: 3px 0;
+}
+.settings-advanced[open] > summary {
+  margin-bottom: 14px;
+}
+.settings-advanced .text-button {
+  font-size: 10px;
+}
+.settings-saved-models {
+  margin: 12px 0;
+}
+.settings-saved-models > p {
+  font-size: 10px;
+  color: var(--cd-text-secondary);
+  margin-bottom: 7px;
+}
+.settings-saved-models > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 0;
+}
+.settings-saved-models > div > .text-button {
+  white-space: normal;
+  text-align: left;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.settings-saved-models .icon-button {
+  width: 24px;
+  height: 24px;
+}
+.settings-delete-confirm {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 10px;
+}
+.settings-actions {
+  flex-shrink: 0;
+  padding: 12px 20px 15px;
+  border-top: 1px solid var(--cd-border);
+  background: var(--cd-dialog-bg, var(--cd-bg));
+}
+.settings-actions > div {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.settings-actions > div > .primary-button {
+  flex: 1;
+  justify-content: center;
+}
+.connection-settings .primary-button,
+.connection-settings .secondary-button {
+  padding: 9px 13px;
+  font-size: 11px;
+  min-height: 35px;
+  border-radius: 6px;
+}
+.settings-caption {
+  color: var(--cd-text-secondary);
+  font-size: 10px;
+  line-height: 1.8;
+  margin-top: 9px;
+  overflow-wrap: anywhere;
+}
+.settings-feedback {
+  padding: 9px 10px;
+  border: 1px solid var(--cd-border);
+  border-radius: 6px;
+  color: var(--cd-blue);
+  font-size: 11px;
+  line-height: 1.75;
+  max-height: 105px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  margin-bottom: 11px;
+}
+.settings-feedback.error {
+  color: var(--cd-red);
+}
+.settings-card-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 15px;
+}
+.settings-card-heading h3 {
+  font-size: 13px;
+  font-weight: 550;
+}
+.settings-card-heading p {
+  color: var(--cd-text-secondary);
+  font-size: 10px;
+  margin-top: 7px;
+}
+.settings-port-buttons {
+  display: flex;
+  gap: 8px;
+}
+.settings-port-buttons button {
+  border: 1px solid var(--cd-border);
+  padding: 5px 12px;
+  border-radius: 20px;
+  font-size: 10px;
+  color: var(--cd-text-secondary);
+}
+.settings-port-buttons button:hover {
+  color: var(--cd-blue);
+  border-color: var(--cd-blue);
+}
+.settings-preference-card {
+  border: 1px solid var(--cd-border);
+  border-radius: 8px;
+  padding: 15px;
+  margin-bottom: 15px;
+}
+.settings-preference-card .settings-card-heading {
+  margin-bottom: 8px;
+}
+.settings-natural-color > .settings-caption {
+  margin: 8px 0 14px;
+}
+.settings-natural-color .field {
+  margin-top: 12px;
+}
+.settings-color-author {
+  font-size: 11px;
+  color: var(--cd-text-secondary);
+}
+.settings-color-range {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.settings-color-range input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  padding: 0;
+  height: 24px;
+  box-shadow: none;
+  accent-color: var(--cd-blue);
+}
+.settings-color-range output {
+  width: 40px;
+  text-align: right;
+  color: var(--cd-text-secondary);
+  font-size: 11px;
+}
+.settings-color-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+.settings-cache-location {
+  margin-top: 12px;
+  padding-top: 9px;
+  border-top: 1px solid var(--cd-border);
+}
+.settings-cache-path {
+  font-size: 10px;
+  color: var(--cd-text-secondary);
+  overflow-wrap: anywhere;
+  line-height: 1.8;
+  margin: 8px 0;
+  max-width: 100%;
+}
+.settings-cache-location > div {
+  display: flex;
+  gap: 15px;
+}
+.settings-cache-location .text-button {
+  font-size: 10px;
+}
+.settings-sound {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 9px;
+}
+.settings-sound > .text-button {
+  font-size: 10px;
+}
+.update-version {
+  color: var(--cd-blue);
+  border: 1px solid var(--cd-border);
+  border-radius: 20px;
+  padding: 5px 9px;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.update-versions {
+  margin: 15px 0;
+  font-size: 11px;
+}
+.update-versions > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+}
+.update-versions dt {
+  color: var(--cd-text-secondary);
+}
+.update-versions dd {
+  margin: 0;
+}
+.update-status {
+  font-size: 12px;
+  line-height: 1.7;
+  margin: 12px 0;
+}
+.update-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.update-notes {
+  margin: 17px 0 12px;
+  padding-top: 13px;
+  border-top: 1px solid var(--cd-border);
+}
+.update-notes h4 {
+  font-size: 11px;
+  font-weight: 550;
+  margin-bottom: 9px;
+}
+.update-notes pre {
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.8;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 230px;
+  overflow-y: auto;
+}
+.update-install-steps {
+  padding-left: 17px;
+  font-size: 11px;
+  line-height: 1.9;
+  color: var(--cd-text-secondary);
+}
+.update-install-steps li + li {
+  margin-top: 7px;
+}
+@media (max-width: 430px) {
+  .connection-settings {
+    width: calc(100% - 16px);
+    height: calc(100% - 20px);
+    max-height: calc(100% - 20px);
+  }
+  .connection-settings .connection-header {
+    padding: 15px 14px 12px;
+  }
+  .connection-tabs {
+    padding: 0 14px;
+    gap: 18px;
+  }
+  .settings-form-scroll {
+    padding: 15px 14px;
+  }
+  .settings-actions {
+    padding: 11px 14px 12px;
+  }
+  .settings-two-columns {
+    gap: 8px;
+  }
+  .settings-preference-card {
+    padding: 12px;
+  }
+  .settings-model-purpose {
+    gap: 5px;
+  }
+}
+@media (max-height: 520px) {
+  .connection-header p {
+    display: none;
+  }
+  .connection-settings .connection-header {
+    padding-top: 11px;
+    padding-bottom: 9px;
+  }
+  .connection-tabs > button {
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+  .settings-caption {
+    font-size: 9px;
+  }
+  .settings-feedback {
+    max-height: 65px;
+  }
+  .settings-actions {
+    padding-top: 9px;
+    padding-bottom: 9px;
+  }
+}

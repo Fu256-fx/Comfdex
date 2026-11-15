@@ -1,0 +1,527 @@
+import { AppError } from "../core/errors";
+import { grsModels } from "./grsai";
+import type { GrsTask } from "./grsai";
+import { miniMaxAuthHint } from "./minimax";
+import { generateCompatibleImage, validateImageRequest } from "./image-api";
+import type { ImageGenerationRequest } from "./image-api";
+import { imageServiceError } from "./image-errors";
+export type ApiCapability = "chat" | "vision" | "image-generate" | "image-edit";
+export type ApiProtocol = "openai-compatible" | "google-genai" | "grsai";
+export interface ApiModel {
+  id: string;
+  label: string;
+  capabilities: ApiCapability[];
+}
+export interface ApiService {
+  id: string;
+  name: string;
+  baseUrl: string;
+  protocol: ApiProtocol;
+  models: ApiModel[];
+  preferredModelId?: string;
+}
+export type UnifiedApiRequest =
+  | {
+      kind: "chat";
+      modelId: string;
+      messages: Array<{
+        role: "system" | "user" | "assistant";
+        text: string;
+        images?: string[];
+      }>;
+      images?: Uint8Array[];
+      uploadConsent: boolean;
+    }
+  | {
+      kind: "image-generate" | "image-edit";
+      modelId: string;
+      prompt: string;
+      images?: Uint8Array[];
+      uploadConsent: boolean;
+    };
+export type UnifiedApiResult =
+  | { kind: "text"; text: string; usage?: { input: number; output: number } }
+  | { kind: "image"; assets: Array<{ bytes: Uint8Array; mime: string }> };
+export interface UnifiedApiAdapter {
+  listModels(): Promise<ApiModel[]>;
+  execute(request: UnifiedApiRequest): Promise<UnifiedApiResult>;
+}
+export function normalizeApiUrl(value: string): string {
+  let url: URL;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    throw new AppError("API_URL", "请输入完整的 HTTPS API Base URL。");
+  }
+  if (
+    url.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    /%2f|%5c|\\/i.test(url.pathname)
+  )
+    throw new AppError(
+      "API_URL",
+      "API 地址必须使用 HTTPS，不包含 Key、密码、查询或片段。",
+    );
+  return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+}
+export function validateApiService(value: unknown): ApiService {
+  const service = value as ApiService;
+  if (
+    !service ||
+    !/^[a-zA-Z0-9-]{1,80}$/.test(service.id) ||
+    typeof service.name !== "string" ||
+    !service.name.trim() ||
+    !["openai-compatible", "google-genai", "grsai"].includes(
+      service.protocol,
+    ) ||
+    !Array.isArray(service.models) ||
+    service.models.length > 500
+  )
+    throw new AppError(
+      "API_CONFIG",
+      "服务配置不完整，请检查名称、协议和模型列表。",
+    );
+  const models = service.models.map((model) => {
+    if (
+      !model ||
+      typeof model.id !== "string" ||
+      !model.id.trim() ||
+      model.id.length > 200 ||
+      typeof model.label !== "string" ||
+      !Array.isArray(model.capabilities) ||
+      model.capabilities.some(
+        (c) => !["chat", "vision", "image-generate", "image-edit"].includes(c),
+      )
+    )
+      throw new AppError("API_MODEL", "模型配置不合法，请核对模型 ID 和能力。");
+    return {
+      id: model.id.trim(),
+      label: model.label.trim() || model.id.trim(),
+      capabilities: [...new Set(model.capabilities)],
+    };
+  });
+  return {
+    id: service.id,
+    name: service.name.trim().slice(0, 80),
+    baseUrl: normalizeApiUrl(service.baseUrl),
+    protocol: service.protocol,
+    models,
+    ...(typeof service.preferredModelId === "string" &&
+    models.some((model) => model.id === service.preferredModelId)
+      ? { preferredModelId: service.preferredModelId }
+      : {}),
+  };
+}
+export function credentialStorageKey(id: string, baseUrl: string): string {
+  if (!/^[a-zA-Z0-9-]{1,80}$/.test(id))
+    throw new AppError("API_ID", "服务 ID 不合法。");
+  return `comfdex.api.v1.${id}.${encodeURIComponent(normalizeApiUrl(baseUrl))}`;
+}
+export class ApiCenter {
+  constructor(private services: ApiService[]) {}
+  modelsFor(
+    capability: ApiCapability,
+  ): Array<{ service: ApiService; model: ApiModel }> {
+    return this.services.flatMap((service) =>
+      [...service.models]
+        .sort(
+          (a, b) =>
+            Number(b.id === service.preferredModelId) -
+            Number(a.id === service.preferredModelId),
+        )
+        .filter((model) => model.capabilities.includes(capability))
+        .map((model) => ({ service, model })),
+    );
+  }
+}
+// Requests are pinned to the saved service and never follow credential-bearing redirects.
+export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
+  get baseUrl(): string {
+    return normalizeApiUrl(this.service.baseUrl);
+  }
+  constructor(
+    private service: ApiService,
+    private key: string,
+    private allowedOrigins: string[],
+    private fetcher: typeof fetch = (url, init) => fetch(url, init),
+  ) {}
+  private async request(
+    path: string,
+    init: Omit<RequestInit, "headers"> & {
+      headers?: Record<string, string>;
+    } = {},
+    timeoutMs = 12000,
+    maxResponseChars = 2 * 1024 * 1024,
+  ): Promise<any> {
+    const service = validateApiService(this.service);
+    if (!this.allowedOrigins.includes(new URL(service.baseUrl).origin))
+      throw new AppError(
+        "API_PERMISSION",
+        "此服务地址尚未授权，请先保存服务配置。",
+      );
+    if (!this.key.trim() || /[\r\n]/.test(this.key))
+      throw new AppError(
+        "API_CREDENTIAL",
+        "请先在本机安全存储中保存有效的 Key。",
+      );
+    const controller =
+      typeof AbortController === "undefined"
+        ? undefined
+        : new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const operation = async () => {
+        const headers: Record<string, string> =
+          service.protocol === "google-genai"
+            ? { "x-goog-api-key": this.key }
+            : { Authorization: `Bearer ${this.key}` };
+        const response = await this.fetcher(`${service.baseUrl}${path}`, {
+          ...init,
+          headers: { ...headers, ...init.headers },
+          signal: controller?.signal,
+          redirect: "error",
+        });
+        const body = await response.text();
+        if (body.length > maxResponseChars)
+          throw new AppError(
+            "API_RESPONSE_SIZE",
+            "API 响应超过大小限制，已停止处理。",
+          );
+        let providerEvidence: unknown;
+        try {
+          providerEvidence = JSON.parse(body);
+        } catch {
+          /* HTTP errors may be plain text. */
+        }
+        if (!response.ok && ![401, 403].includes(response.status)) {
+          const classified = imageServiceError(
+            providerEvidence ?? body,
+            response.status,
+          );
+          if (classified) throw classified;
+        }
+        if (!response.ok)
+          throw new AppError(
+            "API_HTTP",
+            response.status === 401 || response.status === 403
+              ? `${response.status === 401 ? "服务拒绝了鉴权" : "服务拒绝了访问"}（HTTP ${response.status}）。${miniMaxAuthHint(service.baseUrl) || "请核对服务地址、Key 和权限。"}`
+              : `API 请求失败（HTTP ${response.status}）。请核对服务地址、模型及服务接口支持情况。`,
+          );
+        let data;
+        try {
+          data = JSON.parse(body);
+        } catch {
+          throw new AppError(
+            "API_RESPONSE",
+            "服务未返回有效 JSON，请核对 API Base URL。",
+          );
+        }
+        if (
+          (data?.error &&
+            !(
+              service.protocol === "grsai" &&
+              ["failed", "violation"].includes(data.status)
+            )) ||
+          data?.base_resp?.status_code
+        )
+          throw (
+            imageServiceError(data) ??
+            new AppError(
+              "API_PROVIDER",
+              [1004, 2049].includes(Number(data?.base_resp?.status_code))
+                ? `服务拒绝了鉴权（错误码 ${Number(data.base_resp.status_code)}）。${miniMaxAuthHint(service.baseUrl) || "请核对服务地址、Key 和权限。"}`
+                : "服务返回执行错误，请核对模型权限、额度和请求支持情况。",
+            )
+          );
+        return data;
+      };
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            new AppError("API_TIMEOUT", "API 响应超时，请稍后重试。", true),
+          );
+          controller?.abort();
+        }, timeoutMs);
+      });
+      return await Promise.race([operation(), timeout]);
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      const message =
+        error && typeof error === "object" && "message" in error
+          ? String(error.message)
+          : "";
+      if (/permission denied.*manifest entry not found/i.test(message))
+        throw new AppError(
+          "API_PERMISSION",
+          "插件网络权限尚未生效，请重载 Comfdex 后重新读取。",
+        );
+      throw new AppError(
+        "API_NETWORK",
+        "API 网络请求失败，请检查服务地址、网络和插件加载状态。",
+        true,
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  async listModels(): Promise<ApiModel[]> {
+    if (this.service.protocol === "grsai")
+      return grsModels.map((model) => ({
+        ...model,
+        capabilities: [...model.capabilities],
+      }));
+    const data = await this.request("/models");
+    const list = Array.isArray(data)
+      ? data
+      : this.service.protocol === "google-genai"
+        ? data?.models
+        : (data?.data?.models ?? data?.data ?? data?.models);
+    if (!Array.isArray(list))
+      throw new AppError(
+        "API_MODELS",
+        "服务未返回预期的模型列表，请手动填写模型 ID。",
+      );
+    const models: ApiModel[] = list.slice(0, 500).flatMap((item: any) => {
+      const id =
+        typeof item === "string"
+          ? item
+          : this.service.protocol === "google-genai"
+            ? item?.name?.replace(/^models\//, "")
+            : item?.id;
+      return typeof id === "string" && id.trim() && id.length <= 200
+        ? [
+            {
+              id: id.trim(),
+              label:
+                typeof item?.displayName === "string"
+                  ? item.displayName
+                  : typeof item?.display_name === "string"
+                    ? item.display_name
+                    : id,
+              capabilities: [],
+            },
+          ]
+        : [];
+    });
+    return models.filter(
+      (model, index) =>
+        models.findIndex((item) => item.id === model.id) === index,
+    );
+  }
+  validateImage(request: ImageGenerationRequest) {
+    validateImageRequest(validateApiService(this.service), request);
+  }
+  async startImage(request: ImageGenerationRequest): Promise<GrsTask> {
+    const service = validateApiService(this.service);
+    validateImageRequest(service, request);
+    if (service.protocol !== "grsai")
+      return generateCompatibleImage(
+        service,
+        request,
+        (path, body, multipart) =>
+          this.request(
+            path,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": multipart?.contentType ?? "application/json",
+              },
+              body: multipart ? multipart.bytes : JSON.stringify(body),
+            },
+            180000,
+            140 * 1024 * 1024,
+          ),
+      );
+    const gpt = request.modelId.startsWith("gpt-image-");
+    return this.request(
+      "/api/generate",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: request.modelId,
+          prompt: request.prompt,
+          images: request.images ?? [],
+          replyType: "async",
+          ...(request.aspectRatio !== "auto"
+            ? { aspectRatio: request.aspectRatio }
+            : {}),
+          ...(gpt
+            ? {
+                aspectRatio: request.aspectRatio,
+                quality: /^gpt-image-2\.6-(sunburst|flare)$/.test(
+                  request.modelId,
+                )
+                  ? "medium"
+                  : "auto",
+                outputFormat: /^gpt-image-2\.6-(sunburst|flare)$/.test(
+                  request.modelId,
+                )
+                  ? "gif"
+                  : "png",
+              }
+            : request.imageSize !== "auto"
+              ? { imageSize: request.imageSize }
+              : {}),
+        }),
+      },
+      45000,
+    );
+  }
+  async imageStatus(id: string): Promise<GrsTask> {
+    if (this.service.protocol !== "grsai" || !/^[a-zA-Z0-9_-]{1,200}$/.test(id))
+      throw new AppError("API_IMAGE_TASK", "云端任务标识无效。");
+    return this.request(`/api/result?id=${encodeURIComponent(id)}`);
+  }
+  async execute(request: UnifiedApiRequest): Promise<UnifiedApiResult> {
+    if (request.kind !== "chat")
+      throw new AppError(
+        "API_EXECUTION_PENDING",
+        "统一 API 图像执行尚未接入，本次没有发出请求。",
+      );
+    const service = validateApiService(this.service);
+    if (
+      !service.models.some(
+        (model) =>
+          model.id === request.modelId && model.capabilities.includes("chat"),
+      )
+    )
+      throw new AppError("API_MODEL", "请先保存模型，并将模型能力设为 LLM。");
+    if (request.images?.length)
+      throw new AppError(
+        "API_VISION_PENDING",
+        "当前提示词入口仅支持文本，请先移除图片。",
+      );
+    const model = service.models.find((item) => item.id === request.modelId)!;
+    if (
+      !Array.isArray(request.messages) ||
+      !request.messages.length ||
+      request.messages.length > 40 ||
+      request.messages.some(
+        (message) =>
+          !message ||
+          !["system", "user", "assistant"].includes(message.role) ||
+          typeof message.text !== "string" ||
+          !message.text.trim() ||
+          message.text.length > (message.role === "system" ? 110000 : 20000) ||
+          (message.images !== undefined &&
+            (!Array.isArray(message.images) ||
+              message.images.length > 4 ||
+              message.role !== "user" ||
+              message.images.some(
+                (image) =>
+                  typeof image !== "string" ||
+                  image.length > 25 * 1024 * 1024 ||
+                  !/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(image),
+              ))),
+      ) ||
+      request.messages.reduce(
+        (total, message) => total + message.text.length,
+        0,
+      ) > 200000 ||
+      !request.messages.some((message) => message.role === "user")
+    )
+      throw new AppError(
+        "API_MESSAGES",
+        "请输入有效文本，每条最多 20,000 字，对话与 SKILL 总计最多 200,000 字。",
+      );
+    const imageCount = request.messages.reduce(
+      (n, m) => n + (m.images?.length ?? 0),
+      0,
+    );
+    if (imageCount > 12)
+      throw new AppError(
+        "API_IMAGES",
+        "本轮上下文最多包含 12 张附图，请新建对话。",
+      );
+    if (
+      imageCount &&
+      (!model.capabilities.includes("vision") || !request.uploadConsent)
+    )
+      throw new AppError(
+        "API_VISION",
+        "请选用已标记“看图”能力的 LLM，并通过发送按钮提交附图。",
+      );
+    let path = "/chat/completions";
+    let body: unknown = {
+      model: request.modelId,
+      messages: request.messages.map((message) => ({
+        role: message.role,
+        content: message.images?.length
+          ? [
+              { type: "text", text: message.text },
+              ...message.images.map((url) => ({
+                type: "image_url",
+                image_url: { url },
+              })),
+            ]
+          : message.text,
+      })),
+      stream: false,
+    };
+    if (service.protocol === "google-genai") {
+      path = `/models/${encodeURIComponent(request.modelId.replace(/^models\//, ""))}:generateContent`;
+      const system = request.messages
+        .filter((message) => message.role === "system")
+        .map((message) => message.text)
+        .join("\n");
+      body = {
+        ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
+        contents: request.messages
+          .filter((message) => message.role !== "system")
+          .map((message) => ({
+            role: message.role === "assistant" ? "model" : "user",
+            parts: [
+              { text: message.text },
+              ...(message.images ?? []).map((url) => ({
+                inlineData: {
+                  mimeType: "image/png",
+                  data: url.slice("data:image/png;base64,".length),
+                },
+              })),
+            ],
+          })),
+      };
+    }
+    const data = await this.request(
+      path,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+      90000,
+    );
+    const content = data?.choices?.[0]?.message?.content;
+    const text =
+      service.protocol === "google-genai"
+        ? data?.candidates?.[0]?.content?.parts
+            ?.filter(
+              (part: any) => !part.thought && typeof part.text === "string",
+            )
+            .map((part: any) => part.text)
+            .join("")
+        : typeof content === "string"
+          ? content
+          : Array.isArray(content)
+            ? content
+                .filter((part: any) => typeof part?.text === "string")
+                .map((part: any) => part.text)
+                .join("")
+            : undefined;
+    if (typeof text !== "string" || !text.trim())
+      throw new AppError(
+        "API_CHAT_RESPONSE",
+        "服务没有返回文本。请核对模型或服务响应格式。",
+      );
+    if (text.length > 20000)
+      throw new AppError(
+        "API_CHAT_SIZE",
+        "模型输出超过 20,000 字，请缩短要求后重试。",
+      );
+    return { kind: "text", text };
+  }
+}

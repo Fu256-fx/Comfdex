@@ -1,0 +1,39 @@
+name: Publish plugin release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: 辅助工具（可删除）
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: 辅助工具（可删除）/package-lock.json
+      - run: npm ci
+      - name: Check release tag and versions
+        env:
+          COMFDEX_RELEASE_TAG: ${{ github.ref_name }}
+        run: node version.mjs --check $env:COMFDEX_RELEASE_TAG
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+      - run: npm run verify:updates
+      - run: npm run package:plugins
+      - name: Publish installation package and checksum
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMFDEX_RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $taskAssets = Get-ChildItem -LiteralPath '辅助工具（可删除）/交付归档' -File | Where-Object { $_.Name -match '-PLUGINS\.zip(\.sha256)?$' } | ForEach-Object { $_.FullName }
+          if ($taskAssets.Count -ne 2) { throw 'Expected exactly one installation archive and its SHA256 checksum.' }
+          gh release create $env:COMFDEX_RELEASE_TAG @taskAssets --title "Comfdex $env:COMFDEX_RELEASE_TAG" --notes-file docs/release-notes.md --verify-tag --latest

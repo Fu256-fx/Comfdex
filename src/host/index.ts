@@ -1,0 +1,885 @@
+import { normalizeComfyUrl, defaultState, restoreState } from "../core/config";
+import { AppError, readableError } from "../core/errors";
+import { createUuid } from "../core/id";
+import {
+  MAX_WORKFLOW_BYTES,
+  parseWorkflow,
+  parseWorkflowJson,
+} from "../core/workflows";
+import { ComfyClient } from "../services/comfy-client";
+import {
+  ApiDiscoveryAdapter,
+  credentialStorageKey,
+} from "../services/api-center";
+import type { HostInfo, StoredState } from "../types";
+import { captureInput, inspectDocument } from "./images";
+import { SdpppPhotoshop } from "./sdppp";
+import { BasicJobs } from "./basic-jobs";
+import { ImageCache } from "./image-cache";
+import { CloudJobs } from "./cloud-jobs";
+import { ChatCache } from "./chat-cache";
+import { ReferenceImages } from "./reference-images";
+import { imageMime } from "../core/image-reference";
+import { encodeBase64 } from "../core/base64";
+import { configureApi } from "./api-config";
+import {
+  decodeStoredCredential,
+  readStoredCredential,
+} from "../services/credentials";
+import { parseApiServiceImport } from "../core/api-import";
+import { miniMaxBaseUrl, miniMaxRegion } from "../services/minimax";
+import { MAX_SKILL_BYTES } from "../core/prompt-chat";
+import { checkForUpdate, PLUGIN_VERSION, repositoryUrl } from "../core/updates";
+import type { UpdateRelease } from "../core/updates";
+declare function require(name: string): any;
+const { entrypoints, storage, shell } = require("uxp");
+const photoshop = require("photoshop");
+const sdppp = new SdpppPhotoshop(
+  photoshop,
+  async () => ({
+    ...(await colorWriteOptions()),
+    onNaturalColor: (result) => jobs.recordNaturalColor(result),
+  }),
+  () => jobs.canWriteSdppp(),
+);
+const sessionId = createUuid();
+const imageCache = new ImageCache(storage);
+const chatCache = new ChatCache(imageCache, storage);
+const referenceImages = new ReferenceImages(imageCache, storage);
+let chatActive = 0;
+let cacheChanging = false;
+const jobs = new BasicJobs(photoshop, sessionId, imageCache, colorWriteOptions);
+const cloudJobs = new CloudJobs(photoshop, imageCache, apiAdapter);
+let currentEngine: "local" | "cloud" = "local";
+const filename = "comfdex-state-v1.json";
+let view: any;
+let writeChain = Promise.resolve();
+let storageLocked = false;
+let diagnosticWrites = Promise.resolve();
+let lastUpdate: UpdateRelease | undefined;
+let updateRequest: Promise<UpdateRelease> | undefined;
+const connectionDiagnostics: Record<string, unknown>[] = [];
+function recordConnection(
+  operation: string,
+  url: string,
+  started: number,
+  error?: unknown,
+): void {
+  const appError = error instanceof AppError ? error : undefined;
+  const cause = operation.startsWith("api.")
+    ? error
+    : (appError?.cause ?? error);
+  const details =
+    cause && typeof cause === "object"
+      ? (cause as { name?: unknown; message?: unknown })
+      : undefined;
+  connectionDiagnostics.push({
+    at: new Date().toISOString(),
+    version: PLUGIN_VERSION,
+    operation,
+    url,
+    ok: !error,
+    elapsedMs: Date.now() - started,
+    ...(error
+      ? {
+          code: appError?.code ?? "HOST_ERROR",
+          errorName: String(details?.name ?? "Error").slice(0, 80),
+          errorMessage: String(
+            details?.message ?? "No diagnostic message",
+          ).slice(0, 300),
+        }
+      : {}),
+  });
+  if (connectionDiagnostics.length > 8) connectionDiagnostics.shift();
+  const text = JSON.stringify(connectionDiagnostics, null, 2);
+  diagnosticWrites = diagnosticWrites
+    .then(async () => {
+      const folder = await storage.localFileSystem.getDataFolder();
+      const file = await folder.createFile(
+        "comfdex-connection-diagnostic.json",
+        { overwrite: true },
+      );
+      await file.write(text);
+    })
+    .catch(() => {});
+}
+const allowed = new Set([
+  "hello",
+  "ps.inspect",
+  "sdppp.inspect",
+  "sdppp.call",
+  "ps.capture",
+  "reference.capture",
+  "reference.pick",
+  "comfy.image.preview",
+  "job.start",
+  "job.get",
+  "job.retry",
+  "job.interrupt",
+  "state.load",
+  "state.save",
+  "update.check",
+  "update.open",
+  "comfy.ping",
+  "comfy.nodes",
+  "comfy.workflows",
+  "comfy.workflow.read",
+  "comfy.runtime.authorize",
+  "bridge.ping",
+  "comfy.open",
+  "api.key.status",
+  "api.key.set",
+  "api.key.remove",
+  "api.models",
+  "api.chat",
+  "api.configure",
+  "api.import",
+  "api.minimax.switch",
+  "chat.load",
+  "chat.save",
+  "chat.capture",
+  "chat.image",
+  "skill.pick",
+  "workflow.pick",
+  "cache.status",
+  "cache.choose",
+  "cache.reset",
+  "cache.clear",
+  "cloud.start",
+  "cloud.preview",
+  "cloud.open",
+  "cloud.writeSelection",
+  "cloud.restore",
+  "cloud.end",
+]);
+function inspect(): HostInfo {
+  const document = photoshop.app.documents.length
+    ? photoshop.app.activeDocument
+    : null;
+  return {
+    connected: true,
+    version: photoshop.app.version,
+    bridgeVersion: 1,
+    document: document ? inspectDocument(document, sessionId) : null,
+  };
+}
+async function loadState(): Promise<StoredState> {
+  const folder = await storage.localFileSystem.getDataFolder();
+  const entries = await folder.getEntries();
+  const file = entries.find((entry: any) => entry.name === filename);
+  if (!file) return defaultState();
+  try {
+    return restoreState(JSON.parse(await file.read()));
+  } catch {
+    storageLocked = true;
+    throw new AppError(
+      "STORAGE_READ",
+      "插件配置无法读取。为保护原数据，已停止保存，请保留备份后处理。",
+    );
+  }
+}
+async function colorWriteOptions() {
+  const { config } = await loadState();
+  return {
+    naturalColor: config.naturalColor !== false,
+    naturalColorSettings: config.naturalColorSettings,
+  };
+}
+async function saveState(payload: unknown): Promise<void> {
+  if (storageLocked)
+    throw new AppError("STORAGE_LOCKED", "配置读取失败，已阻止覆盖原数据。");
+  const state = restoreState(payload);
+  if (JSON.stringify(state).length > 8 * 1024 * 1024)
+    throw new AppError(
+      "STORAGE_LIMIT",
+      "本地预设已超过首版存储限制，请减少预设数量。",
+    );
+  for (const preset of state.presets) {
+    if (preset.canvasText) {
+      const canvas = parseWorkflowJson(preset.canvasText) as any;
+      if (!Array.isArray(canvas?.nodes) || !Array.isArray(canvas?.links))
+        throw new AppError("WORKFLOW_UI_FORMAT", "SDPPP 预设缺少完整画布。");
+    } else parseWorkflow(JSON.stringify(preset.workflow));
+  }
+  const write = writeChain.then(async () => {
+    const folder = await storage.localFileSystem.getDataFolder();
+    const entries = await folder.getEntries();
+    const previous = entries.find((entry: any) => entry.name === filename);
+    if (previous) {
+      const content = await previous.read();
+      let oldState: StoredState;
+      try {
+        oldState = restoreState(JSON.parse(content));
+      } catch {
+        storageLocked = true;
+        throw new AppError("STORAGE_READ", "已有配置无法读取，已阻止覆盖。");
+      }
+      const backup = await folder.createFile("comfdex-state-v1.backup.json", {
+        overwrite: true,
+      });
+      await backup.write(content);
+      for (const old of oldState.apiServices) {
+        if (
+          state.apiServices.some(
+            (service) =>
+              service.id === old.id && service.baseUrl === old.baseUrl,
+          )
+        )
+          continue;
+        const staleKey = credentialStorageKey(old.id, old.baseUrl);
+        let exists = false;
+        try {
+          await storage.secureStorage.getItem(staleKey);
+          exists = true;
+        } catch {
+          /* Missing cache entries need no cleanup. */
+        }
+        if (exists) await storage.secureStorage.removeItem(staleKey);
+      }
+    }
+    const file = await folder.createFile(filename, { overwrite: true });
+    await file.write(JSON.stringify(state));
+  });
+  writeChain = write.catch(() => {});
+  await write;
+}
+async function apiAdapter(id: string): Promise<ApiDiscoveryAdapter> {
+  const state = await loadState();
+  if (state.config.localOnly)
+    throw new AppError("LOCAL_ONLY", "仅本地模式已开启，云端 API 请求被禁用。");
+  const service = state.apiServices.find((item) => item.id === id);
+  if (!service) throw new AppError("API_CONFIG", "请先保存 API 服务配置。");
+  const key = await readStoredCredential(
+    storage.secureStorage,
+    credentialStorageKey(service.id, service.baseUrl),
+  );
+  if (!key)
+    throw new AppError(
+      "API_CREDENTIAL",
+      `服务「${service.name}」尚未保存有效的 Key。请在设置 → 模型服务中选择这个服务，重新填写并保存。`,
+    );
+  return new ApiDiscoveryAdapter(
+    service,
+    key,
+    state.apiServices.map((item) => new URL(item.baseUrl).origin),
+  );
+}
+function active(job: ReturnType<typeof jobs.get>): boolean {
+  return !!job && !["completed", "failed", "cancelled"].includes(job.status);
+}
+async function dispatch(op: string, payload: any): Promise<unknown> {
+  switch (op) {
+    case "sdppp.inspect":
+      return sdppp.inspect();
+    case "sdppp.call": {
+      if (
+        ["sendImages", "sendText", "runPhotoshopActionOnLayer"].includes(
+          payload?.action,
+        ) &&
+        !jobs.canWriteSdppp()
+      )
+        throw new AppError(
+          "SDPPP_TASK",
+          "只有当前运行的自定义工作流可以修改 Photoshop 文档。",
+        );
+      return sdppp.call(payload?.action, payload?.params ?? {});
+    }
+    case "bridge.ping":
+      return { ok: true };
+    case "hello":
+    case "ps.inspect":
+      return inspect();
+    case "ps.capture": {
+      if (cacheChanging)
+        throw new AppError(
+          "CACHE_BUSY",
+          "正在清理或更换缓存，请稍后读取参考图。",
+        );
+      chatActive++;
+      try {
+        return await captureInput(
+          photoshop,
+          sessionId,
+          payload?.options,
+          new ComfyClient(payload?.url, sessionId),
+          imageCache,
+          payload?.maskChannel,
+        );
+      } finally {
+        chatActive--;
+      }
+    }
+    case "reference.capture":
+    case "reference.pick": {
+      if (cacheChanging)
+        throw new AppError(
+          "CACHE_BUSY",
+          "正在清理或更换缓存，请稍后读取参考图。",
+        );
+      chatActive++;
+      try {
+        return await (op === "reference.capture"
+          ? referenceImages.capture(photoshop, sessionId)
+          : referenceImages.pick());
+      } finally {
+        chatActive--;
+      }
+    }
+    case "comfy.image.preview": {
+      const bytes = await new ComfyClient(payload?.url, sessionId).inputImage(
+        payload?.name,
+      );
+      return {
+        dataUrl: `data:${imageMime(bytes)};base64,${encodeBase64(bytes)}`,
+      };
+    }
+    case "job.start":
+      if (cacheChanging)
+        throw new AppError("CACHE_BUSY", "正在清理或更换缓存，请稍后运行。");
+      if (active(cloudJobs.get()))
+        throw new AppError("TASK_BUSY", "请先处理当前云端任务。");
+      currentEngine = "local";
+      return jobs.start(payload);
+    case "job.get":
+      return currentEngine === "cloud" ? cloudJobs.get() : jobs.get();
+    case "job.retry":
+      return currentEngine === "cloud"
+        ? cloudJobs.retry(payload?.id)
+        : jobs.retry(payload?.id);
+    case "job.interrupt":
+      return currentEngine === "cloud"
+        ? cloudJobs.end(payload?.id)
+        : jobs.interrupt(payload?.id);
+    case "cloud.start": {
+      if (cacheChanging)
+        throw new AppError("CACHE_BUSY", "正在清理或更换缓存，请稍后运行。");
+      if (active(jobs.get()))
+        throw new AppError("TASK_BUSY", "请先处理当前本地任务。");
+      (await apiAdapter(payload?.serviceId)).validateImage(payload);
+      chatActive++;
+      try {
+        const names = payload?.referenceImages ?? [];
+        if (!Array.isArray(names) || names.length > 6)
+          throw new AppError("REFERENCE_COUNT", "本次最多使用 6 张输入图片。");
+        const source =
+          payload?.sourceImage ??
+          (payload?.useSelection !== false
+            ? (await referenceImages.capture(photoshop, sessionId)).name
+            : undefined);
+        const images = await referenceImages.load([
+          ...(source ? [source] : []),
+          ...names,
+        ]);
+        currentEngine = "cloud";
+        return cloudJobs.start({ ...payload, images });
+      } finally {
+        chatActive--;
+      }
+    }
+    case "cloud.preview":
+      return cloudJobs.preview(payload?.id);
+    case "cloud.restore": {
+      if (cacheChanging || active(jobs.get()) || active(cloudJobs.get()))
+        return null;
+      chatActive++;
+      try {
+        const restored = await cloudJobs.restoreLatest();
+        if (active(jobs.get())) return null;
+        if (restored?.hasImage) currentEngine = "cloud";
+        return restored;
+      } finally {
+        chatActive--;
+      }
+    }
+    case "cloud.open":
+      return cloudJobs.open(payload?.id);
+    case "cloud.writeSelection": {
+      if (cacheChanging || active(jobs.get()) || active(cloudJobs.get()))
+        throw new AppError(
+          "TASK_BUSY",
+          "请等待当前任务或缓存操作完成后再回传图片。",
+        );
+      chatActive++;
+      try {
+        return await cloudJobs.writeSelection(
+          payload?.id,
+          payload?.requestId,
+          sessionId,
+          await colorWriteOptions(),
+        );
+      } finally {
+        chatActive--;
+      }
+    }
+    case "cloud.end":
+      return cloudJobs.end(payload?.id);
+    case "state.load":
+      return loadState();
+    case "state.save":
+      await saveState(payload);
+      return { saved: true };
+    case "chat.load":
+      return chatCache.load();
+    case "chat.save":
+      return chatCache.save(payload);
+    case "chat.capture":
+      if (cacheChanging)
+        throw new AppError(
+          "CACHE_BUSY",
+          "正在清理或更换缓存，请稍后加入选区。",
+        );
+      chatActive++;
+      try {
+        return await chatCache.capture(photoshop, sessionId);
+      } finally {
+        chatActive--;
+      }
+    case "chat.image":
+      return { dataUrl: await chatCache.image(payload?.name) };
+    case "skill.pick": {
+      const selection = await storage.localFileSystem.getFileForOpening({
+        types: ["md", "txt", "json"],
+        allowMultiple: true,
+      });
+      if (!selection) return [];
+      const files = Array.isArray(selection) ? selection : [selection];
+      if (files.length > 100)
+        throw new AppError("SKILL_LIMIT", "一次最多导入 100 个 SKILL。");
+      const results = [];
+      let totalBytes = 0;
+      for (const file of files) {
+        const size = (await file.getMetadata()).size;
+        totalBytes += size;
+        if (size > MAX_SKILL_BYTES || totalBytes > 4 * 1024 * 1024)
+          throw new AppError(
+            "SKILL_SIZE",
+            "单个 SKILL 文件最多 512 KB，一次最多 4 MB。",
+          );
+        results.push({ name: file.name, text: await file.read() });
+      }
+      return results;
+    }
+    case "cache.status":
+      return imageCache.status();
+    case "cache.choose":
+    case "cache.reset":
+      if (
+        chatActive ||
+        cacheChanging ||
+        active(jobs.get()) ||
+        active(cloudJobs.get())
+      )
+        throw new AppError("CACHE_BUSY", "请等当前任务完成后再更换缓存位置。");
+      cacheChanging = true;
+      try {
+        return await chatCache.exclusive(async () => {
+          const result = await (op === "cache.choose"
+            ? imageCache.choose()
+            : imageCache.reset());
+          chatCache.invalidate();
+          return result;
+        });
+      } finally {
+        cacheChanging = false;
+      }
+    case "cache.clear": {
+      if (
+        active(jobs.get()) ||
+        active(cloudJobs.get()) ||
+        chatActive ||
+        cacheChanging
+      )
+        throw new AppError(
+          "CACHE_BUSY",
+          "请先等待当前任务、对话回复或读取选区完成，再清理缓存。",
+        );
+      cacheChanging = true;
+      try {
+        let serverRemoved = 0,
+          warning = "";
+        try {
+          serverRemoved = (
+            await new ComfyClient(
+              (await loadState()).config.comfyUrl,
+              sessionId,
+            ).clearImageCache()
+          ).removed;
+        } catch (error) {
+          warning = `ComfyUI 缓存清理未完成。${readableError(error)}`;
+        }
+        const cleared = await chatCache.exclusive(async () => {
+          const result = await imageCache.clear();
+          chatCache.invalidate();
+          return result;
+        });
+        cloudJobs.clearResult();
+        return { ...cleared, serverRemoved, warning };
+      } finally {
+        cacheChanging = false;
+      }
+    }
+    case "workflow.pick": {
+      const file = await storage.localFileSystem.getFileForOpening({
+        types: ["json"],
+        allowMultiple: false,
+      });
+      if (!file) return null;
+      const metadata = await file.getMetadata();
+      if (metadata.size > MAX_WORKFLOW_BYTES)
+        throw new AppError("WORKFLOW_SIZE", "工作流文件不能超过 2 MB。");
+      const text = await file.read();
+      parseWorkflowJson(text);
+      return { name: file.name, text };
+    }
+    case "api.configure":
+      return configureApi(payload, {
+        load: loadState,
+        save: saveState,
+        secureStorage: storage.secureStorage,
+      });
+    case "api.import": {
+      const file = await storage.localFileSystem.getFileForOpening({
+        types: ["json"],
+        allowMultiple: false,
+      });
+      if (!file) return null;
+      if ((await file.getMetadata()).size > 1024 * 1024)
+        throw new AppError("API_IMPORT", "服务配置文件最多 1 MB。");
+      return configureApi(parseApiServiceImport(await file.read()), {
+        load: loadState,
+        save: saveState,
+        secureStorage: storage.secureStorage,
+      });
+    }
+    case "api.minimax.switch": {
+      if (!["cn", "global"].includes(payload?.region))
+        throw new AppError("API_REGION", "请选择 MiniMax 国内站或国际站。");
+      const state = await loadState();
+      const service = state.apiServices.find((item) => item.id === payload?.id);
+      if (
+        !service ||
+        service.protocol !== "openai-compatible" ||
+        !miniMaxRegion(service.baseUrl)
+      )
+        throw new AppError(
+          "API_REGION",
+          "此操作仅支持已保存的 MiniMax 官方 OpenAI 兼容接口。",
+        );
+      const updated = { ...service, baseUrl: miniMaxBaseUrl(payload.region) };
+      const oldKey = credentialStorageKey(service.id, service.baseUrl);
+      const newKey = credentialStorageKey(service.id, updated.baseUrl);
+      let secret: any, previousTarget: any;
+      try {
+        secret = await storage.secureStorage.getItem(oldKey);
+      } catch {
+        /* No saved credential. */
+      }
+      if (oldKey !== newKey) {
+        try {
+          previousTarget = await storage.secureStorage.getItem(newKey);
+        } catch {
+          /* No credential at the new endpoint. */
+        }
+      }
+      try {
+        if (secret !== undefined && oldKey !== newKey)
+          await storage.secureStorage.setItem(newKey, secret);
+        await saveState({
+          ...state,
+          apiServices: state.apiServices.map((item) =>
+            item.id === service.id ? updated : item,
+          ),
+        });
+      } catch (error) {
+        if (oldKey !== newKey) {
+          if (secret !== undefined)
+            await storage.secureStorage.setItem(oldKey, secret);
+          if (previousTarget !== undefined)
+            await storage.secureStorage.setItem(newKey, previousTarget);
+          else if (secret !== undefined)
+            await storage.secureStorage.removeItem(newKey);
+        }
+        throw error;
+      }
+      return {
+        service: updated,
+        hasKey: secret !== undefined || previousTarget !== undefined,
+      };
+    }
+    case "api.key.status": {
+      const service = (await loadState()).apiServices.find(
+        (item) => item.id === payload?.id,
+      );
+      if (!service) throw new AppError("API_CONFIG", "请先保存服务配置。");
+      const key = credentialStorageKey(service.id, service.baseUrl);
+      try {
+        return {
+          configured: !!(await readStoredCredential(
+            storage.secureStorage,
+            key,
+          )),
+        };
+      } catch {
+        return { configured: false };
+      }
+    }
+    case "api.key.set": {
+      const service = (await loadState()).apiServices.find(
+        (item) => item.id === payload?.id,
+      );
+      if (!service) throw new AppError("API_CONFIG", "请先保存服务配置。");
+      const key = credentialStorageKey(service.id, service.baseUrl);
+      if (
+        typeof payload?.key !== "string" ||
+        !/^[\x21-\x7e]{1,8192}$/.test(payload.key.trim())
+      )
+        throw new AppError(
+          "API_CREDENTIAL",
+          "请输入有效 Key，不包含空格或换行。",
+        );
+      await storage.secureStorage.setItem(key, payload.key.trim());
+      if (
+        decodeStoredCredential(await storage.secureStorage.getItem(key)) !==
+        payload.key.trim()
+      )
+        throw new AppError(
+          "API_CREDENTIAL",
+          "Key 保存验证失败，请重载插件后重新保存。",
+        );
+      return { saved: true };
+    }
+    case "api.key.remove": {
+      const service = (await loadState()).apiServices.find(
+        (item) => item.id === payload?.id,
+      );
+      if (!service) throw new AppError("API_CONFIG", "请先保存服务配置。");
+      await storage.secureStorage.removeItem(
+        credentialStorageKey(service.id, service.baseUrl),
+      );
+      return { removed: true };
+    }
+    case "api.models":
+    case "api.chat": {
+      if (op === "api.models") {
+        const service = (await loadState()).apiServices.find(
+          (item) => item.id === payload?.id,
+        );
+        if (service?.protocol === "grsai")
+          return {
+            models: await new ApiDiscoveryAdapter(service, "", []).listModels(),
+          };
+      }
+      if (op === "api.chat" && cacheChanging)
+        throw new AppError(
+          "CACHE_BUSY",
+          "正在清理或更换缓存，请稍后发送消息。",
+        );
+      if (
+        op === "api.chat" &&
+        (!Array.isArray(payload?.messages) ||
+          !payload.messages.length ||
+          payload.messages.length > 40)
+      )
+        throw new AppError("API_MESSAGES", "对话请求需要 1–40 条消息。");
+      if (op === "api.chat") chatActive++;
+      try {
+        const adapter = await apiAdapter(payload?.id);
+        const started = Date.now();
+        try {
+          const result =
+            op === "api.models"
+              ? { models: await adapter.listModels() }
+              : await adapter.execute({
+                  kind: "chat",
+                  modelId: payload?.modelId,
+                  messages: await Promise.all(
+                    (Array.isArray(payload?.messages)
+                      ? payload.messages
+                      : []
+                    ).map(async (message: any) => ({
+                      role: message?.role,
+                      text: message?.text,
+                      ...(message?.images !== undefined
+                        ? {
+                            images: await Promise.all(
+                              (Array.isArray(message.images) &&
+                              message.images.length <= 4
+                                ? message.images
+                                : (() => {
+                                    throw new AppError(
+                                      "CHAT_IMAGE",
+                                      "每条消息最多加入 4 张附图。",
+                                    );
+                                  })()
+                              ).map((name: string) => chatCache.image(name)),
+                            ),
+                          }
+                        : {}),
+                    })),
+                  ),
+                  uploadConsent: payload?.uploadConsent === true,
+                });
+          recordConnection(op, adapter.baseUrl, started);
+          return result;
+        } catch (error) {
+          recordConnection(op, adapter.baseUrl, started, error);
+          throw error;
+        }
+      } finally {
+        if (op === "api.chat") chatActive--;
+      }
+    }
+    case "comfy.ping": {
+      const url = normalizeComfyUrl(payload?.url);
+      const started = Date.now();
+      try {
+        const result = await new ComfyClient(url, sessionId).health();
+        recordConnection("health", url, started);
+        return result;
+      } catch (error) {
+        recordConnection("health", url, started, error);
+        throw error;
+      }
+    }
+    case "comfy.nodes": {
+      const url = normalizeComfyUrl(payload?.url);
+      const started = Date.now();
+      try {
+        const nodes = await new ComfyClient(url, sessionId).getNodes();
+        recordConnection("nodes", url, started);
+        return { nodes, nodeCount: Object.keys(nodes).length };
+      } catch (error) {
+        recordConnection("nodes", url, started, error);
+        throw error;
+      }
+    }
+    case "comfy.workflows":
+      return new ComfyClient(payload?.url, sessionId).listWorkflows();
+    case "comfy.runtime.authorize": {
+      const url = normalizeComfyUrl(payload?.url);
+      const started = Date.now();
+      try {
+        const result = await new ComfyClient(url, sessionId).authorizeRuntime(
+          payload?.token,
+        );
+        recordConnection("runtime.authorize", url, started);
+        return result;
+      } catch (error) {
+        recordConnection("runtime.authorize", url, started, error);
+        throw error;
+      }
+    }
+    case "comfy.workflow.read":
+      return new ComfyClient(payload?.url, sessionId).readWorkflow(
+        payload?.path,
+      );
+    case "update.check": {
+      if (!updateRequest) {
+        lastUpdate = undefined;
+        updateRequest = checkForUpdate()
+          .then((result) => {
+            lastUpdate = result;
+            return result;
+          })
+          .finally(() => {
+            updateRequest = undefined;
+          });
+      }
+      return updateRequest;
+    }
+    case "update.open": {
+      const target = payload?.target;
+      const url =
+        target === "repository"
+          ? repositoryUrl()
+          : target === "release"
+            ? lastUpdate?.releaseUrl
+            : target === "download" && lastUpdate?.updateAvailable
+              ? lastUpdate.downloadUrl
+              : undefined;
+      if (!url)
+        throw new AppError(
+          "UPDATE_LINK",
+          "请先检查更新，再打开可用的发布页或安装包。",
+        );
+      const error = await shell.openExternal(url);
+      if (error)
+        throw new AppError(
+          "BROWSER_OPEN",
+          "无法打开浏览器，请重试或手动访问 GitHub 项目主页。",
+        );
+      return { opened: true };
+    }
+    case "comfy.open": {
+      const url = normalizeComfyUrl(payload?.url);
+      const error = await shell.openExternal(url);
+      if (error)
+        throw new AppError(
+          "BROWSER_OPEN",
+          "无法打开浏览器，请手动复制 ComfyUI 地址。",
+        );
+      return { opened: true };
+    }
+    default:
+      throw new AppError("OPERATION_INVALID", "不支持此操作。");
+  }
+}
+async function onMessage(event: any): Promise<void> {
+  if (event.source !== view) return;
+  const message = event.data;
+  if (
+    !message ||
+    message.channel !== "comfdex:v1" ||
+    message.direction !== "request" ||
+    typeof message.id !== "string" ||
+    !/^cd-[0-9]+-[0-9]+$/.test(message.id) ||
+    !allowed.has(message.op)
+  )
+    return;
+  const response: Record<string, unknown> = {
+    channel: "comfdex:v1",
+    direction: "response",
+    id: message.id,
+  };
+  try {
+    response.ok = true;
+    response.result = await dispatch(message.op, message.payload);
+  } catch (error) {
+    response.ok = false;
+    response.error = {
+      code: error instanceof AppError ? error.code : "HOST_ERROR",
+      message: readableError(error),
+    };
+  }
+  try {
+    view?.postMessage(response, "*");
+  } catch {
+    /* A closed panel cannot receive a response. */
+  }
+}
+function create(): void {
+  if (view) return;
+  view = document.getElementById("comfdex-webview");
+  window.addEventListener("message", onMessage);
+  view.addEventListener("loaderror", () => {
+    const error = document.getElementById("host-error");
+    if (error) {
+      error.style.display = "block";
+      error.textContent =
+        "Comfdex 界面未加载，请确认 Photoshop 支持 UXP 8+，并重新加载插件。";
+    }
+  });
+  view.setAttribute("src", "plugin:/webview/index.html");
+}
+entrypoints.setup({
+  panels: {
+    "comfdex-panel": {
+      create,
+      show: create,
+      destroy() {
+        window.removeEventListener("message", onMessage);
+        view = null;
+      },
+    },
+  },
+});

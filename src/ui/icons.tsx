@@ -1,0 +1,177 @@
+import type { CSSProperties } from "react";
+const paths: Record<string, React.ReactNode> = {
+  chat: (
+    <>
+      <path d="M21 11a9 9 0 0 1-9 9H4l-2 2V11a9 9 0 1 1 19 0Z" />
+      <path d="M7 10h10M7 14h6" />
+    </>
+  ),
+  history: (
+    <>
+      <path d="M3 11a9 9 0 1 1 2 7M3 4v7h7" />
+      <path d="M12 6v6l4 2" />
+    </>
+  ),
+  send: <path d="M12 19V5m-6 6 6-6 6 6" />,
+  chevron: <path d="m6 9 6 6 6-6" />,
+  settings: (
+    <>
+      <path
+        d="m9 3 1-1h4l1 1 .5 2 2 .8 2-.5 2.8 2.8-.5 2 .8 2L24 13v4l-2 1-.8 2 .5 2-2.8 2.8-2-.5-2 .8L14 28h-4l-1-2-2-.8-2 .5-2.8-2.8.5-2-.8-2L0 17v-4l2-1 .8-2-.5-2L5 5.2l2 .5 2-.8Z"
+        transform="translate(3 0) scale(.75)"
+      />
+      <circle cx="12" cy="12" r="3" />
+    </>
+  ),
+  arrow: (
+    <>
+      <path d="M6 18 18 6M7 6h11v11" />
+    </>
+  ),
+  back: <path d="m14 6-6 6 6 6M8 12h12" />,
+  cutout: (
+    <>
+      <path d="M5 3H3v5m13-5h5v5M3 16v5h5m8 0h5v-5" />
+      <path d="M9 16c0-4 6-4 6 0M9 9a3 3 0 1 0 6 0 3 3 0 0 0-6 0Z" />
+    </>
+  ),
+  expand: (
+    <>
+      <path d="M8 3H3v5m13-5h5v5M3 16v5h5m8 0h5v-5" />
+      <rect x="8" y="8" width="8" height="8" rx="1" />
+      <path d="m3 3 4 4m14-4-4 4M3 21l4-4m14 4-4-4" />
+    </>
+  ),
+  erase: (
+    <>
+      <path d="m4 13 9-9a2 2 0 0 1 3 0l4 4a2 2 0 0 1 0 3l-9 9H8l-4-4a2 2 0 0 1 0-3Z" />
+      <path d="m9 8 8 8M11 20h10" />
+    </>
+  ),
+  upscale: (
+    <>
+      <rect x="3" y="9" width="12" height="12" rx="2" />
+      <path d="M9 3h12v12M21 3l-9 9M7 17l4-4" />
+    </>
+  ),
+  edit: (
+    <>
+      <path d="m5 15 10-10 4 4L9 19l-5 1Z" />
+      <path d="m13 7 4 4M4 4h5M4 4v5M20 15v5h-5" />
+    </>
+  ),
+  layers: (
+    <>
+      <path d="m12 3 10 6-10 6L2 9Z" />
+      <path d="m3 13 9 5 9-5M3 17l9 5 9-5" />
+    </>
+  ),
+  focus: (
+    <>
+      <path d="M3 8V3h5m8 0h5v5M3 16v5h5m8 0h5v-5" />
+      <circle cx="12" cy="12" r="4" />
+    </>
+  ),
+  style: (
+    <>
+      <path d="M12 3 3 12l9 9 9-9Z" />
+      <path d="M12 3v18M3 12h18" />
+    </>
+  ),
+  spark: (
+    <>
+      <path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z" />
+    </>
+  ),
+  cloud: (
+    <>
+      <path d="M6 18a5 5 0 1 1 1-10 6 6 0 0 1 11 2 4 4 0 1 1 0 8" />
+      <path d="M12 12v9m-3-3 3 3 3-3" />
+    </>
+  ),
+  upload: (
+    <>
+      <path d="M12 16V3m-5 5 5-5 5 5M4 16v5h16v-5" />
+    </>
+  ),
+  check: <path d="m5 12 4 4L19 6" />,
+  copy: (
+    <>
+      <rect x="8" y="8" width="12" height="13" rx="2" />
+      <path d="M16 8V3H3v13h5" />
+    </>
+  ),
+  close: <path d="m6 6 12 12M6 18 18 6" />,
+  refresh: (
+    <>
+      <path d="M20 10a8 8 0 0 0-14-5L3 8m0-5v5h5M4 14a8 8 0 0 0 14 5l3-3m0 5v-5h-5" />
+    </>
+  ),
+  folder: <path d="M3 20V5h7l2 3h9v12Z" />,
+  info: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 11v6M12 7h.01" />
+    </>
+  ),
+  trash: (
+    <>
+      <path d="M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7" />
+    </>
+  ),
+  plus: <path d="M12 4v16M4 12h16" />,
+  crop: (
+    <>
+      <path d="M6 3v15h15M3 6h15v15" />
+      <path d="M6 6h12v12" />
+    </>
+  ),
+  mask: (
+    <>
+      <circle cx="6" cy="6" r="3" />
+      <circle cx="6" cy="18" r="3" />
+      <path d="m8 8 13 13M8 16 21 3" />
+    </>
+  ),
+};
+export function Icon({
+  name,
+  size = 20,
+  style,
+}: {
+  name: string;
+  size?: number;
+  style?: CSSProperties;
+}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.45"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      style={style}
+    >
+      {paths[name] ?? paths.spark}
+    </svg>
+  );
+}
+export function BrandMark() {
+  return (
+    <svg
+      className="brand-mark"
+      width="32"
+      height="32"
+      viewBox="0 0 32 32"
+      aria-hidden="true"
+    >
+      <path className="brand-primary" d="M2 2h14v28H2z" />
+      <path className="brand-secondary" d="M19 2a11 11 0 0 1 11 11H19Z" />
+      <circle className="brand-detail" cx="24.5" cy="24.5" r="5.5" />
+    </svg>
+  );
+}

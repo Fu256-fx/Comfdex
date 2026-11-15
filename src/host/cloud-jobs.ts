@@ -1,0 +1,505 @@
+import { AppError, readableError } from "../core/errors";
+import { createUuid } from "../core/id";
+import type { BasicJob } from "../types";
+import type { ApiDiscoveryAdapter } from "../services/api-center";
+import type { GrsTask } from "../services/grsai";
+import type { ImageCache } from "./image-cache";
+import { decodeBase64 } from "../core/base64";
+import { imageServiceError } from "../services/image-errors";
+import { writeCloudSelection } from "./write-cloud-selection";
+import type { CloudWriteReceipt } from "./write-cloud-selection";
+import type { ResultWriteOptions } from "../core/natural-color";
+
+export interface CloudRequest {
+  requestId: string;
+  serviceId: string;
+  modelId: string;
+  prompt: string;
+  aspectRatio: string;
+  imageSize: string;
+  images?: string[];
+}
+export interface CloudJob extends BasicJob {
+  hasImage: boolean;
+  serviceId?: string;
+  modelId?: string;
+}
+
+export class CloudJobs {
+  private job: CloudJob | null = null;
+  private request?: CloudRequest;
+  private baseUrl = "";
+  private bytes?: Uint8Array;
+  private mime = "";
+  private file: any;
+  private remote?: GrsTask;
+  private runActive = false;
+  private ending = false;
+  private writePromise?: Promise<CloudWriteReceipt>;
+  private writeRequestId = "";
+  private writeReceipt?: CloudWriteReceipt;
+  private writeBlocked = false;
+  constructor(
+    private photoshop: any,
+    private cache: ImageCache,
+    private adapterFor: (id: string) => Promise<ApiDiscoveryAdapter>,
+  ) {}
+  private ended(): boolean {
+    return this.ending || this.job?.status === "cancelled";
+  }
+  private finishRun() {
+    this.runActive = false;
+    if (this.request) this.request.images = undefined;
+    if (this.ending && this.job) {
+      this.bytes = undefined;
+      this.file = undefined;
+      this.remote = undefined;
+      Object.assign(this.job, {
+        status: "cancelled",
+        hasImage: false,
+        canRetry: false,
+        message:
+          "已结束本机跟踪，已提交的云端任务可能继续处理，可在服务商控制台查看。",
+      });
+    }
+  }
+  get(): CloudJob | null {
+    return this.job ? { ...this.job } : null;
+  }
+  async restoreLatest(): Promise<CloudJob | null> {
+    if (this.job) return this.get();
+    const pattern = /^comfdex-([0-9a-f-]{36})-cloud\.(png|jpg|webp|gif)$/i;
+    const entries = (await (await this.cache.folder()).getEntries()).filter(
+      (entry: any) => entry.isFile && pattern.test(entry.name),
+    );
+    const ordered: { name: string; modified: number; index: number }[] = [];
+    for (let index = 0; index < entries.length; index++) {
+      try {
+        const metadata = await entries[index].getMetadata();
+        ordered.push({
+          name: entries[index].name,
+          modified:
+            new Date(
+              metadata.dateModified ?? metadata.modificationTime ?? 0,
+            ).getTime() || 0,
+          index,
+        });
+      } catch {
+        /* Ignore inaccessible cache files. */
+      }
+    }
+    ordered.sort((a, b) => b.modified - a.modified || b.index - a.index);
+    for (const entry of ordered) {
+      try {
+        const { file, bytes } = await this.cache.read(entry.name);
+        if (this.job) return this.get();
+        const png = bytes[0] === 137 && bytes[1] === 80;
+        const jpg = bytes[0] === 255 && bytes[1] === 216;
+        const gif =
+          bytes[0] === 71 &&
+          bytes[1] === 73 &&
+          bytes[2] === 70 &&
+          bytes[3] === 56;
+        const webp =
+          bytes[0] === 82 &&
+          bytes[1] === 73 &&
+          bytes[8] === 87 &&
+          bytes[9] === 69;
+        if (!png && !jpg && !gif && !webp) continue;
+        this.bytes = bytes;
+        this.file = file;
+        this.mime = png
+          ? "image/png"
+          : jpg
+            ? "image/jpeg"
+            : gif
+              ? "image/gif"
+              : "image/webp";
+        this.job = {
+          id: pattern.exec(entry.name)![1],
+          toolId: "cloud",
+          status: "completed",
+          hasImage: true,
+          canRetry: false,
+          progress: 100,
+          message: "已恢复最近的云端缓存结果，可点击图片回传选区。",
+        };
+        return this.get();
+      } catch {
+        /* Try the next cached result if this file is incomplete or unreadable. */
+      }
+    }
+    return this.get();
+  }
+  clearResult() {
+    if (this.writePromise)
+      throw new AppError("TASK_BUSY", "正在回传图片，请稍后清理缓存。");
+    this.bytes = undefined;
+    this.file = undefined;
+    this.remote = undefined;
+    this.writeReceipt = undefined;
+    this.writeRequestId = "";
+    if (this.job) {
+      this.job.hasImage = false;
+      if (this.job.status === "completed")
+        this.job.message = "云端图片缓存已清理。";
+    }
+  }
+  private state(status: BasicJob["status"], message: string) {
+    if (this.job && !this.ended()) Object.assign(this.job, { status, message });
+  }
+  start(request: CloudRequest): CloudJob {
+    if (this.request?.requestId === request.requestId && this.job)
+      return this.get()!;
+    if (
+      this.runActive ||
+      this.writePromise ||
+      (this.job &&
+        !["completed", "failed", "cancelled"].includes(this.job.status))
+    )
+      throw new AppError(
+        "TASK_BUSY",
+        "已有云端任务，请等待完成或处理已有结果。",
+      );
+    if (!request.requestId || !request.serviceId)
+      throw new AppError("CLOUD_INPUT", "请先选择服务与模型。");
+    this.request = { ...request };
+    this.bytes = undefined;
+    this.file = undefined;
+    this.remote = undefined;
+    this.ending = false;
+    this.writeReceipt = undefined;
+    this.writeRequestId = "";
+    this.job = {
+      id: createUuid(),
+      toolId: "cloud",
+      status: "validating",
+      message: "正在连接图像服务…",
+      hasImage: false,
+      serviceId: request.serviceId,
+      modelId: request.modelId,
+      canRetry: false,
+    };
+    this.runActive = true;
+    void this.run()
+      .catch((error) => {
+        this.state("failed", readableError(error));
+        if (this.job)
+          this.job.errorCode =
+            error instanceof AppError ? error.code : "CLOUD_ERROR";
+      })
+      .finally(() => this.finishRun());
+    return this.get()!;
+  }
+  private async run() {
+    const adapter = await this.adapterFor(this.request!.serviceId);
+    if (this.ended()) return;
+    this.baseUrl = adapter.baseUrl;
+    this.state("running", "图像模型正在生成…");
+    try {
+      this.remote = await adapter.startImage(this.request!);
+      this.request!.images = undefined;
+      if (this.ended()) return;
+    } catch (error) {
+      if (
+        error instanceof AppError &&
+        ["API_TIMEOUT", "API_NETWORK"].includes(error.code)
+      ) {
+        this.state(
+          "write-pending",
+          `${readableError(error)} 提交结果尚未确认，请先检查服务商记录，避免重复提交。`,
+        );
+        return;
+      }
+      throw error;
+    }
+    if (!this.remote?.id)
+      throw new AppError(
+        "CLOUD_RESPONSE",
+        "图像服务未返回有效结果或任务 ID，请检查服务商记录。",
+      );
+    this.job!.promptId = this.remote.id;
+    this.job!.canRetry = true;
+    await this.collect();
+  }
+  private async collect() {
+    const deadline = Date.now() + 45 * 60 * 1000;
+    try {
+      while (this.remote?.status !== "succeeded") {
+        if (this.ended()) return;
+        if (["failed", "violation"].includes(this.remote?.status ?? ""))
+          throw (
+            imageServiceError(this.remote) ??
+            new AppError(
+              "GRS_FAILED",
+              "图像服务返回生成失败，请检查服务商任务记录。",
+            )
+          );
+        if (this.remote?.status !== "running")
+          throw new AppError(
+            "GRS_RESPONSE",
+            "图像服务返回了未知任务状态，请检查服务商记录。",
+          );
+        if (Date.now() > deadline)
+          throw new AppError(
+            "GRS_WAIT",
+            "等待超过 45 分钟，可重试读取原任务。",
+          );
+        this.state(
+          "running",
+          `正在生成${typeof this.remote?.progress === "number" ? ` ${this.remote.progress}%` : ""}…`,
+        );
+        if (typeof this.remote?.progress === "number")
+          this.job!.progress = Math.max(
+            this.job!.progress ?? 0,
+            Math.min(90, this.remote.progress * 0.9),
+          );
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+        if (this.ended()) return;
+        const adapter = await this.adapterFor(this.request!.serviceId);
+        if (adapter.baseUrl !== this.baseUrl)
+          throw new AppError(
+            "API_CHANGED",
+            "任务服务地址已变化，请恢复原地址后重试获取结果。",
+          );
+        this.remote = await adapter.imageStatus(this.job!.promptId!);
+      }
+      if (this.ended()) return;
+      const source = this.remote.results?.[0];
+      if (!source?.url && !source?.dataUrl)
+        throw new AppError("CLOUD_IMAGE", "任务成功但未返回图片。");
+      this.state("downloading", "正在保存生成结果到图片缓存…");
+      this.job!.progress = 94;
+      if (source.dataUrl) {
+        const match = source.dataUrl.match(
+          /^data:image\/(?:png|jpeg|webp|gif);base64,([A-Za-z0-9+/=]+)$/,
+        );
+        if (!match)
+          throw new AppError(
+            "CLOUD_IMAGE_FORMAT",
+            "图像接口返回的图片格式不正确。",
+          );
+        this.bytes = decodeBase64(match[1]);
+      } else {
+        const target = new URL(source.url!);
+        if (target.protocol !== "https:" || target.username || target.password)
+          throw new AppError("GRS_IMAGE_URL", "图像服务返回的图片地址不合法。");
+        let timer: ReturnType<typeof setTimeout>;
+        const controller =
+          typeof AbortController === "undefined"
+            ? undefined
+            : new AbortController();
+        try {
+          this.bytes = await Promise.race([
+            (async () => {
+              const response = await fetch(target.toString(), {
+                redirect: "error",
+                signal: controller?.signal,
+              }).catch(() => {
+                throw new AppError(
+                  "CLOUD_DOWNLOAD_NETWORK",
+                  "生成已完成，但图片下载连接失败，请检查网络后重试获取原结果。",
+                  true,
+                );
+              });
+              if (!response.ok)
+                throw new AppError(
+                  "GRS_DOWNLOAD",
+                  `图片下载失败（HTTP ${response.status}）。`,
+                );
+              const bytes = new Uint8Array(await response.arrayBuffer());
+              if (bytes.length > 100 * 1024 * 1024)
+                throw new AppError("OUTPUT_SIZE", "图片超过 100 MB。");
+              return bytes;
+            })(),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => {
+                reject(
+                  new AppError(
+                    "GRS_DOWNLOAD",
+                    "图片下载超时，可重试获取已有结果。",
+                  ),
+                );
+                controller?.abort();
+              }, 60000);
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer!);
+        }
+      }
+      if (this.ended()) {
+        this.bytes = undefined;
+        return;
+      }
+      const png = this.bytes[0] === 137 && this.bytes[1] === 80;
+      const jpg = this.bytes[0] === 255 && this.bytes[1] === 216;
+      const webp = this.bytes[0] === 82 && this.bytes[8] === 87;
+      const gif =
+        this.bytes[0] === 71 &&
+        this.bytes[1] === 73 &&
+        this.bytes[2] === 70 &&
+        this.bytes[3] === 56;
+      if (!png && !jpg && !webp && !gif)
+        throw new AppError(
+          "GRS_IMAGE_FORMAT",
+          "返回文件不是 PNG、JPEG、WebP 或 GIF 图片。",
+        );
+      this.mime = png
+        ? "image/png"
+        : jpg
+          ? "image/jpeg"
+          : gif
+            ? "image/gif"
+            : "image/webp";
+      this.file = await this.cache.write(
+        this.bytes,
+        `comfdex-${this.job!.id}-cloud.${png ? "png" : jpg ? "jpg" : gif ? "gif" : "webp"}`,
+      );
+      if (this.ended()) {
+        this.bytes = undefined;
+        return;
+      }
+      this.job!.hasImage = true;
+      this.job!.canRetry = false;
+      this.remote = undefined;
+      this.job!.progress = 100;
+      this.state("completed", "图片生成完成，结果已保存到缓存。");
+    } catch (error) {
+      this.state(
+        ["failed", "violation"].includes(this.remote?.status ?? "")
+          ? "failed"
+          : "write-pending",
+        `${readableError(error)}${this.remote?.status === "failed" || this.remote?.status === "violation" ? "" : " 可重试获取原任务。"}`,
+      );
+      if (this.job) {
+        this.job.errorCode =
+          error instanceof AppError ? error.code : "CLOUD_DOWNLOAD";
+        if (this.job.status === "failed") this.job.canRetry = false;
+      }
+    }
+  }
+  async retry(id: string) {
+    if (
+      !this.job ||
+      this.job.id !== id ||
+      this.job.status !== "write-pending" ||
+      !this.remote?.id
+    )
+      throw new AppError(
+        "GRS_RETRY",
+        "当前没有可重试的云端任务 ID，请检查服务商控制台。",
+      );
+    this.state("downloading", "正在获取原云端任务…");
+    this.runActive = true;
+    void this.collect().finally(() => this.finishRun());
+    return this.get();
+  }
+  end(id: string) {
+    if (
+      !this.job ||
+      this.job.id !== id ||
+      ["completed", "failed", "cancelled"].includes(this.job.status)
+    )
+      throw new AppError("GRS_TASK", "当前任务状态无法结束跟踪。");
+    this.state(
+      this.runActive ? "cancelling" : "cancelled",
+      "正在结束本机跟踪，已提交的云端任务可能继续处理。",
+    );
+    this.ending = true;
+    if (!this.runActive) this.finishRun();
+    return this.get();
+  }
+  preview(id: string) {
+    if (!this.job || this.job.id !== id || !this.bytes || !this.file)
+      throw new AppError("GRS_IMAGE", "当前没有可预览结果。");
+    const alphabet =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const chunks: string[] = [];
+    let chunk = "";
+    for (let i = 0; i < this.bytes.length; i += 3) {
+      const a = this.bytes[i],
+        b = this.bytes[i + 1] ?? 0,
+        c = this.bytes[i + 2] ?? 0;
+      chunk +=
+        alphabet[a >> 2] +
+        alphabet[((a & 3) << 4) | (b >> 4)] +
+        (i + 1 < this.bytes.length
+          ? alphabet[((b & 15) << 2) | (c >> 6)]
+          : "=") +
+        (i + 2 < this.bytes.length ? alphabet[c & 63] : "=");
+      if (chunk.length >= 8192) {
+        chunks.push(chunk);
+        chunk = "";
+      }
+    }
+    chunks.push(chunk);
+    return { dataUrl: `data:${this.mime};base64,${chunks.join("")}` };
+  }
+  async writeSelection(
+    id: string,
+    requestId: string,
+    sessionId: string,
+    naturalColor: boolean | ResultWriteOptions = false,
+  ): Promise<CloudWriteReceipt> {
+    if (this.writeBlocked)
+      throw new AppError(
+        "PS_ROLLBACK",
+        "上次回传及撤销未完成，请先检查文档图层后重载插件，避免重复回写。",
+      );
+    if (
+      !this.job ||
+      this.job.id !== id ||
+      !this.job.hasImage ||
+      !this.bytes ||
+      !this.file
+    )
+      throw new AppError(
+        "CLOUD_IMAGE",
+        "生成结果已清理或不再可用，请重新生成图片。",
+      );
+    if (
+      typeof requestId !== "string" ||
+      !/^[a-zA-Z0-9_-]{1,100}$/.test(requestId)
+    )
+      throw new AppError("CLOUD_WRITE_ID", "回传标识无效，请重载插件后重试。");
+    if (this.writePromise) {
+      if (this.writeRequestId === requestId) return this.writePromise;
+      throw new AppError("TASK_BUSY", "正在回传这张图片，请等待完成。");
+    }
+    if (this.writeRequestId === requestId && this.writeReceipt)
+      return { ...this.writeReceipt, bounds: { ...this.writeReceipt.bounds } };
+    this.writeRequestId = requestId;
+    this.writeReceipt = undefined;
+    this.writePromise = writeCloudSelection(
+      this.photoshop,
+      sessionId,
+      this.cache,
+      this.bytes,
+      this.mime,
+      naturalColor,
+    );
+    try {
+      const receipt = await this.writePromise;
+      this.writeReceipt = receipt;
+      return { ...receipt, bounds: { ...receipt.bounds } };
+    } catch (error) {
+      if (error instanceof AppError && error.code === "PS_ROLLBACK")
+        this.writeBlocked = true;
+      throw error;
+    } finally {
+      this.writePromise = undefined;
+    }
+  }
+  async open(id: string) {
+    if (this.writePromise)
+      throw new AppError("TASK_BUSY", "正在回传图片，请等待完成。");
+    if (!this.job || this.job.id !== id || !this.file)
+      throw new AppError("GRS_IMAGE", "当前没有可打开结果。");
+    await this.photoshop.core.executeAsModal(
+      () => this.photoshop.app.open(this.file),
+      { commandName: "Comfdex 打开云端生成图片" },
+    );
+    return { opened: true };
+  }
+}
