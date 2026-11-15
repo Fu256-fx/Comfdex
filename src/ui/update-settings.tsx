@@ -1,17 +1,71 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { PLUGIN_VERSION, UPDATE_REPOSITORY } from "../core/updates";
 import type { UpdateRelease } from "../core/updates";
 import { readableError } from "../core/errors";
 import { isPhotoshopHost, requestHost } from "../services/bridge";
 import { Icon } from "./icons";
+import type { AutoUpdateStatus } from "../host/auto-update";
 
-export function UpdateSettings() {
+export function UpdateSettings({ active = true }: { active?: boolean }) {
   const [release, setRelease] = useState<UpdateRelease>();
   const [checking, setChecking] = useState(false);
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState("");
+  const [autoStatus, setAutoStatus] = useState<AutoUpdateStatus | null>(null);
+  const [launching, setLaunching] = useState(false);
+  const [pollId, setPollId] = useState(0);
   const inFlight = useRef(false);
   const native = isPhotoshopHost();
+  const updating =
+    launching ||
+    !!(
+      autoStatus &&
+      !["completed", "cancelled", "failed"].includes(autoStatus.phase)
+    );
+
+  useEffect(() => {
+    if (!native || !active) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function poll() {
+      try {
+        const status = await requestHost<AutoUpdateStatus | null>(
+          "update.status",
+        );
+        if (cancelled) return;
+        setAutoStatus(status);
+        if (
+          !status ||
+          ["completed", "cancelled", "failed"].includes(status.phase)
+        )
+          return;
+      } catch {
+        /* A brief status-file write race is retried. */
+      }
+      if (!cancelled) timer = setTimeout(() => void poll(), 1000);
+    }
+    void poll();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [active, native, pollId]);
+
+  async function install() {
+    if (launching || updating) return;
+    setLaunching(true);
+    setError("");
+    try {
+      setAutoStatus(
+        await requestHost<AutoUpdateStatus>("update.install", undefined, 90000),
+      );
+      setPollId((value) => value + 1);
+    } catch (cause) {
+      setError(readableError(cause));
+    } finally {
+      setLaunching(false);
+    }
+  }
 
   async function check() {
     if (inFlight.current) return;
@@ -84,7 +138,7 @@ export function UpdateSettings() {
           <div className="update-actions">
             <button
               className="primary-button"
-              disabled={!native || checking || opening}
+              disabled={!native || checking || opening || updating}
               onClick={() => void check()}
             >
               <Icon name="refresh" size={14} />
@@ -93,14 +147,34 @@ export function UpdateSettings() {
             {release?.updateAvailable && release.downloadUrl && (
               <button
                 className="secondary-button"
-                disabled={opening || checking}
-                onClick={() => void open("download")}
+                disabled={opening || checking || updating}
+                onClick={() => void install()}
               >
-                <Icon name="arrow" size={14} />
-                下载新版
+                <Icon name="refresh" size={14} />
+                {launching
+                  ? "正在启动…"
+                  : updating
+                    ? "更新进行中…"
+                    : "自动更新"}
               </button>
             )}
           </div>
+          {autoStatus && (
+            <div
+              className={`update-auto-status ${autoStatus.phase === "failed" ? "error" : ""}`}
+              role="status"
+              aria-live="polite"
+            >
+              <p>{autoStatus.message}</p>
+              {autoStatus.phase === "downloading" && (
+                <progress
+                  aria-label="更新下载进度"
+                  value={autoStatus.percent ?? 0}
+                  max={100}
+                />
+              )}
+            </div>
+          )}
           {release && (
             <>
               <p className="settings-caption">
@@ -136,20 +210,21 @@ export function UpdateSettings() {
         <div className="settings-preference-card">
           <div className="settings-card-heading">
             <div>
-              <h3>如何安装更新</h3>
+              <h3>自动更新</h3>
             </div>
           </div>
           <ol className="update-install-steps">
-            <li>下载新版安装包，保存工作并退出 Photoshop。</li>
+            <li>发现新版后点击「自动更新」，允许启动 Comfdex 更新程序。</li>
             <li>
-              解压后，用新版 Comfdex 文件夹替换原插件目录。通过 UXP Developer
-              Tool 加载的用户，先卸载旧副本，再加载新版 manifest.json。
+              更新程序自动下载并校验。请保存工作并退出
+              Photoshop，随后自动备份旧版、安装新版。
             </li>
-            <li>重新启动 Photoshop，确认插件显示新版版本号。</li>
+            <li>更新完成后，在更新窗口点击「打开 Photoshop」即可继续使用。</li>
           </ol>
           <p className="settings-caption">
-            下载后需手动安装。插件配置与 Key
-            保存在独立的本机数据目录，替换插件文件时请保留该数据目录。
+            自动安装目前支持 Windows。更新程序不会强制关闭
+            Photoshop；安装目录需要管理员权限时，会提示授权。配置与 Key
+            保存在独立数据目录。
           </p>
         </div>
         <p className="settings-caption">

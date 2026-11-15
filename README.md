@@ -6,13 +6,18 @@
 
 在 [Releases](https://github.com/Fu256-fx/Comfdex/releases/latest) 下载 `Comfdex-版本号-PLUGINS.zip`。
 
-已安装用户可打开「设置 → 更新」，查看当前版本、检查最新正式版、阅读更新说明并下载新版。查询无需 GitHub 登录或 Token，仅在点击检查时联网。
+0.0.29 及以上版本支持 Windows 自动更新：打开「设置 → 更新」，检查后点击「自动更新」。更新程序自动下载 GitHub 正式安装包、校验 SHA256，等待你保存工作并退出 Photoshop，再备份旧版并自动安装。完成后可在更新窗口重新打开 Photoshop。无需安装 Git、手动解压或复制文件。
 
-下载后保存工作并退出 Photoshop，按包内安装说明替换 Comfdex 插件目录，再启动 Photoshop。通过 UXP Developer Tool 加载的用户，先 Unload 旧副本，再加载新版 `Comfdex/manifest.json`。避免同时加载多个相同插件。下载不会自动完成安装。
+首次安装或从 0.0.28 及更早版本升级时，下载安装包并按包内说明安装一次。通过 UXP Developer Tool 加载的用户，使用新版 `Comfdex/manifest.json`，避免同时加载多个副本。后续由更新程序完成替换，插件配置与 Key 保存在独立数据目录。
+
+Adobe 会在首次启动更新程序时显示授权提示；受保护的安装目录可能还需要 Windows 管理员授权。更新器不会强制关闭 Photoshop，替换失败时尝试恢复旧版，旧版备份保存在插件相邻的「Comfdex更新备份」目录。
+
+备份中的清单命名为 `manifest.json.comfdex-backup`，避免 Photoshop 重复加载旧副本。需要手动恢复时，退出 Photoshop，将该备份放回原插件目录，再将清单恢复为 `manifest.json`。
 
 ## 使用要求
 
 - Photoshop 26.0 及以上，并支持 UXP 本地 WebView。
+- 自动安装支持 Windows 10/11 和 .NET Framework 4.8；其他平台可从 Releases 手动安装。
 - 本地功能需要单独安装、运行 ComfyUI，配置对应模型、节点和工作流。插件安装包不包含这些文件。
 - ComfyUI 连接地址支持本机 `http://localhost:8188` 和 `http://localhost:8189`。
 - 云端功能需要用户自行配置服务地址、模型和 Key。
@@ -24,7 +29,7 @@
 - Photoshop 取图与回传：读取选区、图层或文档，将结果写入新图层，支持透明度与高位深文档兼容处理。
 - 提示词对话与图像服务：兼容 OpenAI 风格接口、Google 原生协议及 GRS。
 - 自然校色：回传时创建可编辑的校色调整层，支持独立开关和偏好设置。自然校色算法作者：吻君。
-- 插件更新：查询 GitHub 正式 Release、展示更新说明、打开安装包下载入口。
+- 插件更新：查询 GitHub 正式 Release、展示说明，自动下载、校验、备份并安装。
 
 不同工作流仍受其节点、模型、显存与 Photoshop 宿主版本限制。浏览器预览不能替代 Photoshop 原生验收。
 
@@ -44,6 +49,7 @@ npm.cmd ci
 npm.cmd run typecheck
 npm.cmd run build
 npm.cmd test
+npm.cmd run test:updater
 npm.cmd run verify:updates
 npm.cmd run package:plugins
 ```

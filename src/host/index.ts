@@ -31,9 +31,11 @@ import { miniMaxBaseUrl, miniMaxRegion } from "../services/minimax";
 import { MAX_SKILL_BYTES } from "../core/prompt-chat";
 import { checkForUpdate, PLUGIN_VERSION, repositoryUrl } from "../core/updates";
 import type { UpdateRelease } from "../core/updates";
+import { AutoUpdater } from "./auto-update";
 declare function require(name: string): any;
 const { entrypoints, storage, shell } = require("uxp");
 const photoshop = require("photoshop");
+const autoUpdater = new AutoUpdater(storage, shell);
 const sdppp = new SdpppPhotoshop(
   photoshop,
   async () => ({
@@ -120,6 +122,8 @@ const allowed = new Set([
   "state.save",
   "update.check",
   "update.open",
+  "update.install",
+  "update.status",
   "comfy.ping",
   "comfy.nodes",
   "comfy.workflows",
@@ -787,6 +791,10 @@ async function dispatch(op: string, payload: any): Promise<unknown> {
       }
       return updateRequest;
     }
+    case "update.install":
+      return autoUpdater.launch(lastUpdate);
+    case "update.status":
+      return autoUpdater.status();
     case "update.open": {
       const target = payload?.target;
       const url =

@@ -20,7 +20,7 @@ async function collect(directory, prefix) {
 }
 for (const name of ["manifest.json", "index.html", "host.js", "LICENSE", "THIRD_PARTY_NOTICES.md"])
   files[`Comfdex/${name}`] = new Uint8Array(await readFile(path.join(pluginRoot, name)));
-for (const name of ["icons", "licenses", "webview"])
+for (const name of ["icons", "licenses", "webview", "updater"])
   await collect(path.join(pluginRoot, name), `Comfdex/${name}`);
 
 const text = (name) => Buffer.from(files[`Comfdex/${name}`]).toString("utf8");
@@ -35,6 +35,8 @@ for (const icon of [...manifest.icons, ...manifest.entrypoints.flatMap((entry) =
   assert.ok(files[`Comfdex/${icon.path}`], `Missing icon: ${icon.path}`);
 assert.ok(text("host.js").includes(`"${manifest.version}"`));
 assert.ok(text("webview/app.js").includes(manifest.version));
+assert.ok(files["Comfdex/updater/ComfdexUpdater.exe"]?.length > 1024);
+assert.ok(files["Comfdex/updater/ComfdexUpdater.exe.config"]?.length);
 
 const instructions = [
   `Comfdex ${manifest.version} — Photoshop PLUGINS 解压安装包`,
@@ -57,7 +59,10 @@ const instructions = [
   "",
   "更新说明",
   `https://github.com/${release.repository}/releases/tag/v${manifest.version}`,
-  "插件设置 → 更新，可检查后续正式版本并下载新版安装包。",
+  "本版已支持自动更新：设置 → 更新 → 检查更新 → 自动更新。",
+  "允许启动更新程序后，它会自动下载并校验新版；保存工作并退出 Photoshop 后自动备份及安装。",
+  "更新程序不会强制关闭 Photoshop；完成后可在更新窗口重新打开 Photoshop。",
+  "自动更新需要 Windows 和 .NET Framework 4.8（受支持的 Windows 10/11 通常已自带）。",
   "",
   "许可及作者归属见同目录 LICENSE、THIRD_PARTY_NOTICES.md 和 licenses 文件夹。",
   "",

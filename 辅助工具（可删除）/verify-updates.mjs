@@ -59,16 +59,29 @@ try {
   await page.getByText(`发现新版本 ${newer}`, { exact: true }).waitFor();
   assert.equal(releaseFetches, 1);
   assert.equal(await page.evaluate(() => window.releaseExecuted), undefined);
-  await page.getByRole("button", { name: "下载新版", exact: true }).click();
-  await page.waitForFunction(
-    () => !document.querySelector("button.primary-button:disabled"),
+  await page.getByRole("button", { name: "自动更新", exact: true }).click();
+  await page.getByText("正在启动更新程序…", { exact: true }).waitFor();
+  assert.equal(host.launched.length, 1);
+  assert.match(host.launched[0].path, /ComfdexUpdater\.exe$/);
+  assert.equal(host.opened.length, 0);
+  const active = JSON.parse(
+    await (await host.folder.getEntry("comfdex-update-active.json")).read(),
   );
-  assert.equal(
-    host.opened.at(-1),
-    `https://github.com/Fu256-fx/Comfdex/releases/download/v${newer}/Comfdex-${newer}-PLUGINS.zip`,
-  );
+  const stage = await host.folder.getEntry(active.folder);
+  const setStatus = async (phase, message, percent = 100) =>
+    (await stage.getEntry("status.json")).write(
+      JSON.stringify({ phase, message, percent, version: newer }),
+    );
+  await setStatus("downloading", "正在自动下载新版安装包…", 42);
+  await page.getByRole("progressbar", { name: "更新下载进度" }).waitFor();
+  await setStatus("waiting", "新版已下载并校验，请保存工作并退出 Photoshop。");
+  await page
+    .getByText("新版已下载并校验，请保存工作并退出 Photoshop。", {
+      exact: true,
+    })
+    .waitFor();
   checks.push(
-    "No startup request; real host bridge checks the official release and opens its matching installation asset; notes render as text",
+    "No startup request; real host bridge stages the bundled updater instead of opening a download page; download progress and waiting-for-Photoshop states are shown; notes render as text",
   );
   for (const width of [320, 400, 960]) {
     await page.setViewportSize({ width, height: 760 });
@@ -93,6 +106,8 @@ try {
   checks.push(
     "Update tab fits 320/400/960px and scrolls within the settings dialog",
   );
+  await setStatus("cancelled", "更新已取消，原插件未改动。");
+  await page.getByText("更新已取消，原插件未改动。", { exact: true }).waitFor();
   for (const item of [
     ["current", "当前已是最新版本"],
     ["no-asset", "该版本尚未附带插件安装包，请到发布页查看。"],
@@ -103,7 +118,7 @@ try {
     await page.getByRole("button", { name: "检查更新", exact: true }).click();
     await page.getByText(item[1], { exact: true }).waitFor();
     assert.equal(
-      await page.getByRole("button", { name: "下载新版", exact: true }).count(),
+      await page.getByRole("button", { name: "自动更新", exact: true }).count(),
       0,
     );
   }

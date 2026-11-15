@@ -20,6 +20,7 @@ npm.cmd ci
 npm.cmd run typecheck
 npm.cmd run build
 npm.cmd test
+npm.cmd run test:updater
 npm.cmd run verify:updates
 npm.cmd run package:plugins
 cd ..
@@ -39,5 +40,6 @@ GitHub Actions 会检查标签与版本是否一致、构建并验证插件，�
 - 只使用 `v主版本.次版本.补丁版本` 的正式版本标签，如 `v0.0.28`。开发版不要标记为正式发布。
 - 安装包文件名必须与版本匹配；没有对应安装包时，插件只提供发布页入口。
 - 仓库中保留源码与第三方许可。ComfyUI 模型、用户配置、Key、缓存、开发备份及测试截图不上传。
-- 用户下载后手动安装。UXP 插件不会在 Photoshop 运行时覆盖自身文件。
+- 从 0.0.29 起，Windows 用户可点击「自动更新」，由随包分发的更新器自动下载、校验并在 Photoshop 退出后备份及安装。首次安装和从更早版本迁移仍需安装一次。
+- Windows 更新器源码位于 `src/updater/`，构建时使用系统自带 .NET Framework C# 编译器生成；GitHub Actions 同时运行更新器离线检查。打包必须包含整个 `updater/` 目录。
 - 若 Actions 失败，先查看失败日志并修复。不要把失败构建当作已经发布的新版。

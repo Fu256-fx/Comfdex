@@ -1,6 +1,6 @@
 {
   "name": "comfdex-development-tools",
-  "version": "0.0.28",
+  "version": "0.0.29",
   "private": true,
   "type": "module",
   "license": "GPL-3.0-only",
@@ -16,7 +16,8 @@
     "package": "node package.mjs",
     "package:plugins": "node package-plugins.mjs",
     "version:check": "node version.mjs --check",
-    "verify:updates": "node verify-updates.mjs"
+    "verify:updates": "node verify-updates.mjs",
+    "test:updater": "node test-updater.mjs"
   },
   "dependencies": {
     "react": "18.3.1",

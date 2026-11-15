@@ -6,6 +6,7 @@ export function memoryFolder(
   const folders = new Map<string, any>();
   const file = (filename: string) => ({
     name: filename,
+    nativePath: `${parent}\\${name}\\${filename}`,
     isFile: true,
     isFolder: false,
     async read() {
@@ -34,6 +35,17 @@ export function memoryFolder(
     nativePath: `${parent}\\${name}`,
     async getEntries() {
       return [...files.keys()].map(file).concat([...folders.values()]);
+    },
+    async getEntry(relative: string): Promise<any> {
+      const [first, ...rest] = relative.split("/");
+      if (rest.length) {
+        const child = folders.get(first);
+        if (!child) throw Error("Missing folder");
+        return child.getEntry(rest.join("/"));
+      }
+      if (folders.has(first)) return folders.get(first);
+      if (!files.has(first)) throw Error("Missing file");
+      return file(first);
     },
     async createFile(filename: string) {
       return file(filename);

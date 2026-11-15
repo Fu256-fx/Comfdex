@@ -19,6 +19,8 @@ export type HostOperation =
   | "state.save"
   | "update.check"
   | "update.open"
+  | "update.install"
+  | "update.status"
   | "comfy.ping"
   | "comfy.nodes"
   | "comfy.workflows"

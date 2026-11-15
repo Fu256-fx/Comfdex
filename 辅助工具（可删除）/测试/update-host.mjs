@@ -16,8 +16,17 @@ export async function createUpdateHost({ fetcher, onResponse = () => {} }) {
   const listeners = new Map(),
     responses = [],
     requests = [],
-    opened = [];
+    opened = [],
+    launched = [];
   const folder = memoryFolder("PluginData");
+  const plugin = memoryFolder("Comfdex", new Map(), "C:\\Comfdex-host-fixture");
+  const updater = await plugin.createFolder("updater");
+  await (
+    await updater.createFile("ComfdexUpdater.exe")
+  ).write(new Uint8Array([77, 90, 1, 2]));
+  await (
+    await updater.createFile("ComfdexUpdater.exe.config")
+  ).write("<configuration />");
   let setup,
     sequence = 0,
     browserError = "";
@@ -42,10 +51,18 @@ export async function createUpdateHost({ fetcher, onResponse = () => {} }) {
             },
           },
           storage: {
-            localFileSystem: { getDataFolder: async () => folder },
+            localFileSystem: {
+              getDataFolder: async () => folder,
+              getPluginFolder: async () => plugin,
+            },
+            formats: { binary: "binary" },
             secureStorage: {},
           },
           shell: {
+            openPath: async (path, text) => {
+              launched.push({ path, text });
+              return browserError;
+            },
             openExternal: async (url) => {
               opened.push(url);
               return browserError;
@@ -80,6 +97,9 @@ export async function createUpdateHost({ fetcher, onResponse = () => {} }) {
     receive,
     requests,
     opened,
+    launched,
+    folder,
+    plugin,
     setBrowserError(value) {
       browserError = value;
     },

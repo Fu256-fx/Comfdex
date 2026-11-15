@@ -81,3 +81,66 @@ test("update host clears stale downloads after a failed recheck and never offers
   );
   assert.equal(host.opened.at(-1), "https://github.com/Fu256-fx/Comfdex");
 });
+
+test("automatic update stages the bundled helper and a pinned target, restores progress, and deduplicates launches", async () => {
+  const host = await createUpdateHost({
+    fetcher: async () => Response.json(fixtureRelease()),
+  });
+  assert.equal((await host.send("update.status")).result, null);
+  assert.equal(
+    (await host.send("update.install", { target: "C:\\Windows" })).error.code,
+    "UPDATE_NOT_READY",
+  );
+  await host.send("update.check");
+  const launched = await host.send("update.install", {
+    target: "C:\\Windows",
+    version: "99.0.0",
+  });
+  assert.equal(launched.result.phase, "starting");
+  assert.equal(host.launched.length, 1);
+  assert.match(
+    host.launched[0].path,
+    /comfdex-update-[a-z0-9-]+\\ComfdexUpdater\.exe$/i,
+  );
+  assert.match(host.launched[0].text, /不会强制关闭文档/);
+  const active = JSON.parse(
+    await (await host.folder.getEntry("comfdex-update-active.json")).read(),
+  );
+  const staged = await host.folder.getEntry(active.folder);
+  const request = JSON.parse(
+    await (await staged.getEntry("request.json")).read(),
+  );
+  assert.equal(request.target, host.plugin.nativePath);
+  assert.equal(request.version, nextVersion);
+  assert.equal(request.protocol, 1);
+  assert.deepEqual(
+    await (await staged.getEntry("ComfdexUpdater.exe")).read(),
+    new Uint8Array([77, 90, 1, 2]),
+  );
+  await host.send("update.install");
+  assert.equal(host.launched.length, 1);
+  await (
+    await staged.getEntry("status.json")
+  ).write(
+    JSON.stringify({
+      phase: "waiting",
+      version: nextVersion,
+      message: "请保存并退出 Photoshop。",
+      percent: 100,
+    }),
+  );
+  assert.equal((await host.send("update.status")).result.phase, "waiting");
+});
+
+test("automatic update handles denied launch and permits retry without changing plugin files", async () => {
+  const host = await createUpdateHost({
+    fetcher: async () => Response.json(fixtureRelease()),
+  });
+  await host.send("update.check");
+  host.setBrowserError("denied");
+  assert.equal((await host.send("update.install")).error.code, "UPDATE_LAUNCH");
+  assert.equal((await host.send("update.status")).result.phase, "failed");
+  host.setBrowserError("");
+  assert.equal((await host.send("update.install")).ok, true);
+  assert.equal(host.launched.length, 2);
+});

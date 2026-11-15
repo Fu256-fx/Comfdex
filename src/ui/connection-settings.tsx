@@ -153,7 +153,7 @@ export function ConnectionSettings(props: SettingsProps) {
           aria-labelledby="settings-updates-tab"
           hidden={tab !== "updates"}
         >
-          <UpdateSettings />
+          <UpdateSettings active={tab === "updates"} />
         </section>
       </div>
     </dialog>

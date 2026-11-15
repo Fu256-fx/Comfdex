@@ -7489,7 +7489,7 @@ function parseApiServiceImport(text) {
 
 // ../src/release.json
 var release_default = {
-  version: "0.0.28",
+  version: "0.0.29",
   repository: "Fu256-fx/Comfdex"
 };
 
@@ -7626,9 +7626,142 @@ async function checkForUpdate(fetcher = (url, init) => fetch(url, init), timeout
   }
 }
 
+// ../src/host/auto-update.ts
+var AutoUpdater = class {
+  constructor(storage2, shell2) {
+    this.storage = storage2;
+    this.shell = shell2;
+    __publicField(this, "launching", false);
+  }
+  async status() {
+    const data = await this.storage.localFileSystem.getDataFolder();
+    const active2 = (await data.getEntries()).find(
+      (entry) => entry.name === "comfdex-update-active.json"
+    );
+    if (!active2) return null;
+    const ref = JSON.parse(await active2.read());
+    if (!/^comfdex-update-[a-zA-Z0-9-]{1,80}$/.test(ref.folder)) return null;
+    const folder = (await data.getEntries()).find(
+      (entry) => entry.name === ref.folder && entry.isFolder
+    );
+    if (!folder) return null;
+    const file = (await folder.getEntries()).find(
+      (entry) => entry.name === "status.json"
+    );
+    if (!file) return null;
+    const status = JSON.parse(await file.read());
+    if (![
+      "starting",
+      "downloading",
+      "verifying",
+      "waiting",
+      "installing",
+      "completed",
+      "cancelled",
+      "failed"
+    ].includes(status.phase) || typeof status.message !== "string")
+      return null;
+    return {
+      phase: status.phase,
+      message: status.message.slice(0, 500),
+      version: stableVersion(status.version),
+      ...Number.isFinite(status.percent) ? { percent: Math.max(0, Math.min(100, status.percent)) } : {}
+    };
+  }
+  async launch(release) {
+    if (!release?.updateAvailable || !release.downloadUrl)
+      throw new AppError(
+        "UPDATE_NOT_READY",
+        "\u8BF7\u5148\u68C0\u67E5\u66F4\u65B0\uFF0C\u5E76\u786E\u8BA4\u65B0\u7248\u9644\u6709\u63D2\u4EF6\u5B89\u88C5\u5305\u3002"
+      );
+    if (this.launching)
+      throw new AppError("UPDATE_BUSY", "\u6B63\u5728\u542F\u52A8\u81EA\u52A8\u66F4\u65B0\uFF0C\u8BF7\u7A0D\u5019\u3002");
+    this.launching = true;
+    let statusFile;
+    try {
+      const existing = await this.status();
+      if (existing && !["completed", "cancelled", "failed"].includes(existing.phase))
+        return existing;
+      const plugin = await this.storage.localFileSystem.getPluginFolder();
+      const target = plugin.nativePath;
+      if (typeof target !== "string" || !/^[a-zA-Z]:\\/.test(target))
+        throw new AppError(
+          "UPDATE_PLATFORM",
+          "\u81EA\u52A8\u5B89\u88C5\u76EE\u524D\u652F\u6301 Windows \u7248 Photoshop\u3002"
+        );
+      const helper = await plugin.getEntry("updater/ComfdexUpdater.exe");
+      const data = await this.storage.localFileSystem.getDataFolder();
+      const folder = await data.createFolder(`comfdex-update-${createUuid()}`);
+      const executable = await folder.createFile("ComfdexUpdater.exe", {
+        overwrite: true
+      });
+      await executable.write(
+        await helper.read({ format: this.storage.formats.binary }),
+        { format: this.storage.formats.binary }
+      );
+      const request = await folder.createFile("request.json", {
+        overwrite: true
+      });
+      const helperConfig = await plugin.getEntry(
+        "updater/ComfdexUpdater.exe.config"
+      );
+      const configFile = await folder.createFile("ComfdexUpdater.exe.config", {
+        overwrite: true
+      });
+      await configFile.write(await helperConfig.read());
+      await request.write(
+        JSON.stringify({
+          protocol: 1,
+          target,
+          version: stableVersion(release.latestVersion)
+        })
+      );
+      const initial = {
+        phase: "starting",
+        version: release.latestVersion,
+        message: "\u6B63\u5728\u542F\u52A8\u66F4\u65B0\u7A0B\u5E8F\u2026"
+      };
+      statusFile = await folder.createFile("status.json", { overwrite: true });
+      await statusFile.write(JSON.stringify(initial));
+      const active2 = await data.createFile("comfdex-update-active.json", {
+        overwrite: true
+      });
+      await active2.write(JSON.stringify({ folder: folder.name }));
+      const error = await this.shell.openPath(
+        executable.nativePath,
+        "\u542F\u52A8 Comfdex \u66F4\u65B0\u7A0B\u5E8F\uFF0C\u81EA\u52A8\u4E0B\u8F7D\u5E76\u6821\u9A8C\u65B0\u7248\uFF1B\u4FDD\u5B58\u5DE5\u4F5C\u5E76\u9000\u51FA Photoshop \u540E\u81EA\u52A8\u5907\u4EFD\u53CA\u5B89\u88C5\uFF0C\u4E0D\u4F1A\u5F3A\u5236\u5173\u95ED\u6587\u6863\u3002"
+      );
+      if (error)
+        throw new AppError(
+          "UPDATE_LAUNCH",
+          "\u66F4\u65B0\u7A0B\u5E8F\u672A\u80FD\u542F\u52A8\uFF0C\u6216\u542F\u52A8\u6388\u6743\u88AB\u53D6\u6D88\u3002\u53EF\u70B9\u51FB\u81EA\u52A8\u66F4\u65B0\u91CD\u8BD5\u3002"
+        );
+      return initial;
+    } catch (error) {
+      if (statusFile)
+        await statusFile.write(
+          JSON.stringify({
+            phase: "failed",
+            version: release.latestVersion,
+            message: "\u66F4\u65B0\u7A0B\u5E8F\u672A\u542F\u52A8\uFF0C\u8BF7\u91CD\u8BD5\u3002"
+          })
+        ).catch(() => {
+        });
+      if (error instanceof AppError) throw error;
+      throw new AppError(
+        "UPDATE_LAUNCH",
+        "\u65E0\u6CD5\u51C6\u5907\u81EA\u52A8\u66F4\u65B0\u7A0B\u5E8F\uFF0C\u8BF7\u91CD\u65B0\u52A0\u8F7D\u63D2\u4EF6\u540E\u91CD\u8BD5\u3002"
+      );
+    } finally {
+      this.launching = false;
+    }
+  }
+};
+
 // ../src/host/index.ts
 var { entrypoints, storage, shell } = require("uxp");
 var photoshop = require("photoshop");
+var autoUpdater = new AutoUpdater(storage, shell);
 var sdppp = new SdpppPhotoshop(
   photoshop,
   async () => ({
@@ -7702,6 +7835,8 @@ var allowed = /* @__PURE__ */ new Set([
   "state.save",
   "update.check",
   "update.open",
+  "update.install",
+  "update.status",
   "comfy.ping",
   "comfy.nodes",
   "comfy.workflows",
@@ -8305,6 +8440,10 @@ async function dispatch(op, payload) {
       }
       return updateRequest;
     }
+    case "update.install":
+      return autoUpdater.launch(lastUpdate);
+    case "update.status":
+      return autoUpdater.status();
     case "update.open": {
       const target = payload?.target;
       const url = target === "repository" ? repositoryUrl() : target === "release" ? lastUpdate?.releaseUrl : target === "download" && lastUpdate?.updateAvailable ? lastUpdate.downloadUrl : void 0;

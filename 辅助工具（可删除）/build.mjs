@@ -5,6 +5,7 @@ import path from "node:path";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.dirname(here);
 await import("./version.mjs");
+await import("./build-updater.mjs");
 const plugin = path.join(root, "Comfdex");
 await import("./make-icons.mjs");
 await mkdir(path.join(plugin, "licenses"), { recursive: true });
@@ -86,6 +87,7 @@ const manifest = JSON.parse(
 // UXP grants network permissions when loading the plugin. API requests are
 // authorized against saved HTTPS service configurations by the host at runtime.
 manifest.requiredPermissions.network.domains = "all";
+manifest.requiredPermissions.launchProcess.extensions = [".exe"];
 manifest.icons = [
   {
     width: 48,
