@@ -4008,6 +4008,9 @@ function decodeBase64(value2, maxBytes = 100 * 1024 * 1024) {
   return output;
 }
 
+// ../src/core/prompt-chat.ts
+var MAX_SKILL_BYTES = 512 * 1024;
+
 // ../src/services/grsai.ts
 var grsGptModels = [
   "gpt-image-2.5",
@@ -4035,9 +4038,6 @@ var grsModels = [
   "nano-banana-pro-vip",
   "nano-banana-pro-4k-vip"
 ].map((id) => ({ id, label: id, capabilities: ["image-generate"] })).concat(grsGptModels);
-
-// ../src/core/prompt-chat.ts
-var MAX_SKILL_BYTES = 512 * 1024;
 
 // ../src/core/natural-color.ts
 var DEFAULT_NATURAL_COLOR_SETTINGS = {

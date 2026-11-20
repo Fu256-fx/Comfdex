@@ -33,6 +33,32 @@ export const defaultState = (): StoredState => ({
   apiServices: [defaultDeepSeekService(), defaultGrsService()],
   basicWorkflows: {},
 });
+
+export type StatePatch = Partial<
+  Omit<StoredState, "schemaVersion" | "config">
+> & {
+  config?: Partial<AppConfig>;
+};
+export type StateUpdate =
+  | StatePatch
+  | ((state: StoredState) => StatePatch | undefined);
+
+export function patchState(
+  state: StoredState,
+  change: StatePatch,
+): StoredState {
+  if (!change || typeof change !== "object" || Array.isArray(change))
+    throw new AppError("STORAGE_WRITE", "配置更新格式不正确。");
+  return restoreState({
+    schemaVersion: state.schemaVersion,
+    config: { ...state.config, ...change.config },
+    presets: change.presets ?? state.presets,
+    favorites: change.favorites ?? state.favorites,
+    promptSkills: change.promptSkills ?? state.promptSkills,
+    apiServices: change.apiServices ?? state.apiServices,
+    basicWorkflows: change.basicWorkflows ?? state.basicWorkflows,
+  });
+}
 // Native Photoshop can reject numeric loopback permissions while localhost
 // works. Validate first, then use the same canonical host for HTTP and WS.
 export function normalizeComfyUrl(value: string): string {

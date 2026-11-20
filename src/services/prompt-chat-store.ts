@@ -86,9 +86,10 @@ export const promptChatStore = {
       .catch(() => {})
       .then(async () => {
         if (token !== generation) return;
-        validateChatCache(next);
-        if (isPhotoshopHost()) await requestHost("chat.save", next, 15000);
-        else localStorage.setItem(previewKey, JSON.stringify(next));
+        const checked = validateChatCache(next);
+        if (isPhotoshopHost()) await requestHost("chat.save", checked, 15000);
+        else localStorage.setItem(previewKey, JSON.stringify(checked));
+        if (snapshot === next) snapshot = checked;
       });
     writes = write;
     try {

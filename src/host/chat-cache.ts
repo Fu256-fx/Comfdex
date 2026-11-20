@@ -1,9 +1,11 @@
 import { AppError } from "../core/errors";
 import { createUuid } from "../core/id";
-import { encodeBase64 } from "../core/base64";
+import { decodeBase64, encodeBase64 } from "../core/base64";
 import { encodePng, to8BitPixels } from "../core/image-input";
+import { decodePng } from "../core/image-result";
 import {
   CHAT_CACHE_FILE,
+  CHAT_IMAGE_SIDE,
   chatImageName,
   emptyChatCache,
   validateChatCache,
@@ -121,7 +123,7 @@ export class ChatCache {
               };
               const scale = Math.min(
                 1,
-                1536 / Math.max(region.width, region.height),
+                CHAT_IMAGE_SIDE / Math.max(region.width, region.height),
               );
               const result = await photoshop.imaging.getPixels({
                 documentID: snapshot.id,
@@ -186,6 +188,58 @@ export class ChatCache {
       } catch (error) {
         throw failure ?? error;
       }
+    });
+  }
+  importImage(value: {
+    cacheId?: unknown;
+    label?: unknown;
+    dataUrl?: unknown;
+  }) {
+    return this.exclusive(async () => {
+      if (value?.cacheId !== this.cacheId)
+        throw new AppError("CHAT_CLEARED", "对话缓存已更改，请重新拖入图片。");
+      const prefix = "data:image/png;base64,";
+      if (
+        typeof value.label !== "string" ||
+        !value.label.trim() ||
+        typeof value.dataUrl !== "string" ||
+        !value.dataUrl.startsWith(prefix)
+      )
+        throw new AppError("CHAT_IMAGE", "未收到有效的对话图片。");
+      let bytes: Uint8Array;
+      let width: number;
+      let height: number;
+      try {
+        bytes = decodeBase64(
+          value.dataUrl.slice(prefix.length),
+          12 * 1024 * 1024,
+        );
+        if (bytes.length < 33) throw new Error();
+        const header = new DataView(
+          bytes.buffer,
+          bytes.byteOffset,
+          bytes.byteLength,
+        );
+        if (
+          header.getUint32(16) > CHAT_IMAGE_SIDE ||
+          header.getUint32(20) > CHAT_IMAGE_SIDE
+        )
+          throw new Error();
+        ({ width, height } = decodePng(bytes));
+      } catch {
+        throw new AppError(
+          "CHAT_IMAGE",
+          "拖入的图片格式或尺寸不正确，请重新导入。",
+        );
+      }
+      const name = `comfdex-chat-${createUuid()}.png`;
+      await this.cache.write(bytes, name);
+      return {
+        name,
+        width,
+        height,
+        label: value.label.trim().slice(0, 160),
+      } satisfies ChatImage;
     });
   }
 }

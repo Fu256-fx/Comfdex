@@ -7,7 +7,9 @@ import type {
   StoredState,
 } from "../types";
 import { AppError } from "../core/errors";
-import { defaultState, restoreState } from "../core/config";
+import { defaultState, patchState, restoreState } from "../core/config";
+import type { StatePatch } from "../core/config";
+import type { ChatProgress } from "../core/prompt-chat";
 declare global {
   interface Window {
     uxpHost?: { postMessage(message: unknown): void };
@@ -17,6 +19,7 @@ export type HostOperation =
   | "hello"
   | "state.load"
   | "state.save"
+  | "state.patch"
   | "update.check"
   | "update.open"
   | "update.install"
@@ -50,6 +53,7 @@ export type HostOperation =
   | "chat.load"
   | "chat.save"
   | "chat.capture"
+  | "chat.importImage"
   | "chat.image"
   | "skill.pick"
   | "workflow.pick"
@@ -70,7 +74,8 @@ const pending = new Map<
   {
     resolve: (value: any) => void;
     reject: (error: Error) => void;
-    timer: ReturnType<typeof setTimeout>;
+    dispose: () => void;
+    onProgress?: (progress: ChatProgress) => void;
   }
 >();
 window.addEventListener("message", (event) => {
@@ -78,14 +83,25 @@ window.addEventListener("message", (event) => {
   if (
     !data ||
     data.channel !== channel ||
-    data.direction !== "response" ||
+    !["response", "progress"].includes(data.direction) ||
     typeof data.id !== "string"
   )
     return;
   const call = pending.get(data.id);
   if (!call) return;
-  clearTimeout(call.timer);
-  pending.delete(data.id);
+  if (data.direction === "progress") {
+    const progress = data.progress;
+    if (progress?.phase === "thinking")
+      call.onProgress?.({ phase: "thinking" });
+    else if (
+      progress?.phase === "answer" &&
+      typeof progress.delta === "string" &&
+      progress.delta.length <= 20000
+    )
+      call.onProgress?.({ phase: "answer", delta: progress.delta });
+    return;
+  }
+  call.dispose();
   if (data.ok) call.resolve(data.result);
   else
     call.reject(
@@ -104,7 +120,10 @@ export async function requestHost<T>(
   op: HostOperation,
   payload?: unknown,
   timeoutMs = 5000,
+  onProgress?: (progress: ChatProgress) => void,
+  signal?: AbortSignal,
 ): Promise<T> {
+  if (signal?.aborted) throw new AppError("CHAT_STOPPED", "已停止回复。");
   if (!window.uxpHost)
     throw new AppError(
       "PREVIEW_ONLY",
@@ -112,17 +131,39 @@ export async function requestHost<T>(
     );
   const id = `cd-${Date.now()}-${++counter}`;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
+    const dispose = () => {
+      clearTimeout(timer);
       pending.delete(id);
+      signal?.removeEventListener("abort", stop);
+    };
+    const cancelHost = () => {
+      if (op !== "api.chat") return;
+      try {
+        window.uxpHost?.postMessage({ channel, direction: "cancel", id });
+      } catch {
+        /* The panel can still end its wait if the bridge closes. */
+      }
+    };
+    const stop = () => {
+      dispose();
+      cancelHost();
+      reject(new AppError("CHAT_STOPPED", "已停止回复。"));
+    };
+    const timer = setTimeout(() => {
+      dispose();
+      cancelHost();
       reject(
         new AppError(
           "HOST_TIMEOUT",
-          "Photoshop 消息桥未响应，请重载 Comfdex 插件；这不是 ComfyUI 服务超时。",
+          op === "api.chat"
+            ? "Photoshop 消息桥没有返回本次对话的结果，请重载 Comfdex 后重试。"
+            : "Photoshop 消息桥未响应，请重载 Comfdex 插件；这不是 ComfyUI 服务超时。",
           true,
         ),
       );
     }, timeoutMs);
-    pending.set(id, { resolve, reject, timer });
+    pending.set(id, { resolve, reject, dispose, onProgress });
+    signal?.addEventListener("abort", stop, { once: true });
     try {
       window.uxpHost!.postMessage({
         channel,
@@ -132,8 +173,7 @@ export async function requestHost<T>(
         payload,
       });
     } catch {
-      clearTimeout(timer);
-      pending.delete(id);
+      dispose();
       reject(
         new AppError(
           "HOST_BRIDGE",
@@ -155,16 +195,15 @@ export const stateStore = {
       throw new AppError("STORAGE_READ", "预览配置读取失败，原数据未覆盖。");
     }
   },
-  async save(state: StoredState): Promise<void> {
-    if (isPhotoshopHost()) {
-      await requestHost("state.save", state);
-      return;
-    }
+  async patch(change: StatePatch): Promise<StoredState> {
+    if (isPhotoshopHost()) return requestHost("state.patch", change, 20000);
+    const state = patchState(await this.load(), change);
     try {
       localStorage.setItem("comfdex.preview.v1", JSON.stringify(state));
     } catch {
       throw new AppError("STORAGE_WRITE", "本地保存失败，请检查存储空间。");
     }
+    return state;
   },
 };
 export class HostPhotoshopBridge implements PhotoshopBridge {

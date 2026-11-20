@@ -143,7 +143,7 @@ try {
     assert.equal(palette.accent, theme.color);
     palettes.push({ theme: theme.id, ...palette });
     for (const width of [320, 400]) {
-      await page.setViewportSize({ width, height: 1000 });
+      await page.setViewportSize({ width, height: 400 });
       const overflow = await page
         .locator(
           ".app-header,.theme-toolbar,.theme-switcher,.tool-card,.app-footer",

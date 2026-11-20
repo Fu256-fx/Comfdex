@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { ConnectionStatus, StoredState } from "../types";
+import type { StateUpdate } from "../core/config";
 import type { ApiModel, ApiService } from "../services/api-center";
 import { isPhotoshopHost, requestHost } from "../services/bridge";
 import { miniMaxRegion } from "../services/minimax";
@@ -18,16 +19,27 @@ import {
 import type { ModelPurpose } from "../core/api-profile";
 import { normalizeComfyUrl } from "../core/config";
 import { readableError } from "../core/errors";
+import { CHAT_REQUEST_TIMEOUT_MS } from "../core/prompt-chat";
 import { Field } from "./fields";
 import { Icon } from "./icons";
 import { playCompletionSound } from "./completion-sound";
 import { NaturalColorPreferences } from "./natural-color-preferences";
 import { UpdateSettings } from "./update-settings";
 
+export type ServiceMutation = (
+  op: "api.configure" | "api.import",
+  payload: unknown,
+  timeout: number,
+) => Promise<{
+  state: StoredState;
+  service: ApiService;
+  hasKey: boolean;
+} | null>;
+
 type SettingsProps = {
   state: StoredState;
-  save: (next: StoredState) => Promise<void>;
-  applyState: (next: StoredState) => void;
+  save: (change: StateUpdate) => Promise<void>;
+  editService: ServiceMutation;
   connection: ConnectionStatus;
   message: string;
   connect: (url: string) => Promise<void>;
@@ -50,8 +62,12 @@ export function ConnectionSettings(props: SettingsProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement;
-    dialog.current?.showModal();
-    return () => previous?.focus();
+    const element = dialog.current;
+    element?.showModal();
+    return () => {
+      element?.close();
+      previous?.focus({ preventScroll: true });
+    };
   }, []);
   return (
     <dialog
@@ -123,7 +139,7 @@ export function ConnectionSettings(props: SettingsProps) {
           <ServiceSettings
             state={props.state}
             save={props.save}
-            applyState={props.applyState}
+            editService={props.editService}
             serviceId={props.serviceId}
           />
         </section>
@@ -163,9 +179,9 @@ export function ConnectionSettings(props: SettingsProps) {
 function ServiceSettings({
   state,
   save,
-  applyState,
+  editService,
   serviceId,
-}: Pick<SettingsProps, "state" | "save" | "applyState" | "serviceId">) {
+}: Pick<SettingsProps, "state" | "save" | "editService" | "serviceId">) {
   const [draft, setDraft] = useState<ApiService>(
     () =>
       state.apiServices.find((service) => service.id === serviceId) ??
@@ -311,13 +327,8 @@ function ServiceSettings({
       return;
     }
     await action("save", async () => {
-      const result = await requestHost<{
-        state: StoredState;
-        service: ApiService;
-        hasKey: boolean;
-      } | null>("api.import", undefined, 300000);
+      const result = await editService("api.import", undefined, 300000);
       if (!result) return;
-      applyState(result.state);
       latest.current = result.state;
       choose(result.service);
       setCredential({
@@ -367,29 +378,23 @@ function ServiceSettings({
     }
     const service = prepareApiProfile(draft, modelId, purpose, vision);
     if (!native) {
-      const next = {
-        ...latest.current,
+      await save((latest) => ({
         apiServices: [
-          ...latest.current.apiServices.filter(
+          ...latest.apiServices.filter(
             (item) => item.id !== service.id,
           ),
           service,
         ],
-      };
-      await save(next);
+      }));
       setDraft(service);
       return service;
     }
-    const result = await requestHost<{
-      state: StoredState;
-      service: ApiService;
-      hasKey: boolean;
-    }>(
+    const result = await editService(
       "api.configure",
       { service, ...(key.trim() ? { key: key.trim() } : {}), enableCloud },
       20000,
     );
-    applyState(result.state);
+    if (!result) throw new Error("服务配置未保存。");
     latest.current = result.state;
     setDraft(result.service);
     setCredential({
@@ -463,16 +468,12 @@ function ServiceSettings({
         preferredModelId: preferred?.id,
       };
       if (native) {
-        const result = await requestHost<{
-          state: StoredState;
-          service: ApiService;
-          hasKey: boolean;
-        }>(
+        const result = await editService(
           "api.configure",
           { service: next, ...(key.trim() ? { key: key.trim() } : {}) },
           20000,
         );
-        applyState(result.state);
+        if (!result) throw new Error("服务配置未保存。");
         latest.current = result.state;
         setDraft(result.service);
         setKey("");
@@ -482,16 +483,14 @@ function ServiceSettings({
           hasKey: result.hasKey,
         });
       } else {
-        const stateNext = {
-          ...latest.current,
+        await save((latest) => ({
           apiServices: [
-            ...latest.current.apiServices.filter(
+            ...latest.apiServices.filter(
               (service) => service.id !== next.id,
             ),
             next,
           ],
-        };
-        await save(stateNext);
+        }));
         setDraft(next);
       }
       if (remove)
@@ -527,8 +526,9 @@ function ServiceSettings({
           id: service.id,
           modelId: modelId.trim(),
           messages: [{ role: "user", text: "请只回复 OK。" }],
+          stream: true,
         },
-        100000,
+        CHAT_REQUEST_TIMEOUT_MS,
       );
       setFeedback({
         text: `连接成功 · ${modelId.trim()} · ${result.text.trim().slice(0, 100)}`,
@@ -930,12 +930,11 @@ function ServiceSettings({
                   disabled={!!busy}
                   onClick={() =>
                     void action("delete", async () => {
-                      await save({
-                        ...latest.current,
-                        apiServices: latest.current.apiServices.filter(
+                      await save((latest) => ({
+                        apiServices: latest.apiServices.filter(
                           (service) => service.id !== saved.id,
                         ),
-                      });
+                      }));
                       choose(newApiService());
                     })
                   }
@@ -1021,16 +1020,14 @@ function ServiceSettings({
               const parsed = parseApiServiceImport(await file.text());
               if (parsed.key)
                 throw new Error("含 Key 的配置请在 Photoshop 插件中导入。");
-              const next = {
-                ...latest.current,
+              await save((latest) => ({
                 apiServices: [
-                  ...latest.current.apiServices.filter(
+                  ...latest.apiServices.filter(
                     (service) => service.id !== parsed.service.id,
                   ),
                   parsed.service,
                 ],
-              };
-              await save(next);
+              }));
               choose(parsed.service);
               setFeedback({ text: `已导入 ${parsed.service.name}。` });
             });
@@ -1151,8 +1148,6 @@ function Preferences({
   }>();
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
-  const latest = useRef(state);
-  latest.current = state;
   useEffect(() => {
     if (active && isPhotoshopHost())
       void requestHost<NonNullable<typeof info>>("cache.status")
@@ -1192,10 +1187,7 @@ function Preferences({
     setBusy(true);
     setFeedback(undefined);
     try {
-      await save({
-        ...latest.current,
-        config: { ...latest.current.config, ...change },
-      });
+      await save({ config: change });
       setFeedback({ text: "偏好已保存。" });
     } catch (error) {
       setFeedback({ text: readableError(error), error: true });

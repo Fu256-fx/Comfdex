@@ -1,4 +1,5 @@
 import { chromium } from "playwright";
+import { strToU8, zipSync } from "fflate";
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -46,8 +47,13 @@ try {
   checks.push(
     "Four sections in the confirmed order and five basic tools including image editing",
   );
-  for (const width of [320, 400, 960]) {
-    await page.setViewportSize({ width, height: width < 500 ? 1300 : 900 });
+  for (const [width, height, cardMinHeight, headingSize] of [
+    [320, 400, "193px", "17px"],
+    [420, 720, "193px", "17px"],
+    [480, 780, "193px", "17px"],
+    [960, 900, "226px", "20px"],
+  ]) {
+    await page.setViewportSize({ width, height });
     assert.equal(
       await page.evaluate(
         () => document.documentElement.scrollWidth <= innerWidth,
@@ -63,6 +69,9 @@ try {
           ).length,
       );
     assert.equal(overflows, 0, `no overflow at ${width}`);
+    const card = page.locator(".tool-card").first();
+    assert.equal(await card.evaluate((element) => getComputedStyle(element).minHeight), cardMinHeight);
+    assert.equal(await card.locator("h2").evaluate((element) => getComputedStyle(element).fontSize), headingSize);
     await page.screenshot({
       path: path.join(
         output,
@@ -71,7 +80,7 @@ try {
       animations: "disabled",
     });
   }
-  checks.push("320 / 400 / 960 px layout without content overflow");
+  checks.push("Minimum, docked, floating and wide layouts preserve original card sizing without horizontal overflow");
   const signature = page.locator(".comfdex-signature");
   assert.equal(
     await signature.evaluate((el) => getComputedStyle(el).opacity),
@@ -101,19 +110,70 @@ try {
   checks.push(
     "Tool detail opens in same panel; unconnected generation disabled",
   );
+  await page.setViewportSize({ width: 320, height: 400 });
+  const lastTool = page.locator(".tool-card").last();
+  const main = page.locator(".main-scroll");
+  await main.evaluate((element) => {
+    element.addEventListener("click", () => {
+      element.dataset.scrollBeforeClick = String(element.scrollTop);
+    }, { capture: true, once: true });
+  });
+  await lastTool.click();
+  const previousScroll = Number(await main.getAttribute("data-scroll-before-click"));
+  assert.ok(previousScroll > 0);
+  const back = page.getByRole("button", { name: "返回基础编辑" });
+  await back.waitFor();
+  assert.equal(await main.evaluate((element) => element.scrollTop), 0);
+  assert.equal(await back.evaluate((element) => document.activeElement === element), true);
+  await back.click();
+  assert.equal(await main.evaluate((element) => element.scrollTop), previousScroll);
+  assert.equal(await lastTool.evaluate((element) => document.activeElement === element), true);
+  checks.push("Tool details start at the top and return to the prior scroll and focus");
   await tab("提示词生成器", "提示词生成器.");
+  await page.getByText("把修图想法，变成可复用的提示词。", { exact: true }).waitFor();
   await page.getByRole("button", { name: "SKILL", exact: true }).click();
   assert.equal(await page.locator(".chat-skill-card").count(), 9);
   await page.getByRole("button", { name: "冻结人物", exact: true }).click();
   assert.match(await page.getByLabel("对话输入", { exact: true }).inputValue(), /冻结人物/);
   await page.getByRole("button", { name: "SKILL", exact: true }).click();
   await page.getByRole("button", { name: "自定义", exact: true }).click();
+  const editor = page.getByRole("dialog", { name: "新建 SKILL" });
+  await editor.waitFor();
   await page.getByLabel("SKILL 名称", { exact: true }).fill("UI 测试模板");
   await page.getByLabel("SKILL 内容", { exact: true }).fill("以摄影写实表现画面。");
-  await page.getByRole("button", { name: "保存 SKILL", exact: true }).click();
+  const saveSkill = editor.getByRole("button", { name: "保存 SKILL", exact: true });
+  await saveSkill.click({ trial: true });
+  assert.equal(await editor.evaluate((element) => element.scrollTop), 0);
+  await page.screenshot({ path: path.join(output, "SKILL编辑_320x400.png"), animations: "disabled" });
+  await saveSkill.click();
   await page.getByRole("button", { name: /UI 测试模板 自定义/ }).waitFor();
+  assert.equal(await page.getByRole("button", { name: "自定义", exact: true }).evaluate((element) => document.activeElement === element), true);
+  await page.getByRole("button", { name: "自定义", exact: true }).click();
+  await editor.waitFor();
+  await page.keyboard.press("Escape");
+  await editor.waitFor({ state: "hidden" });
+  await page.getByLabel("导入 SKILL 文件", { exact: true }).setInputFiles({
+    name: "my-skill.zip",
+    mimeType: "application/zip",
+    buffer: Buffer.from(zipSync({
+      "my-skill/SKILL.md": strToU8("---\nname: 自己的调色模板\n---\n保持人物肤色和服装颜色。"),
+      "my-skill/notes.txt": strToU8("辅助文件"),
+    })),
+  });
+  await page.getByRole("button", { name: /自己的调色模板 自定义/ }).waitFor();
+  await page.getByLabel("导入 SKILL 文件", { exact: true }).setInputFiles({
+    name: "same.md", mimeType: "text/markdown", buffer: Buffer.from("保持人物肤色和服装颜色。"),
+  });
+  await page.getByRole("status").filter({ hasText: "这些 SKILL 已在库中。" }).waitFor();
+  assert.equal(await page.locator(".chat-skill-card").count(), 11);
+  await page.getByLabel("导入 SKILL 文件", { exact: true }).setInputFiles({
+    name: "bad.json", mimeType: "application/json", buffer: Buffer.from("{bad"),
+  });
+  await page.getByRole("alert").filter({ hasText: "模板 JSON 格式有误" }).waitFor();
   await page.getByRole("button", { name: "关闭侧栏", exact: true }).click();
-  checks.push("Nine bundled skills, quick snippet and custom template creation");
+  await page.screenshot({ path: path.join(output, "提示词_320x400.png"), animations: "disabled" });
+  checks.push("Short prompt page shows subtitle, fixed editor actions, focus return, ZIP import, deduplication and errors");
+  await page.setViewportSize({ width: 960, height: 900 });
   await tab("自定义工作流", "自定义工作流.");
   await page.getByLabel("导入 ComfyUI 工作流或 API JSON").setInputFiles({
     name: "invalid.json",
@@ -135,6 +195,7 @@ try {
     buffer: Buffer.from(JSON.stringify(workflow)),
   });
   await page.getByLabel("预设名称").fill("测试预设");
+  await tab("云端生图", "云端生图.");
   await tab("自定义工作流", "自定义工作流.");
   assert.equal(await page.getByLabel("预设名称").inputValue(), "测试预设");
   await page.getByRole("button", { name: "保存本地预设", exact: true }).click();
@@ -207,6 +268,7 @@ try {
   await tab("提示词生成器", "提示词生成器.");
   await page.getByRole("button", { name: "SKILL", exact: true }).click();
   await page.getByRole("button", { name: /UI 测试模板 自定义/ }).waitFor();
+  await page.getByRole("button", { name: /自己的调色模板 自定义/ }).waitFor();
   await page.getByRole("button", { name: "关闭侧栏", exact: true }).click();
   checks.push("Preset, custom SKILL and service configuration survive reload");
   await page.getByRole("tab", { name: /提示词生成器/ }).focus();
@@ -224,7 +286,411 @@ try {
     await signature.evaluate((el) => getComputedStyle(el).transitionDuration),
     "0s",
   );
+  assert.equal(await page.locator(".page-enter").evaluate((el) => getComputedStyle(el).animationName), "none");
   checks.push("Reduced-motion removes transitions");
+
+  const native = await context.newPage();
+  native.on("pageerror", (error) => errors.push(error.message));
+  native.on("request", (request) => {
+    if (!request.url().startsWith(origin)) unexpected.push(request.url());
+  });
+  await native.setViewportSize({ width: 320, height: 400 });
+  await native.addInitScript(() => {
+    const previewDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0YUAAAAASUVORK5CYII=";
+    const reference = { name: "test.png", label: "测试图", previewDataUrl, width: 64, height: 64 };
+    const chat = {
+      schemaVersion: 1, cacheId: "test-cache", activeId: "draft",
+      conversations: [{
+        id: "draft", title: "测试对话", modelKey: "", skillId: "xsq-beauty",
+        draft: "保留人物造型，调整背景细节。\n".repeat(20), updatedAt: 1,
+        images: Array.from({ length: 4 }, (_, index) => ({
+          ...reference, name: `comfdex-chat-00000000-0000-0000-0000-00000000000${index}.png`,
+        })),
+        messages: [],
+      }],
+    };
+    const job = { id: "test-job", status: "running", progress: 50, message: "本地工作流正在采样。".repeat(10) };
+    window.uxpHost = {
+      postMessage({ id, channel, op }) {
+        const results = {
+          "reference.capture": reference,
+          "reference.pick": [reference],
+          "chat.image": { dataUrl: previewDataUrl },
+          "chat.load": chat,
+          "job.get": window.simulatedJob ? job : null,
+        };
+        queueMicrotask(() => window.dispatchEvent(new MessageEvent("message", {
+          data: { id, channel, direction: "response", ok: true, result: results[op] ?? null },
+        })));
+      },
+    };
+  });
+  await native.goto(origin);
+  await native.getByRole("tab", { name: /云端生图/ }).click();
+  await native.getByRole("button", { name: "上传参考图" }).click();
+  await native.locator(".cloud-reference-card").waitFor();
+  await native.getByLabel("云端提示词").fill("测试云端草稿");
+  await native.getByLabel("使用 PS 当前选区").uncheck();
+  const aspect = native.getByLabel("云端画面比例");
+  const chosenAspect = await aspect.locator("option:not([value='auto'])").first().getAttribute("value");
+  assert.ok(chosenAspect);
+  await aspect.selectOption(chosenAspect);
+  await native.getByRole("tab", { name: /基础编辑/ }).click();
+  await native.getByRole("tab", { name: /云端生图/ }).click();
+  assert.equal(await native.locator(".cloud-reference-card").count(), 1);
+  assert.equal(await native.getByLabel("云端提示词").inputValue(), "测试云端草稿");
+  assert.equal(await native.getByLabel("使用 PS 当前选区").isChecked(), false);
+  assert.equal(await aspect.inputValue(), chosenAspect);
+  checks.push("Cloud references, ratio, selection mode and prompt survive a real tab switch");
+  await native.evaluate(() => { window.simulatedJob = true; });
+  await native.getByRole("tab", { name: /提示词生成器/ }).click();
+  await native.getByRole("progressbar", { name: "生成进度" }).waitFor();
+  await native.locator(".chat-attachment").last().waitFor();
+  assert.equal(await native.locator(".chat-attachment").count(), 4);
+  const send = native.getByRole("button", { name: "发送消息" });
+  await send.scrollIntoViewIfNeeded();
+  assert.equal(await send.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+    return element.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+  }), true);
+  checks.push("Minimum-height chat keeps send reachable with four images, a SKILL and a running task");
+  await native.close();
+
+  const chatPage = await context.newPage();
+  chatPage.on("pageerror", (error) => errors.push(error.message));
+  chatPage.on("request", (request) => {
+    if (!request.url().startsWith(origin)) unexpected.push(request.url());
+  });
+  await chatPage.setViewportSize({ width: 420, height: 720 });
+  await chatPage.addInitScript(() => {
+    const config = {
+      schemaVersion: 1,
+      config: { comfyUrl: "http://localhost:8188", localOnly: false },
+      promptSkills: [
+        {
+          id: "test-skill",
+          name: "人像工作 SKILL",
+          content: "请保留肤色。",
+          raw: "请保留肤色。",
+        },
+      ],
+      apiServices: [
+        {
+          id: "test-llm",
+          name: "模拟模型",
+          baseUrl: "https://api.example.invalid/v1",
+          protocol: "openai-compatible",
+          models: [
+            {
+              id: "qwen4-max",
+              label: "千问 4",
+              capabilities: ["chat", "vision"],
+            },
+          ],
+        },
+      ],
+    };
+    const history = {
+      schemaVersion: 1,
+      cacheId: "chat-cache",
+      activeId: "original",
+      conversations: [
+        {
+          id: "original",
+          title: "原对话",
+          modelKey: "test-llm:qwen4-max",
+          skillId: "test-skill",
+          draft: "",
+          updatedAt: 1,
+          images: [],
+          messages: [
+            { id: "legacy", role: "user", text: "旧版用户消息", images: [] },
+            {
+              id: "legacy-answer",
+              role: "assistant",
+              text: "旧版回复",
+              images: [],
+            },
+          ],
+        },
+      ],
+    };
+    window.chatRequests = [];
+    window.chatStops = [];
+    window.uxpHost = {
+      postMessage({ id, channel, direction, op, payload }) {
+        if (direction === "cancel") {
+          window.chatStops.push(id);
+          return;
+        }
+        const post = (value) =>
+          window.dispatchEvent(
+            new MessageEvent("message", {
+              data: { id, channel, ...value },
+            }),
+          );
+        const reply = (result) =>
+          post({ direction: "response", ok: true, result });
+        if (op === "api.key.status") return reply({ configured: true });
+        if (op === "state.load") return reply(config);
+        if (op === "chat.load")
+          return reply(
+            JSON.parse(sessionStorage.getItem("mock-chat")) ?? history,
+          );
+        if (op === "chat.save") {
+          sessionStorage.setItem("mock-chat", JSON.stringify(payload));
+          return reply(null);
+        }
+        if (op === "chat.importImage") {
+          const png = Uint8Array.from(
+            atob(payload.dataUrl.split(",")[1]),
+            (char) => char.charCodeAt(0),
+          );
+          const header = new DataView(png.buffer);
+          const image = {
+            name: "comfdex-chat-00000000-0000-0000-0000-000000000042.png",
+            label: payload.label,
+            width: header.getUint32(16),
+            height: header.getUint32(20),
+          };
+          window.droppedChatImage = { ...image, cacheId: payload.cacheId };
+          sessionStorage.setItem("mock-chat-image", payload.dataUrl);
+          return reply(image);
+        }
+        if (op === "chat.image")
+          return reply({ dataUrl: sessionStorage.getItem("mock-chat-image") });
+        if (op === "api.chat") {
+          window.latestChatId = id;
+          window.chatRequests.push(payload);
+          window.chatProgress = (progress) =>
+            post({ direction: "progress", progress });
+          window.finishChat = (fail) =>
+            fail
+              ? post({
+                  direction: "response",
+                  ok: false,
+                  error: { code: "API_CHAT_STREAM", message: "模拟断流" },
+                })
+              : reply({ kind: "text", text: "第一段，第二段。" });
+          return;
+        }
+        reply(null);
+      },
+    };
+  });
+  await chatPage.goto(origin);
+  await chatPage.getByRole("tab", { name: /自定义工作流/ }).click();
+  const headerStyle = () =>
+    chatPage
+      .locator(".page-content:not([hidden]) .section-heading")
+      .evaluate((el) => ({
+        fontSize: getComputedStyle(el.querySelector("h1")).fontSize,
+        left: el.getBoundingClientRect().left,
+      }));
+  const workflowHeading = await headerStyle();
+  await chatPage.getByRole("tab", { name: /提示词生成器/ }).click();
+  await chatPage.getByText("03 / WORDS INTO VISION", { exact: true }).waitFor();
+  assert.deepEqual(await headerStyle(), workflowHeading);
+  await chatPage.getByText("SKILL 未记录", { exact: true }).waitFor();
+  const input = chatPage.getByLabel("对话输入");
+  const sendChat = chatPage.getByRole("button", { name: "发送消息" });
+  const thinkingLevel = chatPage.getByRole("combobox", { name: "思考强度" });
+  assert.equal(await thinkingLevel.inputValue(), "high");
+  await thinkingLevel.selectOption("low");
+  await input.evaluate(async (element) => {
+    const source = document.createElement("canvas");
+    source.width = 2048;
+    source.height = 32;
+    const ctx = source.getContext("2d");
+    ctx.fillStyle = "#466292";
+    ctx.fillRect(0, 0, source.width, source.height);
+    const jpeg = await new Promise((resolve) =>
+      source.toBlob(resolve, "image/jpeg"),
+    );
+    const transfer = new DataTransfer();
+    transfer.items.add(
+      new File([jpeg], "外部照片.jpg", { type: "image/jpeg" }),
+    );
+    window.mockPhotoDrop = transfer;
+    element.dispatchEvent(
+      new DragEvent("dragenter", {
+        dataTransfer: transfer,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+  await chatPage.getByText("松开以加入对话附图", { exact: true }).waitFor();
+  await input.evaluate((element) =>
+    element.dispatchEvent(
+      new DragEvent("drop", {
+        dataTransfer: window.mockPhotoDrop,
+        bubbles: true,
+        cancelable: true,
+      }),
+    ),
+  );
+  await chatPage.locator(".chat-attachment img[alt='外部照片.jpg']").waitFor();
+  assert.equal(await chatPage.locator(".chat-drawer").count(), 0);
+  assert.equal(await chatPage.evaluate(() => window.chatRequests.length), 0);
+  assert.deepEqual(await chatPage.evaluate(() => window.droppedChatImage), {
+    name: "comfdex-chat-00000000-0000-0000-0000-000000000042.png",
+    label: "外部照片.jpg",
+    width: 1536,
+    height: 24,
+    cacheId: "chat-cache",
+  });
+  checks.push(
+    "Dragging an external JPEG adds a normalized attachment without opening SKILL or sending a request",
+  );
+  await input.fill("修饰背景，保留肤色。");
+  await sendChat.click();
+  await chatPage.waitForFunction(() => window.chatRequests.length === 1);
+  assert.equal(
+    await chatPage.evaluate(() => window.chatRequests[0].thinkingLevel),
+    "low",
+  );
+  assert.deepEqual(
+    await chatPage.evaluate(
+      () => window.chatRequests[0].messages.at(-1).images,
+    ),
+    ["comfdex-chat-00000000-0000-0000-0000-000000000042.png"],
+  );
+  await chatPage.evaluate(() => window.chatProgress({ phase: "thinking" }));
+  await chatPage.getByText("模型正在推理", { exact: true }).waitFor();
+  await chatPage.evaluate(() =>
+    window.chatProgress({ phase: "answer", delta: "第一段" }),
+  );
+  await chatPage
+    .locator(".chat-live-reply")
+    .getByText("第一段", { exact: true })
+    .waitFor();
+  assert.equal(
+    await chatPage.getByText("第一段，第二段。", { exact: true }).count(),
+    0,
+  );
+  await chatPage.evaluate(() => window.finishChat(false));
+  await chatPage.getByText("第一段，第二段。", { exact: true }).waitFor();
+  assert.equal(await thinkingLevel.inputValue(), "high");
+  const sent = chatPage
+    .locator(".chat-message.user")
+    .filter({ hasText: "修饰背景，保留肤色。" });
+  await sent.locator("summary").click();
+  await sent.getByText("请保留肤色。", { exact: true }).waitFor();
+  await sent.getByRole("button", { name: "编辑并重发" }).click();
+  assert.equal(await input.inputValue(), "修饰背景，保留肤色。");
+  assert.equal(await thinkingLevel.inputValue(), "low");
+  await thinkingLevel.selectOption("xhigh");
+  await chatPage
+    .locator(".chat-skill-chip")
+    .getByText("人像工作 SKILL")
+    .waitFor();
+  assert.equal(
+    await chatPage.getByText("第一段，第二段。", { exact: true }).count(),
+    0,
+  );
+  await input.fill("修改背景，保留肤色。");
+  await sendChat.click();
+  await chatPage.waitForFunction(() => window.chatRequests.length === 2);
+  assert.equal(
+    await chatPage.evaluate(() => window.chatRequests[1].thinkingLevel),
+    "xhigh",
+  );
+  assert.deepEqual(
+    await chatPage.evaluate(() =>
+      window.chatRequests[1].messages.map((m) => m.text),
+    ),
+    ["请保留肤色。", "旧版用户消息", "旧版回复", "修改背景，保留肤色。"],
+  );
+  await chatPage.evaluate(() =>
+    window.chatProgress({ phase: "answer", delta: "已经收到了" }),
+  );
+  await chatPage.locator(".chat-live-reply").getByText("已经收到了").waitFor();
+  await chatPage.evaluate(() => window.finishChat(true));
+  await chatPage
+    .getByText("回复中断 · 已保留收到的文字", { exact: true })
+    .waitFor();
+  await chatPage.waitForFunction(() => {
+    const entries = JSON.parse(
+      sessionStorage.getItem("mock-chat"),
+    )?.conversations;
+    return (
+      entries?.length === 2 &&
+      entries[0].messages.at(-1).text === "第一段，第二段。" &&
+      entries[1].messages.at(-1).incomplete === true
+    );
+  });
+  await chatPage
+    .getByRole("button", { name: "改用完整回复，编辑后重发" })
+    .click();
+  assert.equal(await input.inputValue(), "修改背景，保留肤色。");
+  assert.equal(await chatPage.evaluate(() => window.chatRequests.length), 2);
+  await sendChat.click();
+  await chatPage.waitForFunction(() => window.chatRequests.length === 3);
+  assert.equal(
+    await chatPage.evaluate(() => window.chatRequests[2].stream),
+    false,
+  );
+  const stop = chatPage.getByRole("button", { name: "停止回复" });
+  await stop.click();
+  await sendChat.waitFor();
+  assert.equal(
+    await chatPage.evaluate(() => window.chatStops[0] === window.latestChatId),
+    true,
+  );
+  await chatPage.getByRole("button", { name: "恢复流式回复" }).click();
+  await input.fill("停止回复测试");
+  await sendChat.click();
+  await chatPage.waitForFunction(() => window.chatRequests.length === 4);
+  assert.equal(
+    await chatPage.evaluate(() => window.chatRequests[3].thinkingLevel),
+    "high",
+  );
+  await chatPage.evaluate(() =>
+    window.chatProgress({ phase: "answer", delta: "停止前的正文" }),
+  );
+  await chatPage
+    .locator(".chat-live-reply")
+    .getByText("停止前的正文")
+    .waitFor();
+  await stop.click();
+  await chatPage
+    .getByText("已停止回复，已收到的文字已保留。", { exact: true })
+    .waitFor();
+  await chatPage.evaluate(() => window.finishChat(false));
+  assert.equal(
+    await chatPage.getByText("第一段，第二段。", { exact: true }).count(),
+    0,
+  );
+  await chatPage.waitForFunction(() => {
+    const chats = JSON.parse(sessionStorage.getItem("mock-chat"));
+    return chats.conversations
+      .find((chat) => chat.id === chats.activeId)
+      .messages.some(
+        (message) => message.incomplete && message.text === "停止前的正文",
+      );
+  });
+  checks.push(
+    "Explicit compatibility resend, active cancellation and retention of partial text even if a late result arrives",
+  );
+  await chatPage.reload();
+  await chatPage.getByRole("tab", { name: /提示词生成器/ }).click();
+  await chatPage
+    .getByText("回复中断 · 已保留收到的文字", { exact: true })
+    .waitFor();
+  const recovered = chatPage
+    .locator(".chat-message.user")
+    .filter({ hasText: "修改背景" });
+  await recovered.locator("summary").click();
+  await recovered.getByText("请保留肤色。", { exact: true }).waitFor();
+  await recovered.getByText("思考 · 最高", { exact: true }).waitFor();
+  checks.push(
+    "Any model shows per-message thinking controls, defaults to high on the next send and restores a prior message choice on edit",
+  );
+  await chatPage.close();
+  checks.push(
+    "Matching prompt heading, live SSE display, immutable SKILL history, safe edit-and-resend, and partial reply recovery",
+  );
   assert.deepEqual(unexpected, []);
   assert.deepEqual(errors, []);
   checks.push("No external requests and no browser runtime errors");

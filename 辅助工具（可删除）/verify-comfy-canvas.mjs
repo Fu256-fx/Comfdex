@@ -1,13 +1,11 @@
 import { chromium } from "playwright";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 
-const graph = JSON.parse(
-  await readFile(
-    "D:/Comfyui/low memory/ComfyUI/user/default/workflows/Comfdex统一编辑_FLUX3_Qwen.json",
-    "utf8",
-  ),
-);
+const workflowFile = process.argv[2];
+if (!workflowFile) throw new Error("Usage: node verify-comfy-canvas.mjs <workflow.json>");
+const graph = JSON.parse(await readFile(workflowFile, "utf8"));
+const output = new URL("./测试结果/统一工作流/", import.meta.url);
 const browser = await chromium.launch({
   channel: "msedge",
   headless: true,
@@ -77,10 +75,8 @@ try {
       "PE defaults off and is pruned before browser submission",
     );
   }
-  await writeFile(
-    new URL("./测试结果/统一工作流/ComfyUI网页提交验证.json", import.meta.url),
-    JSON.stringify(results, null, 2),
-  );
+  await mkdir(output, { recursive: true });
+  await writeFile(new URL("ComfyUI网页提交验证.json", output), JSON.stringify(results, null, 2));
   console.log(JSON.stringify(results, null, 2));
 } finally {
   await browser.close();

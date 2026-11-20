@@ -1054,6 +1054,170 @@ function readableError(error) {
   return "\u64CD\u4F5C\u672A\u5B8C\u6210\uFF0C\u8BF7\u68C0\u67E5\u8FDE\u63A5\u6216\u91CD\u65B0\u5C1D\u8BD5\u3002";
 }
 
+// ../src/core/id.ts
+function createUuid() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
+    return crypto.randomUUID();
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (char) => {
+    const value = Math.floor(Math.random() * 16);
+    return (char === "x" ? value : value & 3 | 8).toString(16);
+  });
+}
+
+// ../src/core/prompt-chat.ts
+var DEFAULT_CHAT_THINKING_LEVEL = "high";
+function isChatThinkingLevel(value) {
+  return value === "off" || value === "low" || value === "high" || value === "xhigh";
+}
+var MAX_CHAT_IMAGES = 4;
+var CHAT_IMAGE_SIDE = 1536;
+var chatImageName = /^comfdex-chat-[0-9a-f-]{36}\.png$/i;
+var CHAT_CACHE_FILE = "comfdex-chat-v1.json";
+var MAX_SKILL_BYTES = 512 * 1024;
+function parsePromptSkill(raw, filename2 = "SKILL.md", id = createUuid()) {
+  raw = raw.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").trim();
+  if (!raw || raw.length > 1e5)
+    throw new AppError(
+      "SKILL_CONTENT",
+      "SKILL \u5185\u5BB9\u4E0D\u80FD\u4E3A\u7A7A\uFF0C\u4E14\u6700\u591A 100,000 \u5B57\u3002"
+    );
+  let content = raw, name = "", description = "";
+  if (/\.json$/i.test(filename2)) {
+    let value;
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      throw new AppError("SKILL_JSON", "\u6A21\u677F JSON \u683C\u5F0F\u6709\u8BEF\u3002");
+    }
+    content = value?.content ?? value?.text ?? value?.prompt;
+    if (typeof content !== "string" || !content.trim())
+      throw new AppError(
+        "SKILL_JSON",
+        "\u6A21\u677F JSON \u9700\u8981\u5305\u542B content\u3001text \u6216 prompt \u6587\u672C\u3002"
+      );
+    name = typeof value.name === "string" ? value.name : "";
+    description = typeof value.description === "string" ? value.description : "";
+  } else {
+    const front = raw.match(/^---\s*\n([\s\S]*?)\n---\s*(?:\n|$)/);
+    if (front) {
+      const field = (key) => (front[1].match(new RegExp(`^${key}:\\s*(.+)$`, "m"))?.[1] ?? "").replace(/^["']|["']$/g, "").trim();
+      name = field("name");
+      description = field("description");
+      content = raw.slice(front[0].length).trim();
+    }
+    name = content.match(/^#\s+(.+)$/m)?.[1]?.trim() || name;
+  }
+  if (!content.trim()) throw new AppError("SKILL_CONTENT", "SKILL \u7F3A\u5C11\u6B63\u6587\u3002");
+  return {
+    id,
+    name: (name || filename2.split(/[\\/]/).pop()?.replace(/\.(md|txt|json)$/i, "") || "\u81EA\u5B9A\u4E49 SKILL").slice(0, 80),
+    description: description.slice(0, 500),
+    content: content.trim(),
+    raw
+  };
+}
+function restorePromptSkills(value) {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, 100).flatMap((item) => {
+    if (!item || typeof item.id !== "string" || typeof item.name !== "string" || typeof item.content !== "string")
+      return [];
+    try {
+      const skill = parsePromptSkill(
+        item.content,
+        "SKILL.md",
+        item.id.slice(0, 100)
+      );
+      return [
+        {
+          ...skill,
+          name: item.name.slice(0, 80),
+          description: String(item.description ?? "").slice(0, 500),
+          raw: typeof item.raw === "string" && item.raw.length <= 1e5 ? item.raw : item.content
+        }
+      ];
+    } catch {
+      return [];
+    }
+  });
+}
+function emptyChatCache(cacheId = createUuid()) {
+  return { schemaVersion: 1, cacheId, activeId: "", conversations: [] };
+}
+function validateChatCache(value) {
+  const data = value;
+  const fail = () => {
+    throw new AppError("CHAT_DATA", "\u5BF9\u8BDD\u7F13\u5B58\u683C\u5F0F\u6216\u5927\u5C0F\u4E0D\u6B63\u786E\uFF0C\u539F\u6587\u4EF6\u672A\u8986\u76D6\u3002");
+  };
+  const text = (v, limit) => typeof v === "string" && v.length <= limit;
+  const images = (v) => Array.isArray(v) && v.length <= MAX_CHAT_IMAGES && v.every(
+    (i) => i && chatImageName.test(i.name) && text(i.label, 160) && Number.isSafeInteger(i.width) && i.width > 0 && i.width <= 2048 && Number.isSafeInteger(i.height) && i.height > 0 && i.height <= 2048
+  );
+  if (!data || data.schemaVersion !== 1 || !text(data.cacheId, 100) || !text(data.activeId, 100) || !Array.isArray(data.conversations) || data.conversations.length > 100)
+    return fail();
+  const ids = /* @__PURE__ */ new Set();
+  const usedSkills = /* @__PURE__ */ new Map();
+  function rememberSkill(ref) {
+    if (typeof ref !== "string" || !/^[a-zA-Z0-9-]{1,100}$/.test(ref))
+      return false;
+    const snapshots = data.skillSnapshots;
+    if (!snapshots || !Object.prototype.hasOwnProperty.call(snapshots, ref))
+      return false;
+    const item = snapshots[ref];
+    if (!item || !text(item.id, 100) || !text(item.name, 80) || !text(item.content, 1e5) || !item.content.trim())
+      return false;
+    usedSkills.set(ref, {
+      id: item.id,
+      name: item.name,
+      content: item.content
+    });
+    return true;
+  }
+  for (const c of data.conversations) {
+    if (!c || !text(c.id, 100) || !c.id || ids.has(c.id) || !text(c.title, 100) || !text(c.modelKey, 400) || !text(c.skillId, 100) || c.draftSkillRef !== void 0 && !rememberSkill(c.draftSkillRef) || c.replyMode !== void 0 && c.replyMode !== "complete" || c.thinkingLevel !== void 0 && !isChatThinkingLevel(c.thinkingLevel) || !text(c.draft, 2e4) || !Number.isFinite(c.updatedAt) || !images(c.images) || !Array.isArray(c.messages) || c.messages.length > 300)
+      return fail();
+    ids.add(c.id);
+    if (c.messages.some(
+      (m) => !m || !text(m.id, 100) || !["user", "assistant"].includes(m.role) || !text(m.text, 2e4) || !images(m.images) || m.skillRef !== void 0 && (m.role !== "user" || m.skillRef !== null && !rememberSkill(m.skillRef)) || m.thinkingLevel !== void 0 && (m.role !== "user" || !isChatThinkingLevel(m.thinkingLevel)) || m.incomplete !== void 0 && (m.role !== "assistant" || m.incomplete !== true)
+    ))
+      return fail();
+  }
+  const copyImage = (i) => ({
+    name: i.name,
+    label: i.label,
+    width: i.width,
+    height: i.height
+  });
+  const result = {
+    schemaVersion: 1,
+    cacheId: data.cacheId,
+    activeId: ids.has(data.activeId) ? data.activeId : data.conversations[0]?.id ?? "",
+    ...usedSkills.size ? { skillSnapshots: Object.fromEntries(usedSkills) } : {},
+    conversations: data.conversations.map((c) => ({
+      id: c.id,
+      title: c.title,
+      modelKey: c.modelKey,
+      skillId: c.skillId,
+      ...c.draftSkillRef === void 0 ? {} : { draftSkillRef: c.draftSkillRef },
+      ...c.replyMode ? { replyMode: c.replyMode } : {},
+      ...c.thinkingLevel ? { thinkingLevel: c.thinkingLevel } : {},
+      draft: c.draft,
+      images: c.images.map(copyImage),
+      updatedAt: c.updatedAt,
+      messages: c.messages.map((m) => ({
+        id: m.id,
+        role: m.role,
+        text: m.text,
+        images: m.images.map(copyImage),
+        ...m.skillRef === void 0 ? {} : { skillRef: m.skillRef },
+        ...m.thinkingLevel ? { thinkingLevel: m.thinkingLevel } : {},
+        ...m.incomplete ? { incomplete: true } : {}
+      }))
+    }))
+  };
+  if (JSON.stringify(result).length > 8 * 1024 * 1024) return fail();
+  return result;
+}
+
 // ../src/services/grsai.ts
 var grsGptModels = [
   "gpt-image-2.5",
@@ -1116,16 +1280,6 @@ function miniMaxAuthHint(baseUrl) {
   return region === "global" ? "\u5F53\u524D\u4E3A MiniMax \u56FD\u9645\u7AD9\u3002\u56FD\u5185\u7AD9 Key \u8BF7\u5207\u6362\u5230\u56FD\u5185\u7AD9\uFF1B\u8BF7\u540C\u65F6\u6838\u5BF9 Key \u662F\u5426\u6709\u6548\u3001\u8BA2\u9605 Key \u4E0E\u6309\u91CF Key \u662F\u5426\u9009\u5BF9\u3002" : "\u5F53\u524D\u4E3A MiniMax \u56FD\u5185\u7AD9\u3002\u8BF7\u4F7F\u7528\u56FD\u5185\u7AD9\u521B\u5EFA\u7684\u6709\u6548 Key\uFF0C\u5E76\u6838\u5BF9\u8BA2\u9605 Key \u4E0E\u6309\u91CF Key \u662F\u5426\u9009\u5BF9\u3002";
 }
 
-// ../src/core/id.ts
-function createUuid() {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
-    return crypto.randomUUID();
-  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (char) => {
-    const value = Math.floor(Math.random() * 16);
-    return (char === "x" ? value : value & 3 | 8).toString(16);
-  });
-}
-
 // ../src/core/base64.ts
 function encodeBase64(bytes) {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1142,14 +1296,14 @@ function encodeBase64(bytes) {
   chunks.push(chunk2);
   return chunks.join("");
 }
-function decodeBase64(value, maxBytes = 100 * 1024 * 1024) {
-  if (typeof value !== "string" || value.length > Math.ceil(maxBytes / 3) * 4 + 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value) || value.length % 4 === 1)
+function decodeBase64(value, maxBytes2 = 100 * 1024 * 1024) {
+  if (typeof value !== "string" || value.length > Math.ceil(maxBytes2 / 3) * 4 + 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value) || value.length % 4 === 1)
     throw new Error("\u56FE\u7247 Base64 \u683C\u5F0F\u6216\u5927\u5C0F\u4E0D\u6B63\u786E\u3002");
   const padding = value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0;
   if (padding && value.length % 4 !== 0)
     throw new Error("\u56FE\u7247 Base64 \u586B\u5145\u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
   const length = Math.floor(value.length * 3 / 4) - padding;
-  if (!length || length > maxBytes)
+  if (!length || length > maxBytes2)
     throw new Error("\u56FE\u7247\u6570\u636E\u4E3A\u7A7A\u6216\u8D85\u8FC7\u5927\u5C0F\u9650\u5236\u3002");
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   const lookup = new Int16Array(128).fill(-1);
@@ -1414,338 +1568,6 @@ async function generateCompatibleImage(service, request, post) {
   }
   throw new AppError("API_IMAGE_PROTOCOL", "\u5F53\u524D\u670D\u52A1\u7684\u56FE\u50CF\u534F\u8BAE\u5C1A\u672A\u63A5\u5165\u3002");
 }
-
-// ../src/services/api-center.ts
-function normalizeApiUrl(value) {
-  let url;
-  try {
-    url = new URL(value.trim());
-  } catch {
-    throw new AppError("API_URL", "\u8BF7\u8F93\u5165\u5B8C\u6574\u7684 HTTPS API Base URL\u3002");
-  }
-  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || /%2f|%5c|\\/i.test(url.pathname))
-    throw new AppError(
-      "API_URL",
-      "API \u5730\u5740\u5FC5\u987B\u4F7F\u7528 HTTPS\uFF0C\u4E0D\u5305\u542B Key\u3001\u5BC6\u7801\u3001\u67E5\u8BE2\u6216\u7247\u6BB5\u3002"
-    );
-  return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
-}
-function validateApiService(value) {
-  const service = value;
-  if (!service || !/^[a-zA-Z0-9-]{1,80}$/.test(service.id) || typeof service.name !== "string" || !service.name.trim() || !["openai-compatible", "google-genai", "grsai"].includes(
-    service.protocol
-  ) || !Array.isArray(service.models) || service.models.length > 500)
-    throw new AppError(
-      "API_CONFIG",
-      "\u670D\u52A1\u914D\u7F6E\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u68C0\u67E5\u540D\u79F0\u3001\u534F\u8BAE\u548C\u6A21\u578B\u5217\u8868\u3002"
-    );
-  const models = service.models.map((model) => {
-    if (!model || typeof model.id !== "string" || !model.id.trim() || model.id.length > 200 || typeof model.label !== "string" || !Array.isArray(model.capabilities) || model.capabilities.some(
-      (c) => !["chat", "vision", "image-generate", "image-edit"].includes(c)
-    ))
-      throw new AppError("API_MODEL", "\u6A21\u578B\u914D\u7F6E\u4E0D\u5408\u6CD5\uFF0C\u8BF7\u6838\u5BF9\u6A21\u578B ID \u548C\u80FD\u529B\u3002");
-    return {
-      id: model.id.trim(),
-      label: model.label.trim() || model.id.trim(),
-      capabilities: [...new Set(model.capabilities)]
-    };
-  });
-  return {
-    id: service.id,
-    name: service.name.trim().slice(0, 80),
-    baseUrl: normalizeApiUrl(service.baseUrl),
-    protocol: service.protocol,
-    models,
-    ...typeof service.preferredModelId === "string" && models.some((model) => model.id === service.preferredModelId) ? { preferredModelId: service.preferredModelId } : {}
-  };
-}
-function credentialStorageKey(id, baseUrl) {
-  if (!/^[a-zA-Z0-9-]{1,80}$/.test(id))
-    throw new AppError("API_ID", "\u670D\u52A1 ID \u4E0D\u5408\u6CD5\u3002");
-  return `comfdex.api.v1.${id}.${encodeURIComponent(normalizeApiUrl(baseUrl))}`;
-}
-var ApiDiscoveryAdapter = class {
-  constructor(service, key, allowedOrigins, fetcher = (url, init) => fetch(url, init)) {
-    this.service = service;
-    this.key = key;
-    this.allowedOrigins = allowedOrigins;
-    this.fetcher = fetcher;
-  }
-  get baseUrl() {
-    return normalizeApiUrl(this.service.baseUrl);
-  }
-  async request(path, init = {}, timeoutMs = 12e3, maxResponseChars = 2 * 1024 * 1024) {
-    const service = validateApiService(this.service);
-    if (!this.allowedOrigins.includes(new URL(service.baseUrl).origin))
-      throw new AppError(
-        "API_PERMISSION",
-        "\u6B64\u670D\u52A1\u5730\u5740\u5C1A\u672A\u6388\u6743\uFF0C\u8BF7\u5148\u4FDD\u5B58\u670D\u52A1\u914D\u7F6E\u3002"
-      );
-    if (!this.key.trim() || /[\r\n]/.test(this.key))
-      throw new AppError(
-        "API_CREDENTIAL",
-        "\u8BF7\u5148\u5728\u672C\u673A\u5B89\u5168\u5B58\u50A8\u4E2D\u4FDD\u5B58\u6709\u6548\u7684 Key\u3002"
-      );
-    const controller = typeof AbortController === "undefined" ? void 0 : new AbortController();
-    let timer;
-    try {
-      const operation = async () => {
-        const headers = service.protocol === "google-genai" ? { "x-goog-api-key": this.key } : { Authorization: `Bearer ${this.key}` };
-        const response = await this.fetcher(`${service.baseUrl}${path}`, {
-          ...init,
-          headers: { ...headers, ...init.headers },
-          signal: controller?.signal,
-          redirect: "error"
-        });
-        const body = await response.text();
-        if (body.length > maxResponseChars)
-          throw new AppError(
-            "API_RESPONSE_SIZE",
-            "API \u54CD\u5E94\u8D85\u8FC7\u5927\u5C0F\u9650\u5236\uFF0C\u5DF2\u505C\u6B62\u5904\u7406\u3002"
-          );
-        let providerEvidence;
-        try {
-          providerEvidence = JSON.parse(body);
-        } catch {
-        }
-        if (!response.ok && ![401, 403].includes(response.status)) {
-          const classified = imageServiceError(
-            providerEvidence ?? body,
-            response.status
-          );
-          if (classified) throw classified;
-        }
-        if (!response.ok)
-          throw new AppError(
-            "API_HTTP",
-            response.status === 401 || response.status === 403 ? `${response.status === 401 ? "\u670D\u52A1\u62D2\u7EDD\u4E86\u9274\u6743" : "\u670D\u52A1\u62D2\u7EDD\u4E86\u8BBF\u95EE"}\uFF08HTTP ${response.status}\uFF09\u3002${miniMaxAuthHint(service.baseUrl) || "\u8BF7\u6838\u5BF9\u670D\u52A1\u5730\u5740\u3001Key \u548C\u6743\u9650\u3002"}` : `API \u8BF7\u6C42\u5931\u8D25\uFF08HTTP ${response.status}\uFF09\u3002\u8BF7\u6838\u5BF9\u670D\u52A1\u5730\u5740\u3001\u6A21\u578B\u53CA\u670D\u52A1\u63A5\u53E3\u652F\u6301\u60C5\u51B5\u3002`
-          );
-        let data;
-        try {
-          data = JSON.parse(body);
-        } catch {
-          throw new AppError(
-            "API_RESPONSE",
-            "\u670D\u52A1\u672A\u8FD4\u56DE\u6709\u6548 JSON\uFF0C\u8BF7\u6838\u5BF9 API Base URL\u3002"
-          );
-        }
-        if (data?.error && !(service.protocol === "grsai" && ["failed", "violation"].includes(data.status)) || data?.base_resp?.status_code)
-          throw imageServiceError(data) ?? new AppError(
-            "API_PROVIDER",
-            [1004, 2049].includes(Number(data?.base_resp?.status_code)) ? `\u670D\u52A1\u62D2\u7EDD\u4E86\u9274\u6743\uFF08\u9519\u8BEF\u7801 ${Number(data.base_resp.status_code)}\uFF09\u3002${miniMaxAuthHint(service.baseUrl) || "\u8BF7\u6838\u5BF9\u670D\u52A1\u5730\u5740\u3001Key \u548C\u6743\u9650\u3002"}` : "\u670D\u52A1\u8FD4\u56DE\u6267\u884C\u9519\u8BEF\uFF0C\u8BF7\u6838\u5BF9\u6A21\u578B\u6743\u9650\u3001\u989D\u5EA6\u548C\u8BF7\u6C42\u652F\u6301\u60C5\u51B5\u3002"
-          );
-        return data;
-      };
-      const timeout = new Promise((_, reject) => {
-        timer = setTimeout(() => {
-          reject(
-            new AppError("API_TIMEOUT", "API \u54CD\u5E94\u8D85\u65F6\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002", true)
-          );
-          controller?.abort();
-        }, timeoutMs);
-      });
-      return await Promise.race([operation(), timeout]);
-    } catch (error) {
-      if (error instanceof AppError) throw error;
-      const message = error && typeof error === "object" && "message" in error ? String(error.message) : "";
-      if (/permission denied.*manifest entry not found/i.test(message))
-        throw new AppError(
-          "API_PERMISSION",
-          "\u63D2\u4EF6\u7F51\u7EDC\u6743\u9650\u5C1A\u672A\u751F\u6548\uFF0C\u8BF7\u91CD\u8F7D Comfdex \u540E\u91CD\u65B0\u8BFB\u53D6\u3002"
-        );
-      throw new AppError(
-        "API_NETWORK",
-        "API \u7F51\u7EDC\u8BF7\u6C42\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u670D\u52A1\u5730\u5740\u3001\u7F51\u7EDC\u548C\u63D2\u4EF6\u52A0\u8F7D\u72B6\u6001\u3002",
-        true
-      );
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-  async listModels() {
-    if (this.service.protocol === "grsai")
-      return grsModels.map((model) => ({
-        ...model,
-        capabilities: [...model.capabilities]
-      }));
-    const data = await this.request("/models");
-    const list = Array.isArray(data) ? data : this.service.protocol === "google-genai" ? data?.models : data?.data?.models ?? data?.data ?? data?.models;
-    if (!Array.isArray(list))
-      throw new AppError(
-        "API_MODELS",
-        "\u670D\u52A1\u672A\u8FD4\u56DE\u9884\u671F\u7684\u6A21\u578B\u5217\u8868\uFF0C\u8BF7\u624B\u52A8\u586B\u5199\u6A21\u578B ID\u3002"
-      );
-    const models = list.slice(0, 500).flatMap((item) => {
-      const id = typeof item === "string" ? item : this.service.protocol === "google-genai" ? item?.name?.replace(/^models\//, "") : item?.id;
-      return typeof id === "string" && id.trim() && id.length <= 200 ? [
-        {
-          id: id.trim(),
-          label: typeof item?.displayName === "string" ? item.displayName : typeof item?.display_name === "string" ? item.display_name : id,
-          capabilities: []
-        }
-      ] : [];
-    });
-    return models.filter(
-      (model, index) => models.findIndex((item) => item.id === model.id) === index
-    );
-  }
-  validateImage(request) {
-    validateImageRequest(validateApiService(this.service), request);
-  }
-  async startImage(request) {
-    const service = validateApiService(this.service);
-    validateImageRequest(service, request);
-    if (service.protocol !== "grsai")
-      return generateCompatibleImage(
-        service,
-        request,
-        (path, body, multipart) => this.request(
-          path,
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": multipart?.contentType ?? "application/json"
-            },
-            body: multipart ? multipart.bytes : JSON.stringify(body)
-          },
-          18e4,
-          140 * 1024 * 1024
-        )
-      );
-    const gpt = request.modelId.startsWith("gpt-image-");
-    return this.request(
-      "/api/generate",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: request.modelId,
-          prompt: request.prompt,
-          images: request.images ?? [],
-          replyType: "async",
-          ...request.aspectRatio !== "auto" ? { aspectRatio: request.aspectRatio } : {},
-          ...gpt ? {
-            aspectRatio: request.aspectRatio,
-            quality: /^gpt-image-2\.6-(sunburst|flare)$/.test(
-              request.modelId
-            ) ? "medium" : "auto",
-            outputFormat: /^gpt-image-2\.6-(sunburst|flare)$/.test(
-              request.modelId
-            ) ? "gif" : "png"
-          } : request.imageSize !== "auto" ? { imageSize: request.imageSize } : {}
-        })
-      },
-      45e3
-    );
-  }
-  async imageStatus(id) {
-    if (this.service.protocol !== "grsai" || !/^[a-zA-Z0-9_-]{1,200}$/.test(id))
-      throw new AppError("API_IMAGE_TASK", "\u4E91\u7AEF\u4EFB\u52A1\u6807\u8BC6\u65E0\u6548\u3002");
-    return this.request(`/api/result?id=${encodeURIComponent(id)}`);
-  }
-  async execute(request) {
-    if (request.kind !== "chat")
-      throw new AppError(
-        "API_EXECUTION_PENDING",
-        "\u7EDF\u4E00 API \u56FE\u50CF\u6267\u884C\u5C1A\u672A\u63A5\u5165\uFF0C\u672C\u6B21\u6CA1\u6709\u53D1\u51FA\u8BF7\u6C42\u3002"
-      );
-    const service = validateApiService(this.service);
-    if (!service.models.some(
-      (model2) => model2.id === request.modelId && model2.capabilities.includes("chat")
-    ))
-      throw new AppError("API_MODEL", "\u8BF7\u5148\u4FDD\u5B58\u6A21\u578B\uFF0C\u5E76\u5C06\u6A21\u578B\u80FD\u529B\u8BBE\u4E3A LLM\u3002");
-    if (request.images?.length)
-      throw new AppError(
-        "API_VISION_PENDING",
-        "\u5F53\u524D\u63D0\u793A\u8BCD\u5165\u53E3\u4EC5\u652F\u6301\u6587\u672C\uFF0C\u8BF7\u5148\u79FB\u9664\u56FE\u7247\u3002"
-      );
-    const model = service.models.find((item) => item.id === request.modelId);
-    if (!Array.isArray(request.messages) || !request.messages.length || request.messages.length > 40 || request.messages.some(
-      (message) => !message || !["system", "user", "assistant"].includes(message.role) || typeof message.text !== "string" || !message.text.trim() || message.text.length > (message.role === "system" ? 11e4 : 2e4) || message.images !== void 0 && (!Array.isArray(message.images) || message.images.length > 4 || message.role !== "user" || message.images.some(
-        (image) => typeof image !== "string" || image.length > 25 * 1024 * 1024 || !/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(image)
-      ))
-    ) || request.messages.reduce(
-      (total, message) => total + message.text.length,
-      0
-    ) > 2e5 || !request.messages.some((message) => message.role === "user"))
-      throw new AppError(
-        "API_MESSAGES",
-        "\u8BF7\u8F93\u5165\u6709\u6548\u6587\u672C\uFF0C\u6BCF\u6761\u6700\u591A 20,000 \u5B57\uFF0C\u5BF9\u8BDD\u4E0E SKILL \u603B\u8BA1\u6700\u591A 200,000 \u5B57\u3002"
-      );
-    const imageCount = request.messages.reduce(
-      (n, m) => n + (m.images?.length ?? 0),
-      0
-    );
-    if (imageCount > 12)
-      throw new AppError(
-        "API_IMAGES",
-        "\u672C\u8F6E\u4E0A\u4E0B\u6587\u6700\u591A\u5305\u542B 12 \u5F20\u9644\u56FE\uFF0C\u8BF7\u65B0\u5EFA\u5BF9\u8BDD\u3002"
-      );
-    if (imageCount && (!model.capabilities.includes("vision") || !request.uploadConsent))
-      throw new AppError(
-        "API_VISION",
-        "\u8BF7\u9009\u7528\u5DF2\u6807\u8BB0\u201C\u770B\u56FE\u201D\u80FD\u529B\u7684 LLM\uFF0C\u5E76\u901A\u8FC7\u53D1\u9001\u6309\u94AE\u63D0\u4EA4\u9644\u56FE\u3002"
-      );
-    let path = "/chat/completions";
-    let body = {
-      model: request.modelId,
-      messages: request.messages.map((message) => ({
-        role: message.role,
-        content: message.images?.length ? [
-          { type: "text", text: message.text },
-          ...message.images.map((url) => ({
-            type: "image_url",
-            image_url: { url }
-          }))
-        ] : message.text
-      })),
-      stream: false
-    };
-    if (service.protocol === "google-genai") {
-      path = `/models/${encodeURIComponent(request.modelId.replace(/^models\//, ""))}:generateContent`;
-      const system = request.messages.filter((message) => message.role === "system").map((message) => message.text).join("\n");
-      body = {
-        ...system ? { systemInstruction: { parts: [{ text: system }] } } : {},
-        contents: request.messages.filter((message) => message.role !== "system").map((message) => ({
-          role: message.role === "assistant" ? "model" : "user",
-          parts: [
-            { text: message.text },
-            ...(message.images ?? []).map((url) => ({
-              inlineData: {
-                mimeType: "image/png",
-                data: url.slice("data:image/png;base64,".length)
-              }
-            }))
-          ]
-        }))
-      };
-    }
-    const data = await this.request(
-      path,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body)
-      },
-      9e4
-    );
-    const content = data?.choices?.[0]?.message?.content;
-    const text = service.protocol === "google-genai" ? data?.candidates?.[0]?.content?.parts?.filter(
-      (part) => !part.thought && typeof part.text === "string"
-    ).map((part) => part.text).join("") : typeof content === "string" ? content : Array.isArray(content) ? content.filter((part) => typeof part?.text === "string").map((part) => part.text).join("") : void 0;
-    if (typeof text !== "string" || !text.trim())
-      throw new AppError(
-        "API_CHAT_RESPONSE",
-        "\u670D\u52A1\u6CA1\u6709\u8FD4\u56DE\u6587\u672C\u3002\u8BF7\u6838\u5BF9\u6A21\u578B\u6216\u670D\u52A1\u54CD\u5E94\u683C\u5F0F\u3002"
-      );
-    if (text.length > 2e4)
-      throw new AppError(
-        "API_CHAT_SIZE",
-        "\u6A21\u578B\u8F93\u51FA\u8D85\u8FC7 20,000 \u5B57\uFF0C\u8BF7\u7F29\u77ED\u8981\u6C42\u540E\u91CD\u8BD5\u3002"
-      );
-    return { kind: "text", text };
-  }
-};
 
 // node_modules/fflate/esm/browser.js
 var u8 = Uint8Array;
@@ -2437,6 +2259,15 @@ var dopt = function(dat, opt, pre, post, st) {
   }
   return dflt(dat, opt.level == null ? 6 : opt.level, opt.mem == null ? st.l ? Math.ceil(Math.max(8, Math.min(13, Math.log(dat.length))) * 1.5) : 20 : 12 + opt.mem, pre, post, st);
 };
+var b2 = function(d, b) {
+  return d[b] | d[b + 1] << 8;
+};
+var b4 = function(d, b) {
+  return (d[b] | d[b + 1] << 8 | d[b + 2] << 16 | d[b + 3] << 24) >>> 0;
+};
+var b8 = function(d, b) {
+  return b4(d, b) + b4(d, b + 4) * 4294967296;
+};
 var wbytes = function(d, b, v) {
   for (; v; ++b)
     d[b] = v, v >>>= 8;
@@ -2458,6 +2289,9 @@ var zls = function(d, dict) {
     err(6, "invalid zlib data: " + (d[1] & 32 ? "need" : "unexpected") + " dictionary");
   return (d[1] >> 3 & 4) + 2;
 };
+function inflateSync(data, opts) {
+  return inflt(data, { i: 2 }, opts && opts.out, opts && opts.dictionary);
+}
 function zlibSync(data, opts) {
   if (!opts)
     opts = {};
@@ -2477,6 +2311,59 @@ try {
   tds = 1;
 } catch (e) {
 }
+var dutf8 = function(d) {
+  for (var r = "", i = 0; ; ) {
+    var c = d[i++];
+    var eb = (c > 127) + (c > 223) + (c > 239);
+    if (i + eb > d.length)
+      return { s: r, r: slc(d, i - 1) };
+    if (!eb)
+      r += String.fromCharCode(c);
+    else if (eb == 3) {
+      c = ((c & 15) << 18 | (d[i++] & 63) << 12 | (d[i++] & 63) << 6 | d[i++] & 63) - 65536, r += String.fromCharCode(55296 | c >> 10, 56320 | c & 1023);
+    } else if (eb & 1)
+      r += String.fromCharCode((c & 31) << 6 | d[i++] & 63);
+    else
+      r += String.fromCharCode((c & 15) << 12 | (d[i++] & 63) << 6 | d[i++] & 63);
+  }
+};
+var DecodeUTF8 = /* @__PURE__ */ (function() {
+  function DecodeUTF82(cb) {
+    this.ondata = cb;
+    if (tds)
+      this.t = new TextDecoder();
+    else
+      this.p = et;
+  }
+  DecodeUTF82.prototype.push = function(chunk2, final) {
+    if (!this.ondata)
+      err(5);
+    final = !!final;
+    if (this.t) {
+      this.ondata(this.t.decode(chunk2, { stream: true }), final);
+      if (final) {
+        if (this.t.decode().length)
+          err(8);
+        this.t = null;
+      }
+      return;
+    }
+    if (!this.p)
+      err(4);
+    var dat = new u8(this.p.length + chunk2.length);
+    dat.set(this.p);
+    dat.set(chunk2, this.p.length);
+    var _a2 = dutf8(dat), s = _a2.s, r = _a2.r;
+    if (final) {
+      if (r.length)
+        err(8);
+      this.p = null;
+    } else
+      this.p = r;
+    this.ondata(s, final);
+  };
+  return DecodeUTF82;
+})();
 function strToU8(str, latin1) {
   if (latin1) {
     var ar_1 = new u8(str.length);
@@ -2510,6 +2397,710 @@ function strToU8(str, latin1) {
   }
   return slc(ar, 0, ai);
 }
+function strFromU8(dat, latin1) {
+  if (latin1) {
+    var r = "";
+    for (var i = 0; i < dat.length; i += 16384)
+      r += String.fromCharCode.apply(null, dat.subarray(i, i + 16384));
+    return r;
+  } else if (td) {
+    return td.decode(dat);
+  } else {
+    var _a2 = dutf8(dat), s = _a2.s, r = _a2.r;
+    if (r.length)
+      err(8);
+    return s;
+  }
+}
+var slzh = function(d, b) {
+  return b + 30 + b2(d, b + 26) + b2(d, b + 28);
+};
+var zh = function(d, b, z) {
+  var fnl = b2(d, b + 28), fn = strFromU8(d.subarray(b + 46, b + 46 + fnl), !(b2(d, b + 8) & 2048)), es = b + 46 + fnl, bs = b4(d, b + 20);
+  var _a2 = z && bs == 4294967295 ? z64e(d, es) : [bs, b4(d, b + 24), b4(d, b + 42)], sc = _a2[0], su = _a2[1], off = _a2[2];
+  return [b2(d, b + 10), sc, su, fn, es + b2(d, b + 30) + b2(d, b + 32), off];
+};
+var z64e = function(d, b) {
+  for (; b2(d, b) != 1; b += 4 + b2(d, b + 2))
+    ;
+  return [b8(d, b + 12), b8(d, b + 4), b8(d, b + 20)];
+};
+function unzipSync(data, opts) {
+  var files = {};
+  var e = data.length - 22;
+  for (; b4(data, e) != 101010256; --e) {
+    if (!e || data.length - e > 65558)
+      err(13);
+  }
+  ;
+  var c = b2(data, e + 8);
+  if (!c)
+    return {};
+  var o = b4(data, e + 16);
+  var z = o == 4294967295 || c == 65535;
+  if (z) {
+    var ze = b4(data, e - 12);
+    z = b4(data, ze) == 101075792;
+    if (z) {
+      c = b4(data, ze + 32);
+      o = b4(data, ze + 48);
+    }
+  }
+  var fltr = opts && opts.filter;
+  for (var i = 0; i < c; ++i) {
+    var _a2 = zh(data, o, z), c_2 = _a2[0], sc = _a2[1], su = _a2[2], fn = _a2[3], no = _a2[4], off = _a2[5], b = slzh(data, off);
+    o = no;
+    if (!fltr || fltr({
+      name: fn,
+      size: sc,
+      originalSize: su,
+      compression: c_2
+    })) {
+      if (!c_2)
+        files[fn] = slc(data, b, b + sc);
+      else if (c_2 == 8)
+        files[fn] = inflateSync(data.subarray(b, b + sc), { out: new u8(su) });
+      else
+        err(14, "unknown compression type " + c_2);
+    }
+  }
+  return files;
+}
+
+// ../src/services/chat-stream.ts
+async function readChatStream(response, google, onProgress, maxChars, signal) {
+  let buffer = "";
+  let data = [];
+  let text = "";
+  let received = 0;
+  let frames = 0;
+  let done = false;
+  let thinking = false;
+  let jsonBody;
+  function event(final) {
+    const payload = data.join("\n");
+    if (!payload.trim()) {
+      data = [];
+      return;
+    }
+    if (payload.trim() === "[DONE]") {
+      data = [];
+      done = true;
+      return;
+    }
+    let value;
+    try {
+      value = JSON.parse(payload);
+    } catch {
+      if (!final) return;
+      throw new AppError("API_CHAT_STREAM", "\u6A21\u578B\u8FD4\u56DE\u7684\u6D41\u5F0F\u6570\u636E\u683C\u5F0F\u6709\u8BEF\u3002");
+    }
+    data = [];
+    frames++;
+    if (value?.error || value?.base_resp?.status_code)
+      throw imageServiceError(value) ?? new AppError("API_PROVIDER", "\u6A21\u578B\u670D\u52A1\u5728\u56DE\u590D\u9014\u4E2D\u8FD4\u56DE\u4E86\u9519\u8BEF\u3002");
+    const choice = value?.choices?.[0];
+    const candidate = value?.candidates?.[0];
+    const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+    const delta = choice?.delta ?? choice?.message;
+    const content = google ? parts.filter((part) => !part?.thought) : delta?.content;
+    const answer = typeof content === "string" ? content : Array.isArray(content) ? content.filter((part) => typeof part?.text === "string").map((part) => part.text).join("") : "";
+    if (answer) {
+      if (text.length + answer.length > 2e4)
+        throw new AppError(
+          "API_CHAT_SIZE",
+          "\u6A21\u578B\u8F93\u51FA\u8D85\u8FC7 20,000 \u5B57\uFF0C\u8BF7\u7F29\u77ED\u8981\u6C42\u540E\u91CD\u8BD5\u3002"
+        );
+      text += answer;
+      onProgress({ phase: "answer", delta: answer });
+    } else if (delta?.reasoning_content || delta?.reasoning || parts.some((part) => part?.thought && part.text)) {
+      thinking = true;
+      onProgress({ phase: "thinking" });
+    }
+    done = Boolean(
+      google ? candidate?.finishReason : choice?.finish_reason || choice?.message && answer
+    );
+  }
+  function feed(chunk2, final = false) {
+    received += chunk2.length;
+    if (received > maxChars)
+      throw new AppError(
+        "API_RESPONSE_SIZE",
+        "API \u54CD\u5E94\u8D85\u8FC7\u5927\u5C0F\u9650\u5236\uFF0C\u5DF2\u505C\u6B62\u5904\u7406\u3002"
+      );
+    const input = buffer + chunk2;
+    if (jsonBody !== void 0 || !frames && !data.length && input.trimStart().startsWith("{")) {
+      jsonBody = (jsonBody ?? buffer) + chunk2;
+      buffer = "";
+      if (final) {
+        data.push(jsonBody);
+        event(true);
+      }
+      return;
+    }
+    const lines = input.split(/\r\n|\n|\r(?!$)/);
+    buffer = lines.pop() ?? "";
+    if (final) lines.push(buffer.replace(/\r$/, ""), "");
+    for (const line of lines) {
+      if (done) break;
+      if (!line) event(true);
+      else if (line.startsWith("data:")) {
+        data.push(line.slice(5).replace(/^ /, ""));
+        event(false);
+      }
+    }
+  }
+  let reader;
+  try {
+    reader = response.body?.getReader?.();
+  } catch {
+  }
+  if (!reader) {
+    feed(await response.text(), true);
+  } else {
+    const readerRef = reader;
+    const decoder = new DecodeUTF8((chunk2) => feed(chunk2));
+    const stopReading = () => {
+      try {
+        void Promise.resolve(readerRef.cancel()).catch(() => {
+        });
+      } catch {
+      }
+    };
+    let exhausted = false;
+    signal?.addEventListener("abort", stopReading, { once: true });
+    try {
+      while (!done && !signal?.aborted) {
+        const part = await reader.read();
+        if (part.done) {
+          exhausted = true;
+          decoder.push(new Uint8Array(), true);
+          feed("", true);
+          break;
+        }
+        const value = part.value;
+        if (typeof value === "string") feed(value);
+        else if (ArrayBuffer.isView(value))
+          decoder.push(
+            new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+          );
+        else if (value instanceof ArrayBuffer)
+          decoder.push(new Uint8Array(value));
+      }
+    } finally {
+      signal?.removeEventListener("abort", stopReading);
+      if (!exhausted) stopReading();
+      reader.releaseLock?.();
+    }
+    if (!received && !signal?.aborted) {
+      const buffered = await response.text().catch(() => "");
+      if (buffered) feed(buffered, true);
+    }
+  }
+  if (signal?.aborted) throw new AppError("CHAT_STOPPED", "\u5DF2\u505C\u6B62\u56DE\u590D\u3002");
+  if (!text.trim())
+    throw new AppError(
+      "API_CHAT_EMPTY_STREAM",
+      !received ? "\u670D\u52A1\u7ED3\u675F\u4E86\u8FDE\u63A5\uFF0C\u63D2\u4EF6\u6CA1\u6709\u6536\u5230\u6D41\u5F0F\u6570\u636E\u3002" : thinking ? "\u670D\u52A1\u5728\u63A8\u7406\u540E\u7ED3\u675F\u4E86\u8FDE\u63A5\uFF0C\u672A\u8FD4\u56DE\u53EF\u663E\u793A\u7684\u6B63\u6587\u3002" : "\u670D\u52A1\u7ED3\u675F\u4E86\u6D41\u5F0F\u56DE\u590D\uFF0C\u672A\u8FD4\u56DE\u53EF\u8BC6\u522B\u7684\u6B63\u6587\u3002",
+      true
+    );
+  if (!done)
+    throw new AppError("API_CHAT_STREAM", "\u6A21\u578B\u670D\u52A1\u63D0\u524D\u7ED3\u675F\u4E86\u6D41\u5F0F\u56DE\u590D\u3002", true);
+  return text;
+}
+
+// ../src/services/deepseek.ts
+var DEEPSEEK_BASE_URL = "https://api.deepseek.com";
+function isDeepSeekEndpoint(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && url.hostname === "api.deepseek.com" && !url.port && !url.username && !url.password && !url.search && !url.hash && ["", "/", "/v1", "/v1/"].includes(url.pathname);
+  } catch {
+    return false;
+  }
+}
+function defaultDeepSeekService() {
+  return {
+    id: "deepseek-default",
+    name: "DeepSeek",
+    baseUrl: DEEPSEEK_BASE_URL,
+    protocol: "openai-compatible",
+    models: []
+  };
+}
+
+// ../src/services/chat-thinking.ts
+var guidance = {
+  off: "\u672C\u6B21\u76F4\u63A5\u7ED9\u51FA\u53EF\u7528\u7684\u7B54\u6848\uFF0C\u5C3D\u91CF\u51CF\u5C11\u5185\u90E8\u5206\u6790\u3002",
+  low: "\u672C\u6B21\u505A\u7B80\u77ED\u7684\u5FC5\u8981\u68C0\u67E5\uFF0C\u4F18\u5148\u7ED9\u51FA\u53EF\u76F4\u63A5\u4F7F\u7528\u7684\u7B54\u6848\u3002",
+  high: "\u672C\u6B21\u8BA4\u771F\u68C0\u67E5\u7EA6\u675F\u3001\u4E0A\u4E0B\u6587\u548C\u53C2\u8003\u7D20\u6750\uFF0C\u786E\u8BA4\u7B54\u6848\u5B8C\u6574\u4E14\u4E00\u81F4\u540E\u518D\u56DE\u590D\u3002",
+  xhigh: "\u672C\u6B21\u5145\u5206\u5206\u6790\u5E76\u9010\u9879\u6838\u5BF9\u7EA6\u675F\u3001\u4E0A\u4E0B\u6587\u548C\u53C2\u8003\u7D20\u6750\uFF0C\u590D\u6838\u7B54\u6848\u540E\u518D\u56DE\u590D\u3002"
+};
+function chatThinkingOptions(service, modelId, level) {
+  const model = modelId.toLowerCase().replace(/^models\//, "");
+  const host = new URL(service.baseUrl).hostname;
+  if (service.protocol === "openai-compatible") {
+    if (["token-plan.maas.qianwenaiapi.com", "maas.qianwenaiapi.com"].includes(
+      host
+    ) && /^qwen4(?:\.0)?-max(?:-preview)?$/.test(model))
+      return {
+        parameters: level === "off" ? { enable_thinking: false } : { reasoning_effort: level }
+      };
+    if (isDeepSeekEndpoint(service.baseUrl) && /^(deepseek-v4-pro|deepseek-flash)$/.test(model))
+      return {
+        parameters: {
+          reasoning_effort: level === "off" ? "none" : level === "xhigh" ? "max" : level
+        }
+      };
+    if (host === "api.openai.com" && /^gpt-5\.(2|4)(-\d{4}-\d{2}-\d{2})?$/.test(model))
+      return {
+        parameters: { reasoning_effort: level === "off" ? "none" : level }
+      };
+  }
+  if (service.protocol === "google-genai" && host === "generativelanguage.googleapis.com") {
+    if (/^gemini-3(?:-pro-preview|-flash-preview|\.1-pro-preview|\.1-flash-lite)$/.test(
+      model
+    )) {
+      const thinkingLevel = level === "off" ? model.includes("flash") ? "MINIMAL" : "LOW" : level === "low" ? "LOW" : "HIGH";
+      return {
+        parameters: { generationConfig: { thinkingConfig: { thinkingLevel } } },
+        ...level === "off" || level === "xhigh" ? { guidance: guidance[level], approximate: true } : {}
+      };
+    }
+    if (/^gemini-2\.5-(pro|flash|flash-lite)$/.test(model)) {
+      const pro = model === "gemini-2.5-pro";
+      const thinkingBudget = level === "off" ? pro ? 128 : 0 : level === "low" ? 512 : level === "high" ? 8192 : pro ? 32768 : 24576;
+      return {
+        parameters: {
+          generationConfig: { thinkingConfig: { thinkingBudget } }
+        },
+        ...pro && level === "off" ? { guidance: guidance[level], approximate: true } : {}
+      };
+    }
+  }
+  return { guidance: guidance[level] };
+}
+
+// ../src/services/api-center.ts
+function normalizeApiUrl(value) {
+  let url;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    throw new AppError("API_URL", "\u8BF7\u8F93\u5165\u5B8C\u6574\u7684 HTTPS API Base URL\u3002");
+  }
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || /%2f|%5c|\\/i.test(url.pathname))
+    throw new AppError(
+      "API_URL",
+      "API \u5730\u5740\u5FC5\u987B\u4F7F\u7528 HTTPS\uFF0C\u4E0D\u5305\u542B Key\u3001\u5BC6\u7801\u3001\u67E5\u8BE2\u6216\u7247\u6BB5\u3002"
+    );
+  return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+}
+function validateApiService(value) {
+  const service = value;
+  if (!service || !/^[a-zA-Z0-9-]{1,80}$/.test(service.id) || typeof service.name !== "string" || !service.name.trim() || !["openai-compatible", "google-genai", "grsai"].includes(
+    service.protocol
+  ) || !Array.isArray(service.models) || service.models.length > 500)
+    throw new AppError(
+      "API_CONFIG",
+      "\u670D\u52A1\u914D\u7F6E\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u68C0\u67E5\u540D\u79F0\u3001\u534F\u8BAE\u548C\u6A21\u578B\u5217\u8868\u3002"
+    );
+  const models = service.models.map((model) => {
+    if (!model || typeof model.id !== "string" || !model.id.trim() || model.id.length > 200 || typeof model.label !== "string" || !Array.isArray(model.capabilities) || model.capabilities.some(
+      (c) => !["chat", "vision", "image-generate", "image-edit"].includes(c)
+    ))
+      throw new AppError("API_MODEL", "\u6A21\u578B\u914D\u7F6E\u4E0D\u5408\u6CD5\uFF0C\u8BF7\u6838\u5BF9\u6A21\u578B ID \u548C\u80FD\u529B\u3002");
+    return {
+      id: model.id.trim(),
+      label: model.label.trim() || model.id.trim(),
+      capabilities: [...new Set(model.capabilities)]
+    };
+  });
+  return {
+    id: service.id,
+    name: service.name.trim().slice(0, 80),
+    baseUrl: normalizeApiUrl(service.baseUrl),
+    protocol: service.protocol,
+    models,
+    ...typeof service.preferredModelId === "string" && models.some((model) => model.id === service.preferredModelId) ? { preferredModelId: service.preferredModelId } : {}
+  };
+}
+function credentialStorageKey(id, baseUrl) {
+  if (!/^[a-zA-Z0-9-]{1,80}$/.test(id))
+    throw new AppError("API_ID", "\u670D\u52A1 ID \u4E0D\u5408\u6CD5\u3002");
+  return `comfdex.api.v1.${id}.${encodeURIComponent(normalizeApiUrl(baseUrl))}`;
+}
+var ApiDiscoveryAdapter = class {
+  constructor(service, key, allowedOrigins, fetcher = (url, init) => fetch(url, init)) {
+    this.service = service;
+    this.key = key;
+    this.allowedOrigins = allowedOrigins;
+    this.fetcher = fetcher;
+  }
+  get baseUrl() {
+    return normalizeApiUrl(this.service.baseUrl);
+  }
+  async request(path, init = {}, timeoutMs = 12e3, maxResponseChars = 2 * 1024 * 1024, onProgress, signal) {
+    if (signal?.aborted) throw new AppError("CHAT_STOPPED", "\u5DF2\u505C\u6B62\u56DE\u590D\u3002");
+    const service = validateApiService(this.service);
+    if (!this.allowedOrigins.includes(new URL(service.baseUrl).origin))
+      throw new AppError(
+        "API_PERMISSION",
+        "\u6B64\u670D\u52A1\u5730\u5740\u5C1A\u672A\u6388\u6743\uFF0C\u8BF7\u5148\u4FDD\u5B58\u670D\u52A1\u914D\u7F6E\u3002"
+      );
+    if (!this.key.trim() || /[\r\n]/.test(this.key))
+      throw new AppError(
+        "API_CREDENTIAL",
+        "\u8BF7\u5148\u5728\u672C\u673A\u5B89\u5168\u5B58\u50A8\u4E2D\u4FDD\u5B58\u6709\u6548\u7684 Key\u3002"
+      );
+    const controller = typeof AbortController === "undefined" ? void 0 : new AbortController();
+    let timer;
+    let deadline;
+    let ended = false;
+    let reportedThinking = false;
+    let resetIdle;
+    let stop;
+    try {
+      const operation = async () => {
+        const headers = service.protocol === "google-genai" ? { "x-goog-api-key": this.key } : { Authorization: `Bearer ${this.key}` };
+        const response = await this.fetcher(`${service.baseUrl}${path}`, {
+          ...init,
+          headers: { ...headers, ...init.headers },
+          signal: controller?.signal,
+          redirect: "error"
+        });
+        if (onProgress && response.ok && response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
+          const streamedText = await readChatStream(
+            response,
+            service.protocol === "google-genai",
+            (progress) => {
+              if (ended) return;
+              resetIdle?.();
+              if (progress.phase === "thinking") {
+                if (reportedThinking) return;
+                reportedThinking = true;
+              }
+              onProgress(progress);
+            },
+            maxResponseChars,
+            controller?.signal ?? signal
+          );
+          return { streamedText };
+        }
+        const body = await response.text();
+        if (body.length > maxResponseChars)
+          throw new AppError(
+            "API_RESPONSE_SIZE",
+            "API \u54CD\u5E94\u8D85\u8FC7\u5927\u5C0F\u9650\u5236\uFF0C\u5DF2\u505C\u6B62\u5904\u7406\u3002"
+          );
+        let providerEvidence;
+        try {
+          providerEvidence = JSON.parse(body);
+        } catch {
+        }
+        if (!response.ok && ![401, 403].includes(response.status)) {
+          const classified = imageServiceError(
+            providerEvidence ?? body,
+            response.status
+          );
+          if (onProgress && classified?.code === "API_TIMEOUT")
+            throw new AppError(
+              "API_PROVIDER_TIMEOUT",
+              "\u6A21\u578B\u670D\u52A1\u6216\u4E2D\u8F6C\u7F51\u5173\u62A5\u544A\u8D85\u65F6\uFF0C\u8BF7\u68C0\u67E5\u670D\u52A1\u72B6\u6001\u540E\u91CD\u8BD5\u3002",
+              true
+            );
+          if (classified) throw classified;
+        }
+        if (!response.ok)
+          throw new AppError(
+            "API_HTTP",
+            response.status === 401 || response.status === 403 ? `${response.status === 401 ? "\u670D\u52A1\u62D2\u7EDD\u4E86\u9274\u6743" : "\u670D\u52A1\u62D2\u7EDD\u4E86\u8BBF\u95EE"}\uFF08HTTP ${response.status}\uFF09\u3002${miniMaxAuthHint(service.baseUrl) || "\u8BF7\u6838\u5BF9\u670D\u52A1\u5730\u5740\u3001Key \u548C\u6743\u9650\u3002"}` : `API \u8BF7\u6C42\u5931\u8D25\uFF08HTTP ${response.status}\uFF09\u3002\u8BF7\u6838\u5BF9\u670D\u52A1\u5730\u5740\u3001\u6A21\u578B\u53CA\u670D\u52A1\u63A5\u53E3\u652F\u6301\u60C5\u51B5\u3002`
+          );
+        let data;
+        try {
+          data = JSON.parse(body);
+        } catch {
+          throw new AppError(
+            "API_RESPONSE",
+            "\u670D\u52A1\u672A\u8FD4\u56DE\u6709\u6548 JSON\uFF0C\u8BF7\u6838\u5BF9 API Base URL\u3002"
+          );
+        }
+        if (data?.error && !(service.protocol === "grsai" && ["failed", "violation"].includes(data.status)) || data?.base_resp?.status_code)
+          throw imageServiceError(data) ?? new AppError(
+            "API_PROVIDER",
+            [1004, 2049].includes(Number(data?.base_resp?.status_code)) ? `\u670D\u52A1\u62D2\u7EDD\u4E86\u9274\u6743\uFF08\u9519\u8BEF\u7801 ${Number(data.base_resp.status_code)}\uFF09\u3002${miniMaxAuthHint(service.baseUrl) || "\u8BF7\u6838\u5BF9\u670D\u52A1\u5730\u5740\u3001Key \u548C\u6743\u9650\u3002"}` : "\u670D\u52A1\u8FD4\u56DE\u6267\u884C\u9519\u8BEF\uFF0C\u8BF7\u6838\u5BF9\u6A21\u578B\u6743\u9650\u3001\u989D\u5EA6\u548C\u8BF7\u6C42\u652F\u6301\u60C5\u51B5\u3002"
+          );
+        return data;
+      };
+      const timeout = new Promise((_, reject) => {
+        const expire = (message) => {
+          ended = true;
+          reject(new AppError("API_TIMEOUT", message, true));
+          controller?.abort();
+        };
+        timer = setTimeout(() => {
+          expire(
+            onProgress ? "\u7B49\u5F85\u6A21\u578B\u9996\u6BB5\u54CD\u5E94\u8D85\u8FC7 180 \u79D2\uFF0C\u8BF7\u68C0\u67E5\u670D\u52A1\u72B6\u6001\u540E\u91CD\u8BD5\u3002" : "API \u54CD\u5E94\u8D85\u65F6\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002"
+          );
+        }, timeoutMs);
+        if (onProgress) {
+          resetIdle = () => {
+            clearTimeout(timer);
+            timer = setTimeout(
+              () => expire("\u6A21\u578B\u8FDE\u7EED 90 \u79D2\u6CA1\u6709\u7EE7\u7EED\u54CD\u5E94\uFF0C\u672C\u6B21\u56DE\u590D\u5DF2\u7ED3\u675F\u3002"),
+              9e4
+            );
+          };
+          deadline = setTimeout(
+            () => expire("\u6A21\u578B\u56DE\u590D\u8D85\u8FC7 10 \u5206\u949F\uFF0C\u672C\u6B21\u8BF7\u6C42\u5DF2\u7ED3\u675F\u3002"),
+            6e5
+          );
+        }
+      });
+      const stopped = signal && new Promise((_, reject) => {
+        stop = () => {
+          ended = true;
+          reject(new AppError("CHAT_STOPPED", "\u5DF2\u505C\u6B62\u56DE\u590D\u3002"));
+          controller?.abort();
+        };
+        signal.addEventListener("abort", stop, { once: true });
+      });
+      return await Promise.race(
+        stopped ? [operation(), timeout, stopped] : [operation(), timeout]
+      );
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      const message = error && typeof error === "object" && "message" in error ? String(error.message) : "";
+      if (/permission denied.*manifest entry not found/i.test(message))
+        throw new AppError(
+          "API_PERMISSION",
+          "\u63D2\u4EF6\u7F51\u7EDC\u6743\u9650\u5C1A\u672A\u751F\u6548\uFF0C\u8BF7\u91CD\u8F7D Comfdex \u540E\u91CD\u65B0\u8BFB\u53D6\u3002"
+        );
+      throw new AppError(
+        "API_NETWORK",
+        "API \u7F51\u7EDC\u8BF7\u6C42\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u670D\u52A1\u5730\u5740\u3001\u7F51\u7EDC\u548C\u63D2\u4EF6\u52A0\u8F7D\u72B6\u6001\u3002",
+        true
+      );
+    } finally {
+      if (stop) signal?.removeEventListener("abort", stop);
+      clearTimeout(timer);
+      clearTimeout(deadline);
+    }
+  }
+  async listModels() {
+    if (this.service.protocol === "grsai")
+      return grsModels.map((model) => ({
+        ...model,
+        capabilities: [...model.capabilities]
+      }));
+    const data = await this.request("/models");
+    const list = Array.isArray(data) ? data : this.service.protocol === "google-genai" ? data?.models : data?.data?.models ?? data?.data ?? data?.models;
+    if (!Array.isArray(list))
+      throw new AppError(
+        "API_MODELS",
+        "\u670D\u52A1\u672A\u8FD4\u56DE\u9884\u671F\u7684\u6A21\u578B\u5217\u8868\uFF0C\u8BF7\u624B\u52A8\u586B\u5199\u6A21\u578B ID\u3002"
+      );
+    const models = list.slice(0, 500).flatMap((item) => {
+      const id = typeof item === "string" ? item : this.service.protocol === "google-genai" ? item?.name?.replace(/^models\//, "") : item?.id;
+      return typeof id === "string" && id.trim() && id.length <= 200 ? [
+        {
+          id: id.trim(),
+          label: typeof item?.displayName === "string" ? item.displayName : typeof item?.display_name === "string" ? item.display_name : id,
+          capabilities: []
+        }
+      ] : [];
+    });
+    return models.filter(
+      (model, index) => models.findIndex((item) => item.id === model.id) === index
+    );
+  }
+  validateImage(request) {
+    validateImageRequest(validateApiService(this.service), request);
+  }
+  async startImage(request) {
+    const service = validateApiService(this.service);
+    validateImageRequest(service, request);
+    if (service.protocol !== "grsai")
+      return generateCompatibleImage(
+        service,
+        request,
+        (path, body, multipart) => this.request(
+          path,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": multipart?.contentType ?? "application/json"
+            },
+            body: multipart ? multipart.bytes : JSON.stringify(body)
+          },
+          18e4,
+          140 * 1024 * 1024
+        )
+      );
+    const gpt = request.modelId.startsWith("gpt-image-");
+    return this.request(
+      "/api/generate",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: request.modelId,
+          prompt: request.prompt,
+          images: request.images ?? [],
+          replyType: "async",
+          ...request.aspectRatio !== "auto" ? { aspectRatio: request.aspectRatio } : {},
+          ...gpt ? {
+            aspectRatio: request.aspectRatio,
+            quality: /^gpt-image-2\.6-(sunburst|flare)$/.test(
+              request.modelId
+            ) ? "medium" : "auto",
+            outputFormat: /^gpt-image-2\.6-(sunburst|flare)$/.test(
+              request.modelId
+            ) ? "gif" : "png"
+          } : request.imageSize !== "auto" ? { imageSize: request.imageSize } : {}
+        })
+      },
+      45e3
+    );
+  }
+  async imageStatus(id) {
+    if (this.service.protocol !== "grsai" || !/^[a-zA-Z0-9_-]{1,200}$/.test(id))
+      throw new AppError("API_IMAGE_TASK", "\u4E91\u7AEF\u4EFB\u52A1\u6807\u8BC6\u65E0\u6548\u3002");
+    return this.request(`/api/result?id=${encodeURIComponent(id)}`);
+  }
+  async execute(request, onProgress, signal) {
+    if (request.kind !== "chat")
+      throw new AppError(
+        "API_EXECUTION_PENDING",
+        "\u7EDF\u4E00 API \u56FE\u50CF\u6267\u884C\u5C1A\u672A\u63A5\u5165\uFF0C\u672C\u6B21\u6CA1\u6709\u53D1\u51FA\u8BF7\u6C42\u3002"
+      );
+    const service = validateApiService(this.service);
+    if (!service.models.some(
+      (model2) => model2.id === request.modelId && model2.capabilities.includes("chat")
+    ))
+      throw new AppError("API_MODEL", "\u8BF7\u5148\u4FDD\u5B58\u6A21\u578B\uFF0C\u5E76\u5C06\u6A21\u578B\u80FD\u529B\u8BBE\u4E3A LLM\u3002");
+    if (request.images?.length)
+      throw new AppError(
+        "API_VISION_PENDING",
+        "\u5F53\u524D\u63D0\u793A\u8BCD\u5165\u53E3\u4EC5\u652F\u6301\u6587\u672C\uFF0C\u8BF7\u5148\u79FB\u9664\u56FE\u7247\u3002"
+      );
+    const model = service.models.find((item) => item.id === request.modelId);
+    if (!Array.isArray(request.messages) || !request.messages.length || request.messages.length > 40 || request.messages.some(
+      (message) => !message || !["system", "user", "assistant"].includes(message.role) || typeof message.text !== "string" || !message.text.trim() || message.text.length > (message.role === "system" ? 11e4 : 2e4) || message.images !== void 0 && (!Array.isArray(message.images) || message.images.length > 4 || message.role !== "user" || message.images.some(
+        (image) => typeof image !== "string" || image.length > 25 * 1024 * 1024 || !/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(image)
+      ))
+    ) || request.messages.reduce(
+      (total, message) => total + message.text.length,
+      0
+    ) > 2e5 || !request.messages.some((message) => message.role === "user"))
+      throw new AppError(
+        "API_MESSAGES",
+        "\u8BF7\u8F93\u5165\u6709\u6548\u6587\u672C\uFF0C\u6BCF\u6761\u6700\u591A 20,000 \u5B57\uFF0C\u5BF9\u8BDD\u4E0E SKILL \u603B\u8BA1\u6700\u591A 200,000 \u5B57\u3002"
+      );
+    const imageCount = request.messages.reduce(
+      (n, m) => n + (m.images?.length ?? 0),
+      0
+    );
+    if (imageCount > 12)
+      throw new AppError(
+        "API_IMAGES",
+        "\u672C\u8F6E\u4E0A\u4E0B\u6587\u6700\u591A\u5305\u542B 12 \u5F20\u9644\u56FE\uFF0C\u8BF7\u65B0\u5EFA\u5BF9\u8BDD\u3002"
+      );
+    if (imageCount && (!model.capabilities.includes("vision") || !request.uploadConsent))
+      throw new AppError(
+        "API_VISION",
+        "\u8BF7\u9009\u7528\u5DF2\u6807\u8BB0\u201C\u770B\u56FE\u201D\u80FD\u529B\u7684 LLM\uFF0C\u5E76\u901A\u8FC7\u53D1\u9001\u6309\u94AE\u63D0\u4EA4\u9644\u56FE\u3002"
+      );
+    let path = "/chat/completions";
+    const thinkingLevel = request.thinkingLevel ?? DEFAULT_CHAT_THINKING_LEVEL;
+    if (!isChatThinkingLevel(thinkingLevel))
+      throw new AppError("API_THINKING", "\u8BF7\u9009\u62E9\u6709\u6548\u7684\u601D\u8003\u5F3A\u5EA6\u3002");
+    const thinking = chatThinkingOptions(
+      service,
+      request.modelId,
+      thinkingLevel
+    );
+    let messages = request.messages;
+    if (request.thinkingLevel !== void 0 && thinking.guidance) {
+      const systemIndex = messages.findIndex(
+        (message) => message.role === "system"
+      );
+      if (systemIndex < 0 && messages.length < 40) {
+        messages = [{ role: "system", text: thinking.guidance }, ...messages];
+      } else {
+        const index = systemIndex >= 0 ? systemIndex : messages.findIndex((message) => message.role === "user");
+        messages = messages.map(
+          (message, i) => i === index ? { ...message, text: message.text + "\n\n" + thinking.guidance } : message
+        );
+      }
+    }
+    let body = {
+      model: request.modelId,
+      messages: messages.map((message) => ({
+        role: message.role,
+        content: message.images?.length ? [
+          { type: "text", text: message.text },
+          ...message.images.map((url) => ({
+            type: "image_url",
+            image_url: { url }
+          }))
+        ] : message.text
+      })),
+      stream: Boolean(onProgress),
+      ...thinking.parameters
+    };
+    if (service.protocol === "google-genai") {
+      path = `/models/${encodeURIComponent(request.modelId.replace(/^models\//, ""))}:${onProgress ? "streamGenerateContent?alt=sse" : "generateContent"}`;
+      const system = messages.filter((message) => message.role === "system").map((message) => message.text).join("\n");
+      body = {
+        ...system ? { systemInstruction: { parts: [{ text: system }] } } : {},
+        contents: messages.filter((message) => message.role !== "system").map((message) => ({
+          role: message.role === "assistant" ? "model" : "user",
+          parts: [
+            { text: message.text },
+            ...(message.images ?? []).map((url) => ({
+              inlineData: {
+                mimeType: "image/png",
+                data: url.slice("data:image/png;base64,".length)
+              }
+            }))
+          ]
+        })),
+        ...thinking.parameters
+      };
+    }
+    const data = await this.request(
+      path,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...onProgress ? { Accept: "text/event-stream" } : {}
+        },
+        body: JSON.stringify(body)
+      },
+      onProgress || thinking.parameters || request.thinkingLevel !== void 0 ? 18e4 : 9e4,
+      void 0,
+      onProgress,
+      signal
+    );
+    const content = data?.choices?.[0]?.message?.content;
+    const text = typeof data?.streamedText === "string" ? data.streamedText : service.protocol === "google-genai" ? data?.candidates?.[0]?.content?.parts?.filter(
+      (part) => !part.thought && typeof part.text === "string"
+    ).map((part) => part.text).join("") : typeof content === "string" ? content : Array.isArray(content) ? content.filter((part) => typeof part?.text === "string").map((part) => part.text).join("") : void 0;
+    if (typeof text !== "string" || !text.trim())
+      throw new AppError(
+        "API_CHAT_RESPONSE",
+        "\u670D\u52A1\u6CA1\u6709\u8FD4\u56DE\u6587\u672C\u3002\u8BF7\u6838\u5BF9\u6A21\u578B\u6216\u670D\u52A1\u54CD\u5E94\u683C\u5F0F\u3002"
+      );
+    if (text.length > 2e4)
+      throw new AppError(
+        "API_CHAT_SIZE",
+        "\u6A21\u578B\u8F93\u51FA\u8D85\u8FC7 20,000 \u5B57\uFF0C\u8BF7\u7F29\u77ED\u8981\u6C42\u540E\u91CD\u8BD5\u3002"
+      );
+    return { kind: "text", text };
+  }
+};
 
 // ../src/core/workflows.ts
 var MAX_WORKFLOW_BYTES = 2 * 1024 * 1024;
@@ -2644,141 +3235,6 @@ function validateWorkflow(workflow, catalog, validationOptions) {
   };
 }
 
-// ../src/services/deepseek.ts
-var DEEPSEEK_BASE_URL = "https://api.deepseek.com";
-function defaultDeepSeekService() {
-  return {
-    id: "deepseek-default",
-    name: "DeepSeek",
-    baseUrl: DEEPSEEK_BASE_URL,
-    protocol: "openai-compatible",
-    models: []
-  };
-}
-
-// ../src/core/prompt-chat.ts
-var chatImageName = /^comfdex-chat-[0-9a-f-]{36}\.png$/i;
-var CHAT_CACHE_FILE = "comfdex-chat-v1.json";
-var MAX_SKILL_BYTES = 512 * 1024;
-function parsePromptSkill(raw, filename2 = "SKILL.md", id = createUuid()) {
-  raw = raw.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").trim();
-  if (!raw || raw.length > 1e5)
-    throw new AppError(
-      "SKILL_CONTENT",
-      "SKILL \u5185\u5BB9\u4E0D\u80FD\u4E3A\u7A7A\uFF0C\u4E14\u6700\u591A 100,000 \u5B57\u3002"
-    );
-  let content = raw, name = "", description = "";
-  if (/\.json$/i.test(filename2)) {
-    let value;
-    try {
-      value = JSON.parse(raw);
-    } catch {
-      throw new AppError("SKILL_JSON", "\u6A21\u677F JSON \u683C\u5F0F\u6709\u8BEF\u3002");
-    }
-    content = value.content ?? value.text ?? value.prompt;
-    if (typeof content !== "string" || !content.trim())
-      throw new AppError(
-        "SKILL_JSON",
-        "\u6A21\u677F JSON \u9700\u8981\u5305\u542B content\u3001text \u6216 prompt \u6587\u672C\u3002"
-      );
-    name = typeof value.name === "string" ? value.name : "";
-    description = typeof value.description === "string" ? value.description : "";
-  } else {
-    const front = raw.match(/^---\s*\n([\s\S]*?)\n---\s*(?:\n|$)/);
-    if (front) {
-      const field = (key) => (front[1].match(new RegExp(`^${key}:\\s*(.+)$`, "m"))?.[1] ?? "").replace(/^["']|["']$/g, "").trim();
-      name = field("name");
-      description = field("description");
-      content = raw.slice(front[0].length).trim();
-    }
-    name = content.match(/^#\s+(.+)$/m)?.[1]?.trim() || name;
-  }
-  if (!content.trim()) throw new AppError("SKILL_CONTENT", "SKILL \u7F3A\u5C11\u6B63\u6587\u3002");
-  return {
-    id,
-    name: (name || filename2.split(/[\\/]/).pop()?.replace(/\.(md|txt|json)$/i, "") || "\u81EA\u5B9A\u4E49 SKILL").slice(0, 80),
-    description: description.slice(0, 500),
-    content: content.trim(),
-    raw
-  };
-}
-function restorePromptSkills(value) {
-  if (!Array.isArray(value)) return [];
-  return value.slice(0, 100).flatMap((item) => {
-    if (!item || typeof item.id !== "string" || typeof item.name !== "string" || typeof item.content !== "string")
-      return [];
-    try {
-      const skill = parsePromptSkill(
-        item.content,
-        "SKILL.md",
-        item.id.slice(0, 100)
-      );
-      return [
-        {
-          ...skill,
-          name: item.name.slice(0, 80),
-          description: String(item.description ?? "").slice(0, 500),
-          raw: typeof item.raw === "string" && item.raw.length <= 1e5 ? item.raw : item.content
-        }
-      ];
-    } catch {
-      return [];
-    }
-  });
-}
-function emptyChatCache(cacheId = createUuid()) {
-  return { schemaVersion: 1, cacheId, activeId: "", conversations: [] };
-}
-function validateChatCache(value) {
-  const data = value;
-  const fail = () => {
-    throw new AppError("CHAT_DATA", "\u5BF9\u8BDD\u7F13\u5B58\u683C\u5F0F\u6216\u5927\u5C0F\u4E0D\u6B63\u786E\uFF0C\u539F\u6587\u4EF6\u672A\u8986\u76D6\u3002");
-  };
-  const text = (v, limit) => typeof v === "string" && v.length <= limit;
-  const images = (v) => Array.isArray(v) && v.length <= 4 && v.every(
-    (i) => i && chatImageName.test(i.name) && text(i.label, 160) && Number.isSafeInteger(i.width) && i.width > 0 && i.width <= 2048 && Number.isSafeInteger(i.height) && i.height > 0 && i.height <= 2048
-  );
-  if (!data || data.schemaVersion !== 1 || !text(data.cacheId, 100) || !text(data.activeId, 100) || !Array.isArray(data.conversations) || data.conversations.length > 100)
-    return fail();
-  const ids = /* @__PURE__ */ new Set();
-  for (const c of data.conversations) {
-    if (!c || !text(c.id, 100) || !c.id || ids.has(c.id) || !text(c.title, 100) || !text(c.modelKey, 400) || !text(c.skillId, 100) || !text(c.draft, 2e4) || !Number.isFinite(c.updatedAt) || !images(c.images) || !Array.isArray(c.messages) || c.messages.length > 300)
-      return fail();
-    ids.add(c.id);
-    if (c.messages.some(
-      (m) => !m || !text(m.id, 100) || !["user", "assistant"].includes(m.role) || !text(m.text, 2e4) || !images(m.images)
-    ))
-      return fail();
-  }
-  if (JSON.stringify(data).length > 8 * 1024 * 1024) return fail();
-  const copyImage = (i) => ({
-    name: i.name,
-    label: i.label,
-    width: i.width,
-    height: i.height
-  });
-  return {
-    schemaVersion: 1,
-    cacheId: data.cacheId,
-    activeId: ids.has(data.activeId) ? data.activeId : data.conversations[0]?.id ?? "",
-    conversations: data.conversations.map((c) => ({
-      id: c.id,
-      title: c.title,
-      modelKey: c.modelKey,
-      skillId: c.skillId,
-      draft: c.draft,
-      images: c.images.map(copyImage),
-      updatedAt: c.updatedAt,
-      messages: c.messages.map((m) => ({
-        id: m.id,
-        role: m.role,
-        text: m.text,
-        images: m.images.map(copyImage)
-      }))
-    }))
-  };
-}
-
 // ../src/core/natural-color.ts
 var DEFAULT_NATURAL_COLOR_SETTINGS = {
   mode: "precisionCurves",
@@ -2844,6 +3300,19 @@ var defaultState = () => ({
   apiServices: [defaultDeepSeekService(), defaultGrsService()],
   basicWorkflows: {}
 });
+function patchState(state, change) {
+  if (!change || typeof change !== "object" || Array.isArray(change))
+    throw new AppError("STORAGE_WRITE", "\u914D\u7F6E\u66F4\u65B0\u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
+  return restoreState({
+    schemaVersion: state.schemaVersion,
+    config: { ...state.config, ...change.config },
+    presets: change.presets ?? state.presets,
+    favorites: change.favorites ?? state.favorites,
+    promptSkills: change.promptSkills ?? state.promptSkills,
+    apiServices: change.apiServices ?? state.apiServices,
+    basicWorkflows: change.basicWorkflows ?? state.basicWorkflows
+  });
+}
 function normalizeComfyUrl(value) {
   let url;
   try {
@@ -4951,34 +5420,51 @@ function readWorkflowDescriptor(value, workflow, sdppp2) {
   if (explicit && value.schemaVersion !== 1)
     throw new AppError(
       "WORKFLOW_PROFILE",
-      "Comfdex \u58F0\u660E\u7248\u672C\u4E0D\u53D7\u652F\u6301\uFF0C\u8BF7\u68C0\u67E5\u5DE5\u4F5C\u6D41\u58F0\u660E\u3002"
+      `Comfdex \u58F0\u660E\u7684 schemaVersion \u4E3A ${String(value.schemaVersion)}\uFF0C\u5F53\u524D\u652F\u6301\u7248\u672C 1\u3002`
     );
-  let controls = value?.controls ?? declaredWorkflowControls(workflow);
+  const declarations = [
+    {
+      path: "controls",
+      list: explicit ? value.controls === void 0 ? [] : value.controls : value?.controls ?? declaredWorkflowControls(workflow)
+    }
+  ];
   if (explicit) {
-    const declarations = [value.controls === void 0 ? [] : value.controls];
     if (value.profiles !== void 0) {
       if (!Array.isArray(value.profiles))
         throw new AppError(
           "WORKFLOW_PROFILE",
-          "\u5DE5\u4F5C\u6D41\u7684\u6A21\u578B\u5206\u652F\u58F0\u660E\u683C\u5F0F\u4E0D\u6B63\u786E\u3002"
+          "\u6A21\u578B\u5206\u652F\u58F0\u660E profiles \u5FC5\u987B\u662F\u6570\u7EC4\u3002"
         );
       declarations.push(
-        ...value.profiles.map((profile) => profile?.controls)
+        ...value.profiles.map((profile, index) => ({
+          path: `profiles[${index}].controls${typeof profile?.id === "string" ? `\uFF08\u5206\u652F ${profile.id}\uFF09` : ""}`,
+          list: profile?.controls
+        }))
       );
     }
-    if (declarations.some((list) => !Array.isArray(list)))
-      throw new AppError("WORKFLOW_PROFILE", "\u524D\u53F0\u8282\u70B9\u58F0\u660E\u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
-    controls = declarations.flat();
   }
-  if (!Array.isArray(controls))
-    throw new AppError("WORKFLOW_PROFILE", "\u524D\u53F0\u8282\u70B9\u58F0\u660E\u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
-  for (const control of controls) {
-    if (!control || typeof control.label !== "string" || control.hint !== void 0 && typeof control.hint !== "string" || control.options && (!Array.isArray(control.options) || control.options.some((option) => typeof option !== "string")) || !workflow[control.nodeId] || !["string", "number", "boolean"].includes(
-      typeof workflow[control.nodeId].inputs[control.field]
-    ))
-      throw new AppError("WORKFLOW_PROFILE", "\u524D\u53F0\u8282\u70B9\u58F0\u660E\u5F15\u7528\u4E86\u65E0\u6548\u53C2\u6570\u3002");
-    if (control.when && (!workflow[control.when.nodeId] || !(control.when.field in workflow[control.when.nodeId].inputs)))
-      throw new AppError("WORKFLOW_PROFILE", "\u524D\u53F0\u8282\u70B9\u7684\u663E\u793A\u6761\u4EF6\u5F15\u7528\u65E0\u6548\u3002");
+  let controls = [];
+  for (const { path, list } of declarations) {
+    if (!Array.isArray(list))
+      throw new AppError("WORKFLOW_PROFILE", `\u63A7\u4EF6\u58F0\u660E ${path} \u5FC5\u987B\u662F\u6570\u7EC4\u3002`);
+    for (const [index, control] of list.entries()) {
+      const location = `${path} \u7B2C ${index + 1} \u9879`;
+      if (!control || typeof control.label !== "string" || control.hint !== void 0 && typeof control.hint !== "string" || control.options && (!Array.isArray(control.options) || control.options.some(
+        (option) => typeof option !== "string"
+      )) || !["string", "number", "boolean"].includes(
+        typeof workflow[control.nodeId]?.inputs?.[control.field]
+      ))
+        throw new AppError(
+          "WORKFLOW_PROFILE",
+          `${location} \u7684\u63A7\u4EF6\u65E0\u6548\uFF08${describeControlTarget(control)}\uFF09\u3002`
+        );
+      if (control.when && (!workflow[control.when.nodeId]?.inputs || !(control.when.field in workflow[control.when.nodeId].inputs)))
+        throw new AppError(
+          "WORKFLOW_PROFILE",
+          `${location} \u7684\u663E\u793A\u6761\u4EF6 when \u5F15\u7528\u65E0\u6548\uFF08${describeControlTarget(control.when)}\uFF09\u3002`
+        );
+      controls.push(control);
+    }
   }
   if (explicit) {
     const unique = /* @__PURE__ */ new Map();
@@ -4991,23 +5477,42 @@ function readWorkflowDescriptor(value, workflow, sdppp2) {
   if (value.schemaVersion !== 1 || !Array.isArray(value.profiles))
     throw new AppError("WORKFLOW_PROFILE", "\u5DE5\u4F5C\u6D41\u7684\u6A21\u578B\u5206\u652F\u58F0\u660E\u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
   const ids = /* @__PURE__ */ new Set();
-  for (const profile of value.profiles) {
+  for (const [index, profile] of value.profiles.entries()) {
+    const location = `profiles[${index}]${typeof profile?.id === "string" ? `\uFF08\u5206\u652F ${profile.id}\uFF09` : ""}`;
     if (!profile || typeof profile.id !== "string" || ids.has(profile.id) || typeof profile.model !== "string" || typeof profile.mode !== "string" || !Array.isArray(profile.selectors) || !Array.isArray(profile.controls))
-      throw new AppError("WORKFLOW_PROFILE", "\u5DE5\u4F5C\u6D41\u7684\u6A21\u578B\u5206\u652F\u58F0\u660E\u4E0D\u5B8C\u6574\u3002");
+      throw new AppError(
+        "WORKFLOW_PROFILE",
+        `${location} \u7F3A\u5C11\u6709\u6548\u7684 ID\u3001\u6A21\u578B\u3001\u6A21\u5F0F\u3001\u9009\u62E9\u5668\u6216\u63A7\u4EF6\uFF0C\u6216\u5206\u652F ID \u91CD\u590D\u3002`
+      );
     ids.add(profile.id);
     for (const field of [...profile.selectors, ...profile.controls]) {
-      if (!workflow[field.nodeId] || !(field.field in workflow[field.nodeId].inputs))
-        throw new AppError("WORKFLOW_PROFILE", "\u6A21\u578B\u5206\u652F\u5F15\u7528\u4E86\u4E0D\u5B58\u5728\u7684\u53C2\u6570\u3002");
+      if (!field || !workflow[field.nodeId]?.inputs || !(field.field in workflow[field.nodeId].inputs))
+        throw new AppError(
+          "WORKFLOW_PROFILE",
+          `${location} \u5F15\u7528\u4E86\u4E0D\u5B58\u5728\u7684\u53C2\u6570\uFF08${describeControlTarget(field)}\uFF09\u3002`
+        );
     }
-    if (profile.selectors.some((selector) => typeof selector.value !== "boolean"))
-      throw new AppError("WORKFLOW_PROFILE", "\u6A21\u578B\u5206\u652F\u9009\u62E9\u5668\u9700\u8981\u5E03\u5C14\u503C\u3002");
+    const invalidSelector = profile.selectors.find(
+      (selector) => typeof selector.value !== "boolean"
+    );
+    if (invalidSelector)
+      throw new AppError(
+        "WORKFLOW_PROFILE",
+        `${location} \u7684\u9009\u62E9\u5668\u9700\u8981\u5E03\u5C14\u503C\uFF08${describeControlTarget(invalidSelector)}\uFF09\u3002`
+      );
     for (const control of profile.controls) {
       if (typeof control.label !== "string" || !["string", "number", "boolean"].includes(
         typeof workflow[control.nodeId].inputs[control.field]
       ) || control.options && (!Array.isArray(control.options) || control.options.some((option) => typeof option !== "string")))
-        throw new AppError("WORKFLOW_PROFILE", "\u6A21\u578B\u5206\u652F\u63A7\u4EF6\u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
-      if (control.when && (!workflow[control.when.nodeId] || !(control.when.field in workflow[control.when.nodeId].inputs)))
-        throw new AppError("WORKFLOW_PROFILE", "\u6A21\u578B\u5206\u652F\u7684\u663E\u793A\u6761\u4EF6\u5F15\u7528\u65E0\u6548\u3002");
+        throw new AppError(
+          "WORKFLOW_PROFILE",
+          `${location} \u7684\u63A7\u4EF6\u683C\u5F0F\u4E0D\u6B63\u786E\uFF08${describeControlTarget(control)}\uFF09\u3002`
+        );
+      if (control.when && (!workflow[control.when.nodeId]?.inputs || !(control.when.field in workflow[control.when.nodeId].inputs)))
+        throw new AppError(
+          "WORKFLOW_PROFILE",
+          `${location} \u7684\u663E\u793A\u6761\u4EF6 when \u5F15\u7528\u65E0\u6548\uFF08${describeControlTarget(control.when)}\uFF09\u3002`
+        );
     }
   }
   const declared = new Set(
@@ -5024,6 +5529,11 @@ function readWorkflowDescriptor(value, workflow, sdppp2) {
     sdppp: sdppp2,
     controls
   };
+}
+function describeControlTarget(value) {
+  const nodeId = typeof value?.nodeId === "string" ? value.nodeId : "\u672A\u586B\u5199";
+  const field = typeof value?.field === "string" ? value.field : "\u672A\u586B\u5199";
+  return `\u8282\u70B9 ${nodeId}\uFF0C\u5B57\u6BB5 ${field}`;
 }
 function parseWorkflowDocument(text, catalog) {
   const value = parseWorkflowJson(text);
@@ -7149,7 +7659,7 @@ var ChatCache = class {
               };
               const scale = Math.min(
                 1,
-                1536 / Math.max(region.width, region.height)
+                CHAT_IMAGE_SIDE / Math.max(region.width, region.height)
               );
               const result = await photoshop2.imaging.getPixels({
                 documentID: snapshot.id,
@@ -7212,6 +7722,46 @@ var ChatCache = class {
       } catch (error) {
         throw failure ?? error;
       }
+    });
+  }
+  importImage(value) {
+    return this.exclusive(async () => {
+      if (value?.cacheId !== this.cacheId)
+        throw new AppError("CHAT_CLEARED", "\u5BF9\u8BDD\u7F13\u5B58\u5DF2\u66F4\u6539\uFF0C\u8BF7\u91CD\u65B0\u62D6\u5165\u56FE\u7247\u3002");
+      const prefix = "data:image/png;base64,";
+      if (typeof value.label !== "string" || !value.label.trim() || typeof value.dataUrl !== "string" || !value.dataUrl.startsWith(prefix))
+        throw new AppError("CHAT_IMAGE", "\u672A\u6536\u5230\u6709\u6548\u7684\u5BF9\u8BDD\u56FE\u7247\u3002");
+      let bytes;
+      let width;
+      let height;
+      try {
+        bytes = decodeBase64(
+          value.dataUrl.slice(prefix.length),
+          12 * 1024 * 1024
+        );
+        if (bytes.length < 33) throw new Error();
+        const header = new DataView(
+          bytes.buffer,
+          bytes.byteOffset,
+          bytes.byteLength
+        );
+        if (header.getUint32(16) > CHAT_IMAGE_SIDE || header.getUint32(20) > CHAT_IMAGE_SIDE)
+          throw new Error();
+        ({ width, height } = decodePng(bytes));
+      } catch {
+        throw new AppError(
+          "CHAT_IMAGE",
+          "\u62D6\u5165\u7684\u56FE\u7247\u683C\u5F0F\u6216\u5C3A\u5BF8\u4E0D\u6B63\u786E\uFF0C\u8BF7\u91CD\u65B0\u5BFC\u5165\u3002"
+        );
+      }
+      const name = `comfdex-chat-${createUuid()}.png`;
+      await this.cache.write(bytes, name);
+      return {
+        name,
+        width,
+        height,
+        label: value.label.trim().slice(0, 160)
+      };
     });
   }
 };
@@ -7487,9 +8037,51 @@ function parseApiServiceImport(text) {
   return { service, ...key !== void 0 ? { key: key.trim() } : {} };
 }
 
+// ../src/core/skill-import.ts
+var maxBytes = 4 * 1024 * 1024;
+var maxSkills = 100;
+async function readSkillFiles(files) {
+  if (files.length > maxSkills) throw new Error("\u4E00\u6B21\u6700\u591A\u5BFC\u5165 100 \u4E2A\u6587\u4EF6\u3002");
+  const skills = [];
+  let bytes = 0;
+  let count = 0;
+  function reserve(size) {
+    bytes += size;
+    count++;
+    if (count > maxSkills || bytes > maxBytes)
+      throw new Error("\u4E00\u6B21\u6700\u591A\u5BFC\u5165 100 \u4E2A SKILL\uFF0C\u6B63\u6587\u603B\u5927\u5C0F\u6700\u591A 4 MB\u3002");
+  }
+  for (const file of files) {
+    if (/\.zip$/i.test(file.name)) {
+      if (file.size > maxBytes) throw new Error(`${file.name} \u8D85\u8FC7 4 MB\u3002`);
+      const archive = unzipSync(await file.readBytes(), {
+        filter: (entry) => {
+          if (!/(?:^|\/)SKILL\.md$/i.test(entry.name)) return false;
+          if (entry.originalSize > MAX_SKILL_BYTES)
+            throw new Error(`${entry.name} \u8D85\u8FC7 512 KB\u3002`);
+          reserve(entry.originalSize);
+          return true;
+        }
+      });
+      for (const [name, content] of Object.entries(archive))
+        skills.push(parsePromptSkill(strFromU8(content), name));
+    } else if (/\.(md|txt|json)$/i.test(file.name)) {
+      if (file.size > MAX_SKILL_BYTES)
+        throw new Error(`${file.name} \u8D85\u8FC7 512 KB\u3002`);
+      reserve(file.size);
+      skills.push(parsePromptSkill(await file.readText(), file.name));
+    }
+  }
+  if (!skills.length)
+    throw new Error(
+      "\u672A\u627E\u5230 SKILL\u3002\u53EF\u5BFC\u5165 Markdown\u3001\u6587\u672C\u3001\u6A21\u677F JSON\uFF0C\u6216\u542B SKILL.md \u7684\u6587\u4EF6\u5939\uFF0FZIP\u3002"
+    );
+  return skills;
+}
+
 // ../src/release.json
 var release_default = {
-  version: "0.0.29",
+  version: "0.0.34",
   repository: "Fu256-fx/Comfdex"
 };
 
@@ -7775,6 +8367,31 @@ var imageCache = new ImageCache(storage);
 var chatCache = new ChatCache(imageCache, storage);
 var referenceImages = new ReferenceImages(imageCache, storage);
 var chatActive = 0;
+function chatRequestStop() {
+  let stopped = false;
+  const callbacks = /* @__PURE__ */ new Set();
+  const signal = {
+    get aborted() {
+      return stopped;
+    },
+    addEventListener(_, callback) {
+      callbacks.add(callback);
+    },
+    removeEventListener(_, callback) {
+      callbacks.delete(callback);
+    }
+  };
+  return {
+    signal,
+    abort() {
+      if (stopped) return;
+      stopped = true;
+      for (const callback of callbacks) callback();
+      callbacks.clear();
+    }
+  };
+}
+var chatRequests = /* @__PURE__ */ new Map();
 var cacheChanging = false;
 var jobs = new BasicJobs(photoshop, sessionId, imageCache, colorWriteOptions);
 var cloudJobs = new CloudJobs(photoshop, imageCache, apiAdapter);
@@ -7833,6 +8450,7 @@ var allowed = /* @__PURE__ */ new Set([
   "job.interrupt",
   "state.load",
   "state.save",
+  "state.patch",
   "update.check",
   "update.open",
   "update.install",
@@ -7855,6 +8473,7 @@ var allowed = /* @__PURE__ */ new Set([
   "chat.load",
   "chat.save",
   "chat.capture",
+  "chat.importImage",
   "chat.image",
   "skill.pick",
   "workflow.pick",
@@ -7878,7 +8497,7 @@ function inspect() {
     document: document2 ? inspectDocument(document2, sessionId) : null
   };
 }
-async function loadState() {
+async function readState() {
   const folder = await storage.localFileSystem.getDataFolder();
   const entries = await folder.getEntries();
   const file = entries.find((entry) => entry.name === filename);
@@ -7893,12 +8512,25 @@ async function loadState() {
     );
   }
 }
+function loadState() {
+  return queueStateWrite(readState);
+}
 async function colorWriteOptions() {
   const { config } = await loadState();
   return {
     naturalColor: config.naturalColor !== false,
     naturalColorSettings: config.naturalColorSettings
   };
+}
+function queueStateWrite(operation) {
+  const write = writeChain.then(operation);
+  writeChain = write.then(
+    () => {
+    },
+    () => {
+    }
+  );
+  return write;
 }
 async function saveState(payload) {
   if (storageLocked)
@@ -7916,7 +8548,7 @@ async function saveState(payload) {
         throw new AppError("WORKFLOW_UI_FORMAT", "SDPPP \u9884\u8BBE\u7F3A\u5C11\u5B8C\u6574\u753B\u5E03\u3002");
     } else parseWorkflow(JSON.stringify(preset.workflow));
   }
-  const write = writeChain.then(async () => {
+  {
     const folder = await storage.localFileSystem.getDataFolder();
     const entries = await folder.getEntries();
     const previous = entries.find((entry) => entry.name === filename);
@@ -7950,10 +8582,16 @@ async function saveState(payload) {
     }
     const file = await folder.createFile(filename, { overwrite: true });
     await file.write(JSON.stringify(state));
-  });
-  writeChain = write.catch(() => {
-  });
-  await write;
+  }
+}
+function saveApiService(payload) {
+  return queueStateWrite(
+    () => configureApi(payload, {
+      load: readState,
+      save: saveState,
+      secureStorage: storage.secureStorage
+    })
+  );
 }
 async function apiAdapter(id) {
   const state = await loadState();
@@ -7979,7 +8617,7 @@ async function apiAdapter(id) {
 function active(job) {
   return !!job && !["completed", "failed", "cancelled"].includes(job.status);
 }
-async function dispatch(op, payload) {
+async function dispatch(op, payload, progress, signal) {
   switch (op) {
     case "sdppp.inspect":
       return sdppp.inspect();
@@ -8115,13 +8753,20 @@ async function dispatch(op, payload) {
     case "state.load":
       return loadState();
     case "state.save":
-      await saveState(payload);
+      await queueStateWrite(() => saveState(payload));
       return { saved: true };
+    case "state.patch":
+      return queueStateWrite(async () => {
+        const state = patchState(await readState(), payload);
+        await saveState(state);
+        return state;
+      });
     case "chat.load":
       return chatCache.load();
     case "chat.save":
       return chatCache.save(payload);
     case "chat.capture":
+    case "chat.importImage":
       if (cacheChanging)
         throw new AppError(
           "CACHE_BUSY",
@@ -8129,34 +8774,48 @@ async function dispatch(op, payload) {
         );
       chatActive++;
       try {
-        return await chatCache.capture(photoshop, sessionId);
+        return op === "chat.capture" ? await chatCache.capture(photoshop, sessionId) : await chatCache.importImage(payload);
       } finally {
         chatActive--;
       }
     case "chat.image":
       return { dataUrl: await chatCache.image(payload?.name) };
     case "skill.pick": {
-      const selection = await storage.localFileSystem.getFileForOpening({
-        types: ["md", "txt", "json"],
+      const folderMode = payload?.folder === true;
+      const selection = folderMode ? await storage.localFileSystem.getFolder() : await storage.localFileSystem.getFileForOpening({
+        types: ["md", "txt", "json", "zip"],
         allowMultiple: true
       });
       if (!selection) return [];
-      const files = Array.isArray(selection) ? selection : [selection];
-      if (files.length > 100)
-        throw new AppError("SKILL_LIMIT", "\u4E00\u6B21\u6700\u591A\u5BFC\u5165 100 \u4E2A SKILL\u3002");
-      const results = [];
-      let totalBytes = 0;
-      for (const file of files) {
-        const size = (await file.getMetadata()).size;
-        totalBytes += size;
-        if (size > MAX_SKILL_BYTES || totalBytes > 4 * 1024 * 1024)
-          throw new AppError(
-            "SKILL_SIZE",
-            "\u5355\u4E2A SKILL \u6587\u4EF6\u6700\u591A 512 KB\uFF0C\u4E00\u6B21\u6700\u591A 4 MB\u3002"
-          );
-        results.push({ name: file.name, text: await file.read() });
+      const files = [];
+      async function collect(folder, depth) {
+        if (depth > 8)
+          throw new AppError("SKILL_DEPTH", "SKILL \u6587\u4EF6\u5939\u5C42\u7EA7\u8FC7\u6DF1\u3002");
+        for (const entry of await folder.getEntries()) {
+          if (entry.isFolder) await collect(entry, depth + 1);
+          if (entry.isFile && /^SKILL\.md$/i.test(entry.name)) {
+            files.push(entry);
+            if (files.length > 100)
+              throw new AppError("SKILL_LIMIT", "\u4E00\u6B21\u6700\u591A\u5BFC\u5165 100 \u4E2A SKILL\u3002");
+          }
+        }
       }
-      return results;
+      if (folderMode) await collect(selection, 0);
+      else files.push(...Array.isArray(selection) ? selection : [selection]);
+      if (files.length > 100)
+        throw new AppError("SKILL_LIMIT", "\u4E00\u6B21\u6700\u591A\u5BFC\u5165 100 \u4E2A\u6587\u4EF6\u3002");
+      return readSkillFiles(
+        await Promise.all(
+          files.map(async (file) => ({
+            name: file.name,
+            size: (await file.getMetadata()).size,
+            readText: () => file.read(),
+            readBytes: async () => new Uint8Array(
+              await file.read({ format: storage.formats.binary })
+            )
+          }))
+        )
+      );
     }
     case "cache.status":
       return imageCache.status();
@@ -8216,11 +8875,7 @@ async function dispatch(op, payload) {
       return { name: file.name, text };
     }
     case "api.configure":
-      return configureApi(payload, {
-        load: loadState,
-        save: saveState,
-        secureStorage: storage.secureStorage
-      });
+      return saveApiService(payload);
     case "api.import": {
       const file = await storage.localFileSystem.getFileForOpening({
         types: ["json"],
@@ -8229,61 +8884,60 @@ async function dispatch(op, payload) {
       if (!file) return null;
       if ((await file.getMetadata()).size > 1024 * 1024)
         throw new AppError("API_IMPORT", "\u670D\u52A1\u914D\u7F6E\u6587\u4EF6\u6700\u591A 1 MB\u3002");
-      return configureApi(parseApiServiceImport(await file.read()), {
-        load: loadState,
-        save: saveState,
-        secureStorage: storage.secureStorage
-      });
+      return saveApiService(parseApiServiceImport(await file.read()));
     }
-    case "api.minimax.switch": {
-      if (!["cn", "global"].includes(payload?.region))
-        throw new AppError("API_REGION", "\u8BF7\u9009\u62E9 MiniMax \u56FD\u5185\u7AD9\u6216\u56FD\u9645\u7AD9\u3002");
-      const state = await loadState();
-      const service = state.apiServices.find((item) => item.id === payload?.id);
-      if (!service || service.protocol !== "openai-compatible" || !miniMaxRegion(service.baseUrl))
-        throw new AppError(
-          "API_REGION",
-          "\u6B64\u64CD\u4F5C\u4EC5\u652F\u6301\u5DF2\u4FDD\u5B58\u7684 MiniMax \u5B98\u65B9 OpenAI \u517C\u5BB9\u63A5\u53E3\u3002"
+    case "api.minimax.switch":
+      return queueStateWrite(async () => {
+        if (!["cn", "global"].includes(payload?.region))
+          throw new AppError("API_REGION", "\u8BF7\u9009\u62E9 MiniMax \u56FD\u5185\u7AD9\u6216\u56FD\u9645\u7AD9\u3002");
+        const state = await readState();
+        const service = state.apiServices.find(
+          (item) => item.id === payload?.id
         );
-      const updated = { ...service, baseUrl: miniMaxBaseUrl(payload.region) };
-      const oldKey = credentialStorageKey(service.id, service.baseUrl);
-      const newKey = credentialStorageKey(service.id, updated.baseUrl);
-      let secret, previousTarget;
-      try {
-        secret = await storage.secureStorage.getItem(oldKey);
-      } catch {
-      }
-      if (oldKey !== newKey) {
+        if (!service || service.protocol !== "openai-compatible" || !miniMaxRegion(service.baseUrl))
+          throw new AppError(
+            "API_REGION",
+            "\u6B64\u64CD\u4F5C\u4EC5\u652F\u6301\u5DF2\u4FDD\u5B58\u7684 MiniMax \u5B98\u65B9 OpenAI \u517C\u5BB9\u63A5\u53E3\u3002"
+          );
+        const updated = { ...service, baseUrl: miniMaxBaseUrl(payload.region) };
+        const oldKey = credentialStorageKey(service.id, service.baseUrl);
+        const newKey = credentialStorageKey(service.id, updated.baseUrl);
+        let secret, previousTarget;
         try {
-          previousTarget = await storage.secureStorage.getItem(newKey);
+          secret = await storage.secureStorage.getItem(oldKey);
         } catch {
         }
-      }
-      try {
-        if (secret !== void 0 && oldKey !== newKey)
-          await storage.secureStorage.setItem(newKey, secret);
-        await saveState({
-          ...state,
-          apiServices: state.apiServices.map(
-            (item) => item.id === service.id ? updated : item
-          )
-        });
-      } catch (error) {
         if (oldKey !== newKey) {
-          if (secret !== void 0)
-            await storage.secureStorage.setItem(oldKey, secret);
-          if (previousTarget !== void 0)
-            await storage.secureStorage.setItem(newKey, previousTarget);
-          else if (secret !== void 0)
-            await storage.secureStorage.removeItem(newKey);
+          try {
+            previousTarget = await storage.secureStorage.getItem(newKey);
+          } catch {
+          }
         }
-        throw error;
-      }
-      return {
-        service: updated,
-        hasKey: secret !== void 0 || previousTarget !== void 0
-      };
-    }
+        try {
+          if (secret !== void 0 && oldKey !== newKey)
+            await storage.secureStorage.setItem(newKey, secret);
+          await saveState({
+            ...state,
+            apiServices: state.apiServices.map(
+              (item) => item.id === service.id ? updated : item
+            )
+          });
+        } catch (error) {
+          if (oldKey !== newKey) {
+            if (secret !== void 0)
+              await storage.secureStorage.setItem(oldKey, secret);
+            if (previousTarget !== void 0)
+              await storage.secureStorage.setItem(newKey, previousTarget);
+            else if (secret !== void 0)
+              await storage.secureStorage.removeItem(newKey);
+          }
+          throw error;
+        }
+        return {
+          service: updated,
+          hasKey: secret !== void 0 || previousTarget !== void 0
+        };
+      });
     case "api.key.status": {
       const service = (await loadState()).apiServices.find(
         (item) => item.id === payload?.id
@@ -8351,29 +9005,35 @@ async function dispatch(op, payload) {
       if (op === "api.chat") chatActive++;
       try {
         const adapter = await apiAdapter(payload?.id);
+        if (signal?.aborted) throw new AppError("CHAT_STOPPED", "\u5DF2\u505C\u6B62\u56DE\u590D\u3002");
         const started = Date.now();
         try {
-          const result = op === "api.models" ? { models: await adapter.listModels() } : await adapter.execute({
-            kind: "chat",
-            modelId: payload?.modelId,
-            messages: await Promise.all(
-              (Array.isArray(payload?.messages) ? payload.messages : []).map(async (message) => ({
-                role: message?.role,
-                text: message?.text,
-                ...message?.images !== void 0 ? {
-                  images: await Promise.all(
-                    (Array.isArray(message.images) && message.images.length <= 4 ? message.images : (() => {
-                      throw new AppError(
-                        "CHAT_IMAGE",
-                        "\u6BCF\u6761\u6D88\u606F\u6700\u591A\u52A0\u5165 4 \u5F20\u9644\u56FE\u3002"
-                      );
-                    })()).map((name) => chatCache.image(name))
-                  )
-                } : {}
-              }))
-            ),
-            uploadConsent: payload?.uploadConsent === true
-          });
+          const result = op === "api.models" ? { models: await adapter.listModels() } : await adapter.execute(
+            {
+              kind: "chat",
+              modelId: payload?.modelId,
+              thinkingLevel: payload?.thinkingLevel,
+              messages: await Promise.all(
+                (Array.isArray(payload?.messages) ? payload.messages : []).map(async (message) => ({
+                  role: message?.role,
+                  text: message?.text,
+                  ...message?.images !== void 0 ? {
+                    images: await Promise.all(
+                      (Array.isArray(message.images) && message.images.length <= 4 ? message.images : (() => {
+                        throw new AppError(
+                          "CHAT_IMAGE",
+                          "\u6BCF\u6761\u6D88\u606F\u6700\u591A\u52A0\u5165 4 \u5F20\u9644\u56FE\u3002"
+                        );
+                      })()).map((name) => chatCache.image(name))
+                    )
+                  } : {}
+                }))
+              ),
+              uploadConsent: payload?.uploadConsent === true
+            },
+            payload?.stream === true ? progress : void 0,
+            signal
+          );
           recordConnection(op, adapter.baseUrl, started);
           return result;
         } catch (error) {
@@ -8477,27 +9137,53 @@ async function dispatch(op, payload) {
 async function onMessage(event) {
   if (event.source !== view) return;
   const message = event.data;
-  if (!message || message.channel !== "comfdex:v1" || message.direction !== "request" || typeof message.id !== "string" || !/^cd-[0-9]+-[0-9]+$/.test(message.id) || !allowed.has(message.op))
+  if (!message || message.channel !== "comfdex:v1" || typeof message.id !== "string" || !/^cd-[0-9]+-[0-9]+$/.test(message.id))
     return;
+  if (message.direction === "cancel") {
+    chatRequests.get(message.id)?.abort();
+    return;
+  }
+  if (message.direction !== "request" || !allowed.has(message.op) || chatRequests.has(message.id))
+    return;
+  const controller = message.op === "api.chat" ? chatRequestStop() : void 0;
+  if (controller) chatRequests.set(message.id, controller);
   const response = {
     channel: "comfdex:v1",
     direction: "response",
     id: message.id
   };
+  const sender = view;
+  const post = (data) => {
+    try {
+      if (view === sender) sender?.postMessage(data, "*");
+    } catch {
+    }
+  };
   try {
     response.ok = true;
-    response.result = await dispatch(message.op, message.payload);
+    response.result = await dispatch(
+      message.op,
+      message.payload,
+      (progress) => {
+        post({
+          channel: "comfdex:v1",
+          direction: "progress",
+          id: message.id,
+          progress
+        });
+      },
+      controller?.signal
+    );
   } catch (error) {
     response.ok = false;
     response.error = {
       code: error instanceof AppError ? error.code : "HOST_ERROR",
       message: readableError(error)
     };
+  } finally {
+    chatRequests.delete(message.id);
   }
-  try {
-    view?.postMessage(response, "*");
-  } catch {
-  }
+  post(response);
 }
 function create() {
   if (view) return;
@@ -8519,6 +9205,8 @@ entrypoints.setup({
       show: create,
       destroy() {
         window.removeEventListener("message", onMessage);
+        for (const request of chatRequests.values()) request.abort();
+        chatRequests.clear();
         view = null;
       }
     }

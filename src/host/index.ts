@@ -1,5 +1,6 @@
-import { normalizeComfyUrl, defaultState, restoreState } from "../core/config";
+import { normalizeComfyUrl, defaultState, patchState, restoreState } from "../core/config";
 import { AppError, readableError } from "../core/errors";
+import type { ChatProgress, ChatStopSignal } from "../core/prompt-chat";
 import { createUuid } from "../core/id";
 import {
   MAX_WORKFLOW_BYTES,
@@ -28,7 +29,7 @@ import {
 } from "../services/credentials";
 import { parseApiServiceImport } from "../core/api-import";
 import { miniMaxBaseUrl, miniMaxRegion } from "../services/minimax";
-import { MAX_SKILL_BYTES } from "../core/prompt-chat";
+import { readSkillFiles } from "../core/skill-import";
 import { checkForUpdate, PLUGIN_VERSION, repositoryUrl } from "../core/updates";
 import type { UpdateRelease } from "../core/updates";
 import { AutoUpdater } from "./auto-update";
@@ -49,6 +50,31 @@ const imageCache = new ImageCache(storage);
 const chatCache = new ChatCache(imageCache, storage);
 const referenceImages = new ReferenceImages(imageCache, storage);
 let chatActive = 0;
+function chatRequestStop() {
+  let stopped = false;
+  const callbacks = new Set<() => void>();
+  const signal: ChatStopSignal = {
+    get aborted() {
+      return stopped;
+    },
+    addEventListener(_, callback) {
+      callbacks.add(callback);
+    },
+    removeEventListener(_, callback) {
+      callbacks.delete(callback);
+    },
+  };
+  return {
+    signal,
+    abort() {
+      if (stopped) return;
+      stopped = true;
+      for (const callback of callbacks) callback();
+      callbacks.clear();
+    },
+  };
+}
+const chatRequests = new Map<string, ReturnType<typeof chatRequestStop>>();
 let cacheChanging = false;
 const jobs = new BasicJobs(photoshop, sessionId, imageCache, colorWriteOptions);
 const cloudJobs = new CloudJobs(photoshop, imageCache, apiAdapter);
@@ -120,6 +146,7 @@ const allowed = new Set([
   "job.interrupt",
   "state.load",
   "state.save",
+  "state.patch",
   "update.check",
   "update.open",
   "update.install",
@@ -142,6 +169,7 @@ const allowed = new Set([
   "chat.load",
   "chat.save",
   "chat.capture",
+  "chat.importImage",
   "chat.image",
   "skill.pick",
   "workflow.pick",
@@ -167,7 +195,7 @@ function inspect(): HostInfo {
     document: document ? inspectDocument(document, sessionId) : null,
   };
 }
-async function loadState(): Promise<StoredState> {
+async function readState(): Promise<StoredState> {
   const folder = await storage.localFileSystem.getDataFolder();
   const entries = await folder.getEntries();
   const file = entries.find((entry: any) => entry.name === filename);
@@ -182,6 +210,9 @@ async function loadState(): Promise<StoredState> {
     );
   }
 }
+function loadState(): Promise<StoredState> {
+  return queueStateWrite(readState);
+}
 async function colorWriteOptions() {
   const { config } = await loadState();
   return {
@@ -189,6 +220,15 @@ async function colorWriteOptions() {
     naturalColorSettings: config.naturalColorSettings,
   };
 }
+function queueStateWrite<T>(operation: () => Promise<T>): Promise<T> {
+  const write = writeChain.then(operation);
+  writeChain = write.then(
+    () => {},
+    () => {},
+  );
+  return write;
+}
+
 async function saveState(payload: unknown): Promise<void> {
   if (storageLocked)
     throw new AppError("STORAGE_LOCKED", "配置读取失败，已阻止覆盖原数据。");
@@ -205,7 +245,7 @@ async function saveState(payload: unknown): Promise<void> {
         throw new AppError("WORKFLOW_UI_FORMAT", "SDPPP 预设缺少完整画布。");
     } else parseWorkflow(JSON.stringify(preset.workflow));
   }
-  const write = writeChain.then(async () => {
+  {
     const folder = await storage.localFileSystem.getDataFolder();
     const entries = await folder.getEntries();
     const previous = entries.find((entry: any) => entry.name === filename);
@@ -243,9 +283,16 @@ async function saveState(payload: unknown): Promise<void> {
     }
     const file = await folder.createFile(filename, { overwrite: true });
     await file.write(JSON.stringify(state));
-  });
-  writeChain = write.catch(() => {});
-  await write;
+  }
+}
+function saveApiService(payload: unknown) {
+  return queueStateWrite(() =>
+    configureApi(payload, {
+      load: readState,
+      save: saveState,
+      secureStorage: storage.secureStorage,
+    }),
+  );
 }
 async function apiAdapter(id: string): Promise<ApiDiscoveryAdapter> {
   const state = await loadState();
@@ -271,7 +318,7 @@ async function apiAdapter(id: string): Promise<ApiDiscoveryAdapter> {
 function active(job: ReturnType<typeof jobs.get>): boolean {
   return !!job && !["completed", "failed", "cancelled"].includes(job.status);
 }
-async function dispatch(op: string, payload: any): Promise<unknown> {
+async function dispatch(op: string, payload: any, progress: (update: ChatProgress) => void, signal?: ChatStopSignal): Promise<unknown> {
   switch (op) {
     case "sdppp.inspect":
       return sdppp.inspect();
@@ -420,13 +467,20 @@ async function dispatch(op: string, payload: any): Promise<unknown> {
     case "state.load":
       return loadState();
     case "state.save":
-      await saveState(payload);
+      await queueStateWrite(() => saveState(payload));
       return { saved: true };
+    case "state.patch":
+      return queueStateWrite(async () => {
+        const state = patchState(await readState(), payload);
+        await saveState(state);
+        return state;
+      });
     case "chat.load":
       return chatCache.load();
     case "chat.save":
       return chatCache.save(payload);
     case "chat.capture":
+    case "chat.importImage":
       if (cacheChanging)
         throw new AppError(
           "CACHE_BUSY",
@@ -434,34 +488,53 @@ async function dispatch(op: string, payload: any): Promise<unknown> {
         );
       chatActive++;
       try {
-        return await chatCache.capture(photoshop, sessionId);
+        return op === "chat.capture"
+          ? await chatCache.capture(photoshop, sessionId)
+          : await chatCache.importImage(payload);
       } finally {
         chatActive--;
       }
     case "chat.image":
       return { dataUrl: await chatCache.image(payload?.name) };
     case "skill.pick": {
-      const selection = await storage.localFileSystem.getFileForOpening({
-        types: ["md", "txt", "json"],
-        allowMultiple: true,
-      });
+      const folderMode = payload?.folder === true;
+      const selection = folderMode
+        ? await storage.localFileSystem.getFolder()
+        : await storage.localFileSystem.getFileForOpening({
+            types: ["md", "txt", "json", "zip"],
+            allowMultiple: true,
+          });
       if (!selection) return [];
-      const files = Array.isArray(selection) ? selection : [selection];
-      if (files.length > 100)
-        throw new AppError("SKILL_LIMIT", "一次最多导入 100 个 SKILL。");
-      const results = [];
-      let totalBytes = 0;
-      for (const file of files) {
-        const size = (await file.getMetadata()).size;
-        totalBytes += size;
-        if (size > MAX_SKILL_BYTES || totalBytes > 4 * 1024 * 1024)
-          throw new AppError(
-            "SKILL_SIZE",
-            "单个 SKILL 文件最多 512 KB，一次最多 4 MB。",
-          );
-        results.push({ name: file.name, text: await file.read() });
+      const files: any[] = [];
+      async function collect(folder: any, depth: number) {
+        if (depth > 8)
+          throw new AppError("SKILL_DEPTH", "SKILL 文件夹层级过深。");
+        for (const entry of await folder.getEntries()) {
+          if (entry.isFolder) await collect(entry, depth + 1);
+          if (entry.isFile && /^SKILL\.md$/i.test(entry.name)) {
+            files.push(entry);
+            if (files.length > 100)
+              throw new AppError("SKILL_LIMIT", "一次最多导入 100 个 SKILL。");
+          }
+        }
       }
-      return results;
+      if (folderMode) await collect(selection, 0);
+      else files.push(...(Array.isArray(selection) ? selection : [selection]));
+      if (files.length > 100)
+        throw new AppError("SKILL_LIMIT", "一次最多导入 100 个文件。");
+      return readSkillFiles(
+        await Promise.all(
+          files.map(async (file) => ({
+            name: file.name,
+            size: (await file.getMetadata()).size,
+            readText: () => file.read(),
+            readBytes: async () =>
+              new Uint8Array(
+                await file.read({ format: storage.formats.binary }),
+              ),
+          })),
+        ),
+      );
     }
     case "cache.status":
       return imageCache.status();
@@ -536,11 +609,7 @@ async function dispatch(op: string, payload: any): Promise<unknown> {
       return { name: file.name, text };
     }
     case "api.configure":
-      return configureApi(payload, {
-        load: loadState,
-        save: saveState,
-        secureStorage: storage.secureStorage,
-      });
+      return saveApiService(payload);
     case "api.import": {
       const file = await storage.localFileSystem.getFileForOpening({
         types: ["json"],
@@ -549,67 +618,66 @@ async function dispatch(op: string, payload: any): Promise<unknown> {
       if (!file) return null;
       if ((await file.getMetadata()).size > 1024 * 1024)
         throw new AppError("API_IMPORT", "服务配置文件最多 1 MB。");
-      return configureApi(parseApiServiceImport(await file.read()), {
-        load: loadState,
-        save: saveState,
-        secureStorage: storage.secureStorage,
-      });
+      return saveApiService(parseApiServiceImport(await file.read()));
     }
-    case "api.minimax.switch": {
-      if (!["cn", "global"].includes(payload?.region))
-        throw new AppError("API_REGION", "请选择 MiniMax 国内站或国际站。");
-      const state = await loadState();
-      const service = state.apiServices.find((item) => item.id === payload?.id);
-      if (
-        !service ||
-        service.protocol !== "openai-compatible" ||
-        !miniMaxRegion(service.baseUrl)
-      )
-        throw new AppError(
-          "API_REGION",
-          "此操作仅支持已保存的 MiniMax 官方 OpenAI 兼容接口。",
+    case "api.minimax.switch":
+      return queueStateWrite(async () => {
+        if (!["cn", "global"].includes(payload?.region))
+          throw new AppError("API_REGION", "请选择 MiniMax 国内站或国际站。");
+        const state = await readState();
+        const service = state.apiServices.find(
+          (item) => item.id === payload?.id,
         );
-      const updated = { ...service, baseUrl: miniMaxBaseUrl(payload.region) };
-      const oldKey = credentialStorageKey(service.id, service.baseUrl);
-      const newKey = credentialStorageKey(service.id, updated.baseUrl);
-      let secret: any, previousTarget: any;
-      try {
-        secret = await storage.secureStorage.getItem(oldKey);
-      } catch {
-        /* No saved credential. */
-      }
-      if (oldKey !== newKey) {
+        if (
+          !service ||
+          service.protocol !== "openai-compatible" ||
+          !miniMaxRegion(service.baseUrl)
+        )
+          throw new AppError(
+            "API_REGION",
+            "此操作仅支持已保存的 MiniMax 官方 OpenAI 兼容接口。",
+          );
+        const updated = { ...service, baseUrl: miniMaxBaseUrl(payload.region) };
+        const oldKey = credentialStorageKey(service.id, service.baseUrl);
+        const newKey = credentialStorageKey(service.id, updated.baseUrl);
+        let secret: any, previousTarget: any;
         try {
-          previousTarget = await storage.secureStorage.getItem(newKey);
+          secret = await storage.secureStorage.getItem(oldKey);
         } catch {
-          /* No credential at the new endpoint. */
+          /* No saved credential. */
         }
-      }
-      try {
-        if (secret !== undefined && oldKey !== newKey)
-          await storage.secureStorage.setItem(newKey, secret);
-        await saveState({
-          ...state,
-          apiServices: state.apiServices.map((item) =>
-            item.id === service.id ? updated : item,
-          ),
-        });
-      } catch (error) {
         if (oldKey !== newKey) {
-          if (secret !== undefined)
-            await storage.secureStorage.setItem(oldKey, secret);
-          if (previousTarget !== undefined)
-            await storage.secureStorage.setItem(newKey, previousTarget);
-          else if (secret !== undefined)
-            await storage.secureStorage.removeItem(newKey);
+          try {
+            previousTarget = await storage.secureStorage.getItem(newKey);
+          } catch {
+            /* No credential at the new endpoint. */
+          }
         }
-        throw error;
-      }
-      return {
-        service: updated,
-        hasKey: secret !== undefined || previousTarget !== undefined,
-      };
-    }
+        try {
+          if (secret !== undefined && oldKey !== newKey)
+            await storage.secureStorage.setItem(newKey, secret);
+          await saveState({
+            ...state,
+            apiServices: state.apiServices.map((item) =>
+              item.id === service.id ? updated : item,
+            ),
+          });
+        } catch (error) {
+          if (oldKey !== newKey) {
+            if (secret !== undefined)
+              await storage.secureStorage.setItem(oldKey, secret);
+            if (previousTarget !== undefined)
+              await storage.secureStorage.setItem(newKey, previousTarget);
+            else if (secret !== undefined)
+              await storage.secureStorage.removeItem(newKey);
+          }
+          throw error;
+        }
+        return {
+          service: updated,
+          hasKey: secret !== undefined || previousTarget !== undefined,
+        };
+      });
     case "api.key.status": {
       const service = (await loadState()).apiServices.find(
         (item) => item.id === payload?.id,
@@ -688,41 +756,47 @@ async function dispatch(op: string, payload: any): Promise<unknown> {
       if (op === "api.chat") chatActive++;
       try {
         const adapter = await apiAdapter(payload?.id);
+        if (signal?.aborted) throw new AppError("CHAT_STOPPED", "已停止回复。");
         const started = Date.now();
         try {
           const result =
             op === "api.models"
               ? { models: await adapter.listModels() }
-              : await adapter.execute({
-                  kind: "chat",
-                  modelId: payload?.modelId,
-                  messages: await Promise.all(
-                    (Array.isArray(payload?.messages)
-                      ? payload.messages
-                      : []
-                    ).map(async (message: any) => ({
-                      role: message?.role,
-                      text: message?.text,
-                      ...(message?.images !== undefined
-                        ? {
-                            images: await Promise.all(
-                              (Array.isArray(message.images) &&
-                              message.images.length <= 4
-                                ? message.images
-                                : (() => {
-                                    throw new AppError(
-                                      "CHAT_IMAGE",
-                                      "每条消息最多加入 4 张附图。",
-                                    );
-                                  })()
-                              ).map((name: string) => chatCache.image(name)),
-                            ),
-                          }
-                        : {}),
-                    })),
-                  ),
-                  uploadConsent: payload?.uploadConsent === true,
-                });
+              : await adapter.execute(
+                  {
+                    kind: "chat",
+                    modelId: payload?.modelId,
+                    thinkingLevel: payload?.thinkingLevel,
+                    messages: await Promise.all(
+                      (Array.isArray(payload?.messages)
+                        ? payload.messages
+                        : []
+                      ).map(async (message: any) => ({
+                        role: message?.role,
+                        text: message?.text,
+                        ...(message?.images !== undefined
+                          ? {
+                              images: await Promise.all(
+                                (Array.isArray(message.images) &&
+                                message.images.length <= 4
+                                  ? message.images
+                                  : (() => {
+                                      throw new AppError(
+                                        "CHAT_IMAGE",
+                                        "每条消息最多加入 4 张附图。",
+                                      );
+                                    })()
+                                ).map((name: string) => chatCache.image(name)),
+                              ),
+                            }
+                          : {}),
+                      })),
+                    ),
+                    uploadConsent: payload?.uploadConsent === true,
+                  },
+                  payload?.stream === true ? progress : undefined,
+                  signal,
+                );
           recordConnection(op, adapter.baseUrl, started);
           return result;
         } catch (error) {
@@ -838,32 +912,60 @@ async function onMessage(event: any): Promise<void> {
   if (
     !message ||
     message.channel !== "comfdex:v1" ||
-    message.direction !== "request" ||
     typeof message.id !== "string" ||
-    !/^cd-[0-9]+-[0-9]+$/.test(message.id) ||
-    !allowed.has(message.op)
+    !/^cd-[0-9]+-[0-9]+$/.test(message.id)
   )
     return;
+  if (message.direction === "cancel") {
+    chatRequests.get(message.id)?.abort();
+    return;
+  }
+  if (
+    message.direction !== "request" ||
+    !allowed.has(message.op) ||
+    chatRequests.has(message.id)
+  )
+    return;
+  const controller = message.op === "api.chat" ? chatRequestStop() : undefined;
+  if (controller) chatRequests.set(message.id, controller);
   const response: Record<string, unknown> = {
     channel: "comfdex:v1",
     direction: "response",
     id: message.id,
   };
+  const sender = view;
+  const post = (data: Record<string, unknown>) => {
+    try {
+      if (view === sender) sender?.postMessage(data, "*");
+    } catch {
+      /* A closed panel cannot receive a response. */
+    }
+  };
   try {
     response.ok = true;
-    response.result = await dispatch(message.op, message.payload);
+    response.result = await dispatch(
+      message.op,
+      message.payload,
+      (progress) => {
+        post({
+          channel: "comfdex:v1",
+          direction: "progress",
+          id: message.id,
+          progress,
+        });
+      },
+      controller?.signal,
+    );
   } catch (error) {
     response.ok = false;
     response.error = {
       code: error instanceof AppError ? error.code : "HOST_ERROR",
       message: readableError(error),
     };
+  } finally {
+    chatRequests.delete(message.id);
   }
-  try {
-    view?.postMessage(response, "*");
-  } catch {
-    /* A closed panel cannot receive a response. */
-  }
+  post(response);
 }
 function create(): void {
   if (view) return;
@@ -886,6 +988,8 @@ entrypoints.setup({
       show: create,
       destroy() {
         window.removeEventListener("message", onMessage);
+        for (const request of chatRequests.values()) request.abort();
+        chatRequests.clear();
         view = null;
       },
     },

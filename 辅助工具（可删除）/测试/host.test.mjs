@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
+import { strToU8, zipSync } from "fflate";
 const code = await readFile(
   new URL("../../Comfdex/host.js", import.meta.url),
   "utf8",
@@ -14,6 +15,11 @@ test("host bridge isolates configuration, keeps credentials out of JSON/response
   const windowListeners = new Map();
   let setup,
     networkCalls = 0;
+  let notifyStoppingRequestStarted;
+  const skillZip = zipSync({
+    "custom/SKILL.md": strToU8("---\nname: Custom skill\n---\nPreserve the subject."),
+    "custom/notes.txt": strToU8("Ignore this supporting file."),
+  });
   const file = (name) => ({
     name,
     async read() {
@@ -64,7 +70,35 @@ test("host bridge isolates configuration, keeps credentials out of JSON/response
         async getDataFolder() {
           return folder;
         },
+        async getFileForOpening(options) {
+          assert.deepEqual(Array.from(options.types), ["md", "txt", "json", "zip"]);
+          return [{
+            name: "custom.zip",
+            getMetadata: async () => ({ size: skillZip.byteLength }),
+            read: async ({ format }) => {
+              assert.equal(format, "binary");
+              return skillZip.buffer;
+            },
+          }];
+        },
+        async getFolder() {
+          const markdown = "---\nname: Folder skill\n---\nKeep the background unchanged.";
+          return {
+            getEntries: async () => [{
+              isFolder: true,
+              getEntries: async () => [
+                { name: "support.txt", isFile: true },
+                {
+                  name: "SKILL.md", isFile: true,
+                  getMetadata: async () => ({ size: Buffer.byteLength(markdown) }),
+                  read: async () => markdown,
+                },
+              ],
+            }],
+          };
+        },
       },
+      formats: { binary: "binary" },
       secureStorage,
     },
     shell: {
@@ -119,7 +153,15 @@ test("host bridge isolates configuration, keeps credentials out of JSON/response
       }
       if (url === "https://api.minimax.io/v1/chat/completions") {
         assert.equal(init.headers.Authorization, "Bearer fake-test-credential");
-        assert.equal(JSON.parse(init.body).model, "test-chat");
+        const body = JSON.parse(init.body);
+        assert.equal(body.model, "test-chat");
+        if (body.messages[0].content === "stop-sandbox") {
+          notifyStoppingRequestStarted();
+          return new Promise(() => {});
+        }
+        if (body.stream)
+          return new Response('data: {"choices":[{"delta":{"content":"通过"}}]}\n\ndata: [DONE]\n\n',
+            { headers: { "Content-Type": "text/event-stream" } });
         return Response.json({ choices: [{ message: { content: "OK" } }] });
       }
       throw Error("unexpected network");
@@ -137,7 +179,7 @@ test("host bridge isolates configuration, keeps credentials out of JSON/response
       source: view,
       data: { channel: "comfdex:v1", direction: "request", id, op, payload },
     });
-    return responses.find((value) => value.id === id);
+    return responses.find((value) => value.id === id && value.direction === "response");
   }
   const info = await send("hello");
   assert.equal((await send("bridge.ping")).result.ok, true);
@@ -165,6 +207,25 @@ test("host bridge isolates configuration, keeps credentials out of JSON/response
   );
   assert.equal(networkCalls, 0);
   assert.equal((await send("state.save", state)).ok, true);
+  const overlappingWrites = await Promise.all([
+    send("state.patch", { config: { naturalColor: false } }),
+    send("api.configure", { service }),
+    send("state.patch", { config: { theme: "claude" } }),
+  ]);
+  assert.ok(overlappingWrites.every((result) => result.ok));
+  const merged = (await send("state.load")).result;
+  assert.equal(merged.config.naturalColor, false);
+  assert.equal(merged.config.theme, "claude");
+  assert.equal(merged.apiServices[0].id, service.id);
+  const skillImport = await send("skill.pick");
+  assert.equal(skillImport.ok, true, JSON.stringify(skillImport.error));
+  assert.equal(skillImport.result.length, 1);
+  assert.equal(skillImport.result[0].name, "Custom skill");
+  assert.equal(skillImport.result[0].content, "Preserve the subject.");
+  const folderImport = await send("skill.pick", { folder: true });
+  assert.equal(folderImport.ok, true, JSON.stringify(folderImport.error));
+  assert.equal(folderImport.result.length, 1);
+  assert.equal(folderImport.result[0].name, "Folder skill");
   assert.equal(
     (
       await send("api.models", {
@@ -288,6 +349,25 @@ test("host bridge isolates configuration, keeps credentials out of JSON/response
     messages: [{ role: "user", text: "ping" }],
   });
   assert.equal(reply.result.text, "OK");
+  const streamed = await send("api.chat", {
+    id: mini.id, modelId: "test-chat", stream: true, messages: [{ role: "user", text: "ping" }],
+  });
+  assert.equal(streamed.result.text, "通过");
+  const update = responses.find((value) => value.id === streamed.id && value.direction === "progress");
+  assert.equal(update.progress.phase, "answer");
+  assert.equal(update.progress.delta, "通过");
+  assert.ok(responses.indexOf(update) < responses.indexOf(streamed));
+  const startedStoppingRequest = new Promise((resolve) => { notifyStoppingRequestStarted = resolve; });
+  const stoppedReply = send("api.chat", {
+    id: mini.id, modelId: "test-chat", stream: true, messages: [{ role: "user", text: "stop-sandbox" }],
+  });
+  const stoppingId = "cd-" + sequence + "-1";
+  await startedStoppingRequest;
+  await windowListeners.get("message")({
+    source: view,
+    data: { channel: "comfdex:v1", direction: "cancel", id: stoppingId },
+  });
+  assert.equal((await stoppedReply).error.code, "CHAT_STOPPED");
   const started = await send("job.start", {
     requestId: "no-browser-globals",
     url: "http://localhost:8189",

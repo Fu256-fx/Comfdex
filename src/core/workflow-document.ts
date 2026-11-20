@@ -274,49 +274,67 @@ export function readWorkflowDescriptor(
   if (explicit && value.schemaVersion !== 1)
     throw new AppError(
       "WORKFLOW_PROFILE",
-      "Comfdex 声明版本不受支持，请检查工作流声明。",
+      `Comfdex 声明的 schemaVersion 为 ${String(value.schemaVersion)}，当前支持版本 1。`,
     );
-  let controls: WorkflowControl[] =
-    value?.controls ?? declaredWorkflowControls(workflow);
+  const declarations = [
+    {
+      path: "controls",
+      list: explicit
+        ? value.controls === undefined
+          ? []
+          : value.controls
+        : (value?.controls ?? declaredWorkflowControls(workflow)),
+    },
+  ];
   if (explicit) {
-    const declarations = [value.controls === undefined ? [] : value.controls];
     if (value.profiles !== undefined) {
       if (!Array.isArray(value.profiles))
         throw new AppError(
           "WORKFLOW_PROFILE",
-          "工作流的模型分支声明格式不正确。",
+          "模型分支声明 profiles 必须是数组。",
         );
       declarations.push(
-        ...value.profiles.map((profile: any) => profile?.controls),
+        ...value.profiles.map((profile: any, index: number) => ({
+          path: `profiles[${index}].controls${typeof profile?.id === "string" ? `（分支 ${profile.id}）` : ""}`,
+          list: profile?.controls,
+        })),
       );
     }
-    if (declarations.some((list) => !Array.isArray(list)))
-      throw new AppError("WORKFLOW_PROFILE", "前台节点声明格式不正确。");
-    // Only Comfdex declarations participate; SDPPP title markers are ignored.
-    controls = declarations.flat();
   }
-  if (!Array.isArray(controls))
-    throw new AppError("WORKFLOW_PROFILE", "前台节点声明格式不正确。");
-  for (const control of controls) {
-    if (
-      !control ||
-      typeof control.label !== "string" ||
-      (control.hint !== undefined && typeof control.hint !== "string") ||
-      (control.options &&
-        (!Array.isArray(control.options) ||
-          control.options.some((option) => typeof option !== "string"))) ||
-      !workflow[control.nodeId] ||
-      !["string", "number", "boolean"].includes(
-        typeof workflow[control.nodeId].inputs[control.field],
+  let controls: WorkflowControl[] = [];
+  for (const { path, list } of declarations) {
+    if (!Array.isArray(list))
+      throw new AppError("WORKFLOW_PROFILE", `控件声明 ${path} 必须是数组。`);
+    for (const [index, control] of list.entries()) {
+      const location = `${path} 第 ${index + 1} 项`;
+      if (
+        !control ||
+        typeof control.label !== "string" ||
+        (control.hint !== undefined && typeof control.hint !== "string") ||
+        (control.options &&
+          (!Array.isArray(control.options) ||
+            control.options.some(
+              (option: unknown) => typeof option !== "string",
+            ))) ||
+        !["string", "number", "boolean"].includes(
+          typeof workflow[control.nodeId]?.inputs?.[control.field],
+        )
       )
-    )
-      throw new AppError("WORKFLOW_PROFILE", "前台节点声明引用了无效参数。");
-    if (
-      control.when &&
-      (!workflow[control.when.nodeId] ||
-        !(control.when.field in workflow[control.when.nodeId].inputs))
-    )
-      throw new AppError("WORKFLOW_PROFILE", "前台节点的显示条件引用无效。");
+        throw new AppError(
+          "WORKFLOW_PROFILE",
+          `${location} 的控件无效（${describeControlTarget(control)}）。`,
+        );
+      if (
+        control.when &&
+        (!workflow[control.when.nodeId]?.inputs ||
+          !(control.when.field in workflow[control.when.nodeId].inputs))
+      )
+        throw new AppError(
+          "WORKFLOW_PROFILE",
+          `${location} 的显示条件 when 引用无效（${describeControlTarget(control.when)}）。`,
+        );
+      controls.push(control);
+    }
   }
   if (explicit) {
     const unique = new Map<string, WorkflowControl>();
@@ -329,7 +347,10 @@ export function readWorkflowDescriptor(
   if (value.schemaVersion !== 1 || !Array.isArray(value.profiles))
     throw new AppError("WORKFLOW_PROFILE", "工作流的模型分支声明格式不正确。");
   const ids = new Set<string>();
-  for (const profile of value.profiles as WorkflowProfile[]) {
+  for (const [index, profile] of (
+    value.profiles as WorkflowProfile[]
+  ).entries()) {
+    const location = `profiles[${index}]${typeof profile?.id === "string" ? `（分支 ${profile.id}）` : ""}`;
     if (
       !profile ||
       typeof profile.id !== "string" ||
@@ -339,19 +360,30 @@ export function readWorkflowDescriptor(
       !Array.isArray(profile.selectors) ||
       !Array.isArray(profile.controls)
     )
-      throw new AppError("WORKFLOW_PROFILE", "工作流的模型分支声明不完整。");
+      throw new AppError(
+        "WORKFLOW_PROFILE",
+        `${location} 缺少有效的 ID、模型、模式、选择器或控件，或分支 ID 重复。`,
+      );
     ids.add(profile.id);
     for (const field of [...profile.selectors, ...profile.controls]) {
       if (
-        !workflow[field.nodeId] ||
+        !field ||
+        !workflow[field.nodeId]?.inputs ||
         !(field.field in workflow[field.nodeId].inputs)
       )
-        throw new AppError("WORKFLOW_PROFILE", "模型分支引用了不存在的参数。");
+        throw new AppError(
+          "WORKFLOW_PROFILE",
+          `${location} 引用了不存在的参数（${describeControlTarget(field)}）。`,
+        );
     }
-    if (
-      profile.selectors.some((selector) => typeof selector.value !== "boolean")
-    )
-      throw new AppError("WORKFLOW_PROFILE", "模型分支选择器需要布尔值。");
+    const invalidSelector = profile.selectors.find(
+      (selector) => typeof selector.value !== "boolean",
+    );
+    if (invalidSelector)
+      throw new AppError(
+        "WORKFLOW_PROFILE",
+        `${location} 的选择器需要布尔值（${describeControlTarget(invalidSelector)}）。`,
+      );
     for (const control of profile.controls) {
       if (
         typeof control.label !== "string" ||
@@ -362,13 +394,19 @@ export function readWorkflowDescriptor(
           (!Array.isArray(control.options) ||
             control.options.some((option) => typeof option !== "string")))
       )
-        throw new AppError("WORKFLOW_PROFILE", "模型分支控件格式不正确。");
+        throw new AppError(
+          "WORKFLOW_PROFILE",
+          `${location} 的控件格式不正确（${describeControlTarget(control)}）。`,
+        );
       if (
         control.when &&
-        (!workflow[control.when.nodeId] ||
+        (!workflow[control.when.nodeId]?.inputs ||
           !(control.when.field in workflow[control.when.nodeId].inputs))
       )
-        throw new AppError("WORKFLOW_PROFILE", "模型分支的显示条件引用无效。");
+        throw new AppError(
+          "WORKFLOW_PROFILE",
+          `${location} 的显示条件 when 引用无效（${describeControlTarget(control.when)}）。`,
+        );
     }
   }
   const declared = new Set(
@@ -385,6 +423,15 @@ export function readWorkflowDescriptor(
     sdppp,
     controls,
   };
+}
+
+function describeControlTarget(value?: {
+  nodeId?: unknown;
+  field?: unknown;
+}): string {
+  const nodeId = typeof value?.nodeId === "string" ? value.nodeId : "未填写";
+  const field = typeof value?.field === "string" ? value.field : "未填写";
+  return `节点 ${nodeId}，字段 ${field}`;
 }
 
 export function parseWorkflowDocument(

@@ -46,11 +46,6 @@ Socket.IO client, Socket.IO parser, Engine.IO client/parser and @socket.io/compo
 
 Tool licenses and copyright statements remain in their npm packages. `package-lock.json` pins the complete dependency tree. No third-party font is bundled. All brand geometry and UI icons are original code-native SVGs.
 
+## 内置提示词模板
 
-## 完成提示音
-
-assets/codex-notification.wav 来自本机 Codex 安装，由用户指定用于本机 Comfdex 的完成提示。
-
-## 本机内置提示词模板
-
-本机用户指定将 `D:\DSH\夏三七SKILL` 中的 9 个 SKILL 模板随插件提供。原始模板及其来源说明保存在 `src/data/prompt-skills.json` 中，界面使用简明名称。模板文本保留原作者的来源标注，不将这些模板的许可解释为 Comfdex 源码许可；本次用于用户指定的本机安装。
+九个内置 SKILL 模板源自夏三七 Photoshop 插件的 AI 助手。原始模板与来源标注见 `src/data/prompt-skills.json`。模板保留原作者归属，其许可独立于 Comfdex 源码许可。

@@ -46,7 +46,6 @@ await build({
   define: { "process.env.NODE_ENV": '"production"' },
   legalComments: "eof",
   jsx: "automatic",
-  loader: { ".wav": "dataurl" },
 });
 await build({
   entryPoints: [path.join(root, "src/host/index.ts")],

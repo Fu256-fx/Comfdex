@@ -66,6 +66,7 @@ function imageOptions(widget: SdpppWidget): ImageInputOptions {
 }
 
 export function SdpppPanel({
+  visible,
   text,
   serverUrl,
   name,
@@ -76,6 +77,7 @@ export function SdpppPanel({
   onSave,
   notify,
 }: {
+  visible: boolean;
   text: string;
   serverUrl: string;
   name: string;
@@ -115,7 +117,7 @@ export function SdpppPanel({
     };
   }, [text, url]);
   useEffect(() => {
-    if (!state) return;
+    if (!state || !visible) return;
     const timer = setInterval(() => {
       if (!active.current)
         void call("snapshot", {}, 4000)
@@ -129,7 +131,7 @@ export function SdpppPanel({
           .catch(() => {});
     }, 2000);
     return () => clearInterval(timer);
-  }, [state?.revision, url]);
+  }, [state?.revision, url, visible]);
   async function load() {
     const version = ++loadVersion.current;
     setLoading(true);

@@ -700,6 +700,304 @@ test("LLM adapters execute saved text models with the correct OpenAI and Google 
   );
   await assert.rejects(blocked.execute(request), /保存服务配置/);
 });
+
+test("Qwen-compatible SSE emits replies before completion and preserves UTF-8 split across chunks", async () => {
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const stream = new ReadableStream<Uint8Array>({
+    start: (value) => {
+      controller = value;
+    },
+  });
+  const encoder = new TextEncoder();
+  const adapter = new ApiDiscoveryAdapter(
+    service,
+    "test-placeholder",
+    ["https://api.example.invalid"],
+    async (_, init) => {
+      assert.equal(JSON.parse(String(init?.body)).stream, true);
+      assert.equal(init?.redirect, "error");
+      return new Response(stream, {
+        headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+      });
+    },
+  );
+  const updates: unknown[] = [];
+  let received!: () => void;
+  const first = new Promise<void>((resolve) => {
+    received = resolve;
+  });
+  let completed = false;
+  const result = adapter
+    .execute(
+      {
+        kind: "chat",
+        modelId: "test-model",
+        messages: [{ role: "user", text: "测试" }],
+        uploadConsent: false,
+      },
+      (update) => {
+        updates.push(update);
+        if (update.phase === "answer") received();
+      },
+    )
+    .then((value) => {
+      completed = true;
+      return value;
+    });
+  controller.enqueue(
+    encoder.encode(
+      'data: {"choices":[{"delta":{"reasoning_content":"private"}}]}\r\n\r\n',
+    ),
+  );
+  const chunk = encoder.encode(
+    'data: {"choices":[{"delta":{"content":"中文"}}]}\r\n\r\n',
+  );
+  const split = chunk.indexOf(0xe4) + 2;
+  controller.enqueue(chunk.slice(0, split));
+  controller.enqueue(chunk.slice(split));
+  await first;
+  assert.equal(completed, false);
+  assert.deepEqual(updates, [
+    { phase: "thinking" },
+    { phase: "answer", delta: "中文" },
+  ]);
+  controller.enqueue(
+    encoder.encode(
+      'data: {"choices":[{"delta":{"content":"流式。"}}]}\n\ndata: [DONE]\n\n',
+    ),
+  );
+  assert.deepEqual(await result, { kind: "text", text: "中文流式。" });
+});
+
+test("streaming chat tolerates a slow first chunk and terminates a stalled response", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const stream = new ReadableStream<Uint8Array>({
+    start: (value) => {
+      controller = value;
+    },
+  });
+  const adapter = new ApiDiscoveryAdapter(
+    service,
+    "test-placeholder",
+    ["https://api.example.invalid"],
+    async (_, init) => {
+      init?.signal?.addEventListener("abort", () =>
+        controller.error(new Error("aborted")),
+      );
+      return new Response(stream, {
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    },
+  );
+  let firstUpdate!: () => void;
+  const reached = new Promise<void>((resolve) => {
+    firstUpdate = resolve;
+  });
+  const attempt = adapter.execute(
+    {
+      kind: "chat",
+      modelId: "test-model",
+      messages: [{ role: "user", text: "test" }],
+      uploadConsent: false,
+    },
+    firstUpdate,
+  );
+  const rejected = assert.rejects(attempt, /连续 90 秒/);
+  t.mock.timers.tick(120000);
+  controller.enqueue(
+    new TextEncoder().encode(
+      'data: {"choices":[{"delta":{"reasoning_content":"thinking"}}]}\n\n',
+    ),
+  );
+  await reached;
+  t.mock.timers.tick(90000);
+  await rejected;
+});
+
+test("Google SSE streams visible parts and leaves thought text out of the answer", async () => {
+  const adapter = new ApiDiscoveryAdapter(
+    { ...service, protocol: "google-genai" },
+    "test-placeholder",
+    ["https://api.example.invalid"],
+    async (url) => {
+      assert.equal(
+        url,
+        `${service.baseUrl}/models/test-model:streamGenerateContent?alt=sse`,
+      );
+      return new Response(
+        [
+          'data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"private"}]}}]}',
+          'data: {"candidates":[{"content":{"parts":[{"text":"完成"}]},"finishReason":"STOP"}]}',
+        ].join("\n\n") + "\n\n",
+        { headers: { "Content-Type": "text/event-stream" } },
+      );
+    },
+  );
+  const updates: unknown[] = [];
+  const answer = await adapter.execute(
+    {
+      kind: "chat",
+      modelId: "test-model",
+      messages: [{ role: "user", text: "test" }],
+      uploadConsent: false,
+    },
+    (update) => updates.push(update),
+  );
+  assert.deepEqual(answer, { kind: "text", text: "完成" });
+  assert.deepEqual(updates, [
+    { phase: "thinking" },
+    { phase: "answer", delta: "完成" },
+  ]);
+});
+
+test("official Qwen4 defaults to high, accepts per-request choices and reads UXP-style chunks", async () => {
+  const serviceUrl =
+    "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1";
+  const encoder = new TextEncoder();
+  const updates: unknown[] = [];
+  const parameters: object[] = [];
+  const adapter = new ApiDiscoveryAdapter(
+    {
+      ...service,
+      baseUrl: serviceUrl,
+      models: [{ id: "qwen4-max", label: "Qwen4", capabilities: ["chat"] }],
+    },
+    "test-placeholder",
+    [new URL(serviceUrl).origin],
+    async (_, init) => {
+      const body = JSON.parse(String(init?.body));
+      parameters.push({
+        effort: body.reasoning_effort,
+        enableThinking: body.enable_thinking,
+      });
+      assert.equal(body.stream, true);
+      const chunks: unknown[] = [
+        encoder.encode('data: {"choices":[{"delta":{"content":"第一段"}}]}\n')
+          .buffer,
+        'data: {"choices":[{"delta":{"content":"第二段"}}]}\n',
+        "data: [DONE]",
+      ];
+      return {
+        ok: true,
+        headers: new Headers({ "Content-Type": "text/event-stream" }),
+        body: {
+          getReader: () => ({
+            async read() {
+              return chunks.length
+                ? { value: chunks.shift(), done: false }
+                : { done: true };
+            },
+            async cancel() {},
+            releaseLock() {},
+          }),
+        },
+      } as unknown as Response;
+    },
+  );
+  const result = await adapter.execute(
+    {
+      kind: "chat",
+      modelId: "qwen4-max",
+      messages: [{ role: "user", text: "hello" }],
+      uploadConsent: false,
+    },
+    (update) => updates.push(update),
+  );
+  assert.deepEqual(result, { kind: "text", text: "第一段第二段" });
+  assert.deepEqual(updates, [
+    { phase: "answer", delta: "第一段" },
+    { phase: "answer", delta: "第二段" },
+  ]);
+  for (const thinkingLevel of ["off", "low", "xhigh"] as const) {
+    await adapter.execute(
+      {
+        kind: "chat",
+        modelId: "qwen4-max",
+        thinkingLevel,
+        messages: [{ role: "user", text: "hello" }],
+        uploadConsent: false,
+      },
+      () => {},
+    );
+  }
+  assert.deepEqual(parameters, [
+    { effort: "high", enableThinking: undefined },
+    { effort: undefined, enableThinking: false },
+    { effort: "low", enableThinking: undefined },
+    { effort: "xhigh", enableThinking: undefined },
+  ]);
+});
+
+test("models with no known reasoning parameter receive per-message guidance without extra API fields", async () => {
+  const adapter = new ApiDiscoveryAdapter(
+    service,
+    "test-placeholder",
+    ["https://api.example.invalid"],
+    async (_, init) => {
+      const body = JSON.parse(String(init?.body));
+      assert.equal(body.reasoning_effort, undefined);
+      assert.equal(body.enable_thinking, undefined);
+      assert.match(
+        body.messages[0].content,
+        /^保留主体。\n\n本次做简短的必要检查/,
+      );
+      assert.equal(body.messages[1].content, "改背景");
+      return Response.json({ choices: [{ message: { content: "OK" } }] });
+    },
+  );
+  assert.deepEqual(
+    await adapter.execute({
+      kind: "chat",
+      modelId: "test-model",
+      thinkingLevel: "low",
+      messages: [
+        { role: "system", text: "保留主体。" },
+        { role: "user", text: "改背景" },
+      ],
+      uploadConsent: false,
+    }),
+    { kind: "text", text: "OK" },
+  );
+});
+
+test("an empty host reader can recover the same response body without resubmitting", async () => {
+  let calls = 0;
+  const adapter = new ApiDiscoveryAdapter(
+    service,
+    "test-placeholder",
+    ["https://api.example.invalid"],
+    async () => {
+      calls++;
+      return {
+        ok: true,
+        headers: new Headers({ "Content-Type": "text/event-stream" }),
+        body: {
+          getReader: () => ({
+            async read() {
+              return { done: true };
+            },
+            releaseLock() {},
+          }),
+        },
+        async text() {
+          return 'data: {"choices":[{"message":{"content":"完整回复"}}]}\n';
+        },
+      } as unknown as Response;
+    },
+  );
+  const result = await adapter.execute(
+    {
+      kind: "chat",
+      modelId: "test-model",
+      messages: [{ role: "user", text: "hello" }],
+      uploadConsent: false,
+    },
+    () => {},
+  );
+  assert.deepEqual(result, { kind: "text", text: "完整回复" });
+  assert.equal(calls, 1);
+});
 test("manifest supports configurable API domains while keeping the webview local and string-code permission disabled", () => {
   const manifest = JSON.parse(
     readFileSync(path.resolve("../Comfdex/manifest.json"), "utf8"),

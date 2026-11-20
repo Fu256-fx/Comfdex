@@ -25,7 +25,7 @@ export const sections: {
     number: "03",
     label: "提示词生成器",
     english: "WORDS INTO VISION",
-    description: "整理灵感，为下一次创作找到准确的表达。",
+    description: "把修图想法，变成可复用的提示词。",
   },
   {
     id: "cloud",

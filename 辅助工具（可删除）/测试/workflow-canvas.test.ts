@@ -2,10 +2,19 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   parseWorkflowDocument,
+  readWorkflowDescriptor,
   selectWorkflowProfile,
 } from "../../src/core/workflow-document";
 import { validateWorkflow } from "../../src/core/workflows";
 import type { ApiWorkflow, NodeCatalog } from "../../src/types";
+
+test("invalid Comfdex controls identify the branch, node and field", () => {
+  assert.throws(() => readWorkflowDescriptor({
+    declaration: "comfdex",
+    schemaVersion: 1,
+    profiles: [{ id: "qwen", controls: [{ nodeId: "42", field: "steps", label: "步数" }] }],
+  }, {}, false), /profiles\[0\]\.controls.*分支 qwen.*节点 42，字段 steps/);
+});
 
 test("selection-mask injection preserves native source transparency for alpha restoration", () => {
   const workflow: ApiWorkflow = {

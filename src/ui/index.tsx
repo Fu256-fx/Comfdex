@@ -1,9 +1,9 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { sections, tools, resolveToolWorkflow } from "./catalog";
 import { PromptPanel } from "./prompt-panel";
 import { ConnectionSettings } from "./connection-settings";
-import type { SettingsTab } from "./connection-settings";
+import type { ServiceMutation, SettingsTab } from "./connection-settings";
 import { CloudPanel } from "./cloud-panel";
 import { BasicToolDetail } from "./basic-tool";
 import { NaturalColorControl } from "./natural-color-control";
@@ -31,6 +31,7 @@ import type {
   BasicJob,
 } from "../types";
 import { defaultState, normalizeComfyUrl } from "../core/config";
+import type { StateUpdate } from "../core/config";
 import { AppError, readableError } from "../core/errors";
 import {
   inferBindings,
@@ -71,10 +72,6 @@ const statusLabels: Record<ConnectionStatus, string> = {
   busy: "服务繁忙",
   error: "连接失败",
 };
-const WorkspaceContext = React.createContext<{
-  state: StoredState;
-  save: (state: StoredState) => Promise<void>;
-} | null>(null);
 function App() {
   const [section, setSection] = useState<SectionId>("basic");
   const [tool, setTool] = useState<Tool | null>(null);
@@ -155,18 +152,18 @@ function App() {
     setSettings(true);
   }
   const [notice, setNotice] = useState("");
-  const [leaving, setLeaving] = useState(false);
-  const [viewKey, setViewKey] = useState(0);
+  const [visited, setVisited] = useState<SectionId[]>(["basic"]);
+  const scroll = useRef<HTMLElement>(null);
+  const scrollPositions = useRef(new Map<string, number>());
+  const focusAfterNavigation = useRef<string>();
   const [workflowPrompt, setWorkflowPrompt] = useState("");
   const [cloudPrompt, setCloudPrompt] = useState("");
   const [theme, setTheme] = useState<ThemeId>("ps-blue");
   const requestedTheme = useRef<ThemeId>("ps-blue");
-  const themeWrites = useRef(Promise.resolve());
+  const stateWrites = useRef(Promise.resolve());
   const logoClicks = useRef({ count: 0, time: 0 });
-  const transitionTimer = useRef<ReturnType<typeof setTimeout>>();
   const savedState = useRef<StoredState>(state);
   const connectAttempt = useRef(0);
-  const current = sections.find((s) => s.id === section)!;
   async function refreshWorkflows(url: string) {
     const scan = ++workflowScan.current;
     const connectionId = connectAttempt.current;
@@ -228,7 +225,6 @@ function App() {
         });
     return () => {
       alive = false;
-      clearTimeout(transitionTimer.current);
     };
   }, []);
   useEffect(() => {
@@ -240,7 +236,19 @@ function App() {
     document.documentElement.dataset.theme = theme;
     logoClicks.current = { count: 0, time: 0 };
   }, [theme]);
-  async function save(next: StoredState) {
+  function acceptState(next: StoredState) {
+    savedState.current = next;
+    setState(next);
+  }
+  function queueWrite<T>(operation: () => Promise<T>): Promise<T> {
+    const write = stateWrites.current.then(operation);
+    stateWrites.current = write.then(
+      () => {},
+      () => {},
+    );
+    return write;
+  }
+  async function save(change: StateUpdate) {
     if (storageError)
       throw new AppError(
         "STORAGE_LOCKED",
@@ -248,29 +256,30 @@ function App() {
       );
     if (!loaded)
       throw new AppError("STORAGE_LOADING", "配置仍在加载，请稍候。");
-    const withTheme = {
-      ...next,
-      config: { ...next.config, theme: requestedTheme.current },
-    };
-    await stateStore.save(withTheme);
-    savedState.current = withTheme;
-    setState(withTheme);
+    await queueWrite(async () => {
+      const patch =
+        typeof change === "function" ? change(savedState.current) : change;
+      if (patch) acceptState(await stateStore.patch(patch));
+    });
   }
+  const editService: ServiceMutation = (op, payload, timeout) =>
+    queueWrite(async () => {
+      const result = await requestHost<Awaited<ReturnType<ServiceMutation>>>(
+        op,
+        payload,
+        timeout,
+      );
+      if (result) acceptState(result.state);
+      return result;
+    });
   function switchTheme(next: ThemeId) {
     requestedTheme.current = next;
     setTheme(next);
-    themeWrites.current = themeWrites.current
-      .then(async () => {
-        if (savedState.current.config.theme === requestedTheme.current) return;
-        await save({
-          ...savedState.current,
-          config: {
-            ...savedState.current.config,
-            theme: requestedTheme.current,
-          },
-        });
-      })
-      .catch((error) => setNotice(`主题已切换；${readableError(error)}`));
+    void save((latest) =>
+      latest.config.theme === requestedTheme.current
+        ? undefined
+        : { config: { theme: requestedTheme.current } },
+    ).catch((error) => setNotice(`主题已切换；${readableError(error)}`));
   }
   function touchLogo() {
     if (theme !== "claude") return;
@@ -284,22 +293,32 @@ function App() {
     }
   }
   function navigate(next: SectionId, nextTool: Tool | null = null) {
-    clearTimeout(transitionTimer.current);
-    if (next === section && nextTool === tool) {
-      setLeaving(false);
-      return;
-    }
-    setLeaving(true);
-    transitionTimer.current = setTimeout(
-      () => {
-        setSection(next);
-        setTool(nextTool);
-        setViewKey((k) => k + 1);
-        setLeaving(false);
-      },
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 100,
+    if (next === section && nextTool === tool) return;
+    if (!tool && scroll.current)
+      scrollPositions.current.set(section, scroll.current.scrollTop);
+    if (next === "basic" && section === "basic")
+      focusAfterNavigation.current = nextTool
+        ? ".back-button"
+        : `[data-tool-id="${tool?.id}"]`;
+    setVisited((previous) =>
+      previous.includes(next) ? previous : [...previous, next],
     );
+    setSection(next);
+    setTool(nextTool);
   }
+  useLayoutEffect(() => {
+    const container = scroll.current;
+    if (!container) return;
+    container.scrollTop = tool
+      ? 0
+      : (scrollPositions.current.get(section) ?? 0);
+    const focusTarget = focusAfterNavigation.current;
+    focusAfterNavigation.current = undefined;
+    if (focusTarget)
+      container
+        .querySelector<HTMLElement>(focusTarget)
+        ?.focus({ preventScroll: true });
+  }, [section, tool]);
   function stopConnectionCheck() {
     connectAttempt.current++;
     workflowScan.current++;
@@ -328,15 +347,14 @@ function App() {
       setWorkflowSourceUrl(url);
       void refreshWorkflows(url);
       setConnectionMessage("服务已连接，正在后台读取节点列表…");
-      if (savedState.current.config.comfyUrl !== url) {
-        void save({
-          ...savedState.current,
-          config: { ...savedState.current.config, comfyUrl: url },
-        }).catch((error) => {
-          if (attempt === connectAttempt.current)
-            setNotice(`服务已连接，但地址未保存：${readableError(error)}`);
-        });
-      }
+      void save((latest) =>
+        attempt === connectAttempt.current && latest.config.comfyUrl !== url
+          ? { config: { comfyUrl: url } }
+          : undefined,
+      ).catch((error) => {
+        if (attempt === connectAttempt.current)
+          setNotice(`服务已连接，但地址未保存：${readableError(error)}`);
+      });
       void loadComfyNodes(url)
         .then((result) => {
           if (attempt !== connectAttempt.current) return;
@@ -375,10 +393,7 @@ function App() {
         if (colorWriteActive.current) return;
         colorWriteActive.current = true;
         setColorSaving(true);
-        void save({
-          ...savedState.current,
-          config: { ...savedState.current.config, naturalColor: enabled },
-        })
+        void save({ config: { naturalColor: enabled } })
           .catch((error) =>
             setNotice(`自然校色设置未保存。${readableError(error)}`),
           )
@@ -390,368 +405,366 @@ function App() {
     />
   );
   return (
-    <WorkspaceContext.Provider value={{ state, save }}>
-      <div className="app-shell">
-        <header className="app-header">
-          <div className="brand">
-            <button
-              className="brand-logo-button"
-              type="button"
-              aria-label="Comfdex 标志"
-              onClick={touchLogo}
-            >
-              <BrandMark />
-            </button>
-            <div>
-              <div className="brand-name">
-                Comfdex<span className="version">{PLUGIN_VERSION}</span>
-              </div>
-              <div className="brand-caption">AI IMAGE WORKSPACE</div>
-            </div>
-          </div>
-          <div className="header-actions">
-            <button
-              className={`connection-chip ${connection}`}
-              onClick={() => showSettings(undefined, "comfy")}
-              title="打开 ComfyUI 连接设置"
-            >
-              <span className="status-dot" />
-              {statusLabels[connection]}
-            </button>
-            <button
-              className="icon-button"
-              aria-label="设置"
-              onClick={() => showSettings()}
-            >
-              <Icon name="settings" size={18} />
-            </button>
-          </div>
-        </header>
-        <ThemeSwitcher
-          selected={theme}
-          onSelect={switchTheme}
-          disabled={!loaded}
-        />
-        <nav className="primary-nav" aria-label="一级板块">
-          <div className="tabs" role="tablist">
-            {sections.map((s, index) => (
-              <button
-                key={s.id}
-                role="tab"
-                id={`tab-${s.id}`}
-                aria-selected={section === s.id}
-                aria-controls="section-panel"
-                tabIndex={section === s.id ? 0 : -1}
-                className={`nav-tab ${section === s.id ? "active" : ""}`}
-                onClick={() => navigate(s.id)}
-                onKeyDown={(event) => {
-                  if (
-                    ["ArrowRight", "ArrowLeft", "Home", "End"].includes(
-                      event.key,
-                    )
-                  ) {
-                    event.preventDefault();
-                    const target =
-                      event.key === "Home"
-                        ? sections[0]
-                        : event.key === "End"
-                          ? sections[sections.length - 1]
-                          : sections[
-                              (index +
-                                (event.key === "ArrowRight" ? 1 : -1) +
-                                sections.length) %
-                                sections.length
-                            ];
-                    navigate(target.id);
-                    document.getElementById(`tab-${target.id}`)?.focus();
-                  }
-                }}
-              >
-                <span className="nav-number">{s.number}</span>
-                <span>{s.label}</span>
-              </button>
-            ))}
-          </div>
-        </nav>
-        {!isPhotoshopHost() && (
-          <div className="preview-notice">
-            <span className="tiny-square" />
-            界面预览
-            <span className="preview-detail">
-              Photoshop 未连接 · 不执行生成任务
-            </span>
-          </div>
-        )}
-        {storageError && (
-          <div className="error-banner" role="alert">
-            {storageError}
-          </div>
-        )}
-        <main
-          id="section-panel"
-          role="tabpanel"
-          aria-labelledby={`tab-${section}`}
-          className={`main-scroll ${section === "prompt" ? "prompt-main" : ""}`}
-        >
-          <div
-            key={viewKey}
-            className={`page-content ${section === "prompt" ? "prompt-page" : ""} ${leaving ? "page-leaving" : "page-enter"}`}
+    <div className="app-shell">
+      <header className="app-header">
+        <div className="brand">
+          <button
+            className="brand-logo-button"
+            type="button"
+            aria-label="Comfdex 标志"
+            onClick={touchLogo}
           >
-            {tool ? (
-              <BasicToolDetail
-                binding={state.basicWorkflows[tool.id]}
-                onBind={async (binding) => {
-                  const basicWorkflows = {
-                    ...savedState.current.basicWorkflows,
-                  };
-                  if (binding) basicWorkflows[tool.id] = binding;
-                  else delete basicWorkflows[tool.id];
-                  await save({ ...savedState.current, basicWorkflows });
-                }}
-                refreshWorkflows={() => refreshWorkflows(workflowSourceUrl)}
-                job={job}
-                repairGrid={state.config.repairGrid !== false}
-                returnOptions={returnOptions}
-                onJob={setJob}
-                tool={tool}
-                catalog={catalog}
-                serverUrl={workflowSourceUrl}
-                serverWorkflows={serverWorkflows}
-                onBack={() => navigate(section)}
-                host={host}
-                inspect={async () => {
-                  try {
-                    setHost(await requestHost("ps.inspect"));
-                  } catch (error) {
-                    setNotice(readableError(error));
-                  }
-                }}
-              />
-            ) : (
-              <>
-                <div className="section-heading">
-                  <div className="eyebrow">
-                    <span className="blue-line" />
-                    {current.number} / {current.english}
+            <BrandMark />
+          </button>
+          <div>
+            <div className="brand-name">
+              Comfdex<span className="version">{PLUGIN_VERSION}</span>
+            </div>
+            <div className="brand-caption">AI IMAGE WORKSPACE</div>
+          </div>
+        </div>
+        <div className="header-actions">
+          <button
+            className={`connection-chip ${connection}`}
+            onClick={() => showSettings(undefined, "comfy")}
+            title="打开 ComfyUI 连接设置"
+          >
+            <span className="status-dot" />
+            {statusLabels[connection]}
+          </button>
+          <button
+            className="icon-button"
+            aria-label="设置"
+            onClick={() => showSettings()}
+          >
+            <Icon name="settings" size={18} />
+          </button>
+        </div>
+      </header>
+      <ThemeSwitcher
+        selected={theme}
+        onSelect={switchTheme}
+        disabled={!loaded}
+      />
+      <nav className="primary-nav" aria-label="一级板块">
+        <div className="tabs" role="tablist">
+          {sections.map((s, index) => (
+            <button
+              key={s.id}
+              role="tab"
+              id={`tab-${s.id}`}
+              aria-selected={section === s.id}
+              aria-controls="section-panel"
+              tabIndex={section === s.id ? 0 : -1}
+              className={`nav-tab ${section === s.id ? "active" : ""}`}
+              onClick={() => navigate(s.id)}
+              onKeyDown={(event) => {
+                if (
+                  ["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)
+                ) {
+                  event.preventDefault();
+                  const target =
+                    event.key === "Home"
+                      ? sections[0]
+                      : event.key === "End"
+                        ? sections[sections.length - 1]
+                        : sections[
+                            (index +
+                              (event.key === "ArrowRight" ? 1 : -1) +
+                              sections.length) %
+                              sections.length
+                          ];
+                  navigate(target.id);
+                  document.getElementById(`tab-${target.id}`)?.focus();
+                }
+              }}
+            >
+              <span className="nav-number">{s.number}</span>
+              <span>{s.label}</span>
+            </button>
+          ))}
+        </div>
+      </nav>
+      {!isPhotoshopHost() && (
+        <div className="preview-notice">
+          <span className="tiny-square" />
+          界面预览
+          <span className="preview-detail">
+            Photoshop 未连接 · 不执行生成任务
+          </span>
+        </div>
+      )}
+      {storageError && (
+        <div className="error-banner" role="alert">
+          {storageError}
+        </div>
+      )}
+      <main
+        ref={scroll}
+        id="section-panel"
+        role="tabpanel"
+        aria-labelledby={`tab-${section}`}
+        className={`main-scroll ${section === "prompt" ? "prompt-main" : ""}`}
+      >
+        {sections
+          .filter((item) => visited.includes(item.id))
+          .map((current) => (
+            <div
+              key={
+                current.id === "basic" ? (tool?.id ?? current.id) : current.id
+              }
+              hidden={current.id !== section}
+              className={`page-content ${current.id === "prompt" ? "prompt-page" : ""} ${current.id === section ? "page-enter" : ""}`}
+            >
+              {current.id === "basic" && tool ? (
+                <BasicToolDetail
+                  binding={state.basicWorkflows[tool.id]}
+                  onBind={async (binding) => {
+                    await save((latest) => {
+                      const basicWorkflows = { ...latest.basicWorkflows };
+                      if (binding) basicWorkflows[tool.id] = binding;
+                      else delete basicWorkflows[tool.id];
+                      return { basicWorkflows };
+                    });
+                  }}
+                  refreshWorkflows={() => refreshWorkflows(workflowSourceUrl)}
+                  job={job}
+                  repairGrid={state.config.repairGrid !== false}
+                  returnOptions={returnOptions}
+                  onJob={setJob}
+                  tool={tool}
+                  catalog={catalog}
+                  serverUrl={workflowSourceUrl}
+                  serverWorkflows={serverWorkflows}
+                  onBack={() => navigate(section)}
+                  host={host}
+                  inspect={async () => {
+                    try {
+                      setHost(await requestHost("ps.inspect"));
+                    } catch (error) {
+                      setNotice(readableError(error));
+                    }
+                  }}
+                />
+              ) : (
+                <>
+                  <div className="section-heading">
+                    <div className="eyebrow">
+                      <span className="blue-line" />
+                      {current.number} / {current.english}
+                    </div>
+                    <h1>
+                      {current.label}
+                      <span className="heading-period">.</span>
+                    </h1>
+                    <p>{current.description}</p>
                   </div>
-                  <h1>
-                    {current.label}
-                    <span className="heading-period">.</span>
-                  </h1>
-                  <p>{current.description}</p>
-                </div>
-                {section === "basic" && (
-                  <>
-                    <div className="section-toolbar">
-                      <span className="micro-label">
-                        日常工具 <span className="count">05</span>
-                      </span>
-                      <button className="text-button" onClick={openComfy}>
-                        打开 ComfyUI
-                        <Icon name="arrow" size={13} />
-                      </button>
-                    </div>
-                    {returnOptions}
-                    <div className="tool-grid">
-                      {tools
-                        .filter((t) => t.section === section)
-                        .map((item, index) => (
-                          <button
-                            className={`tool-card ${item.featured ? "featured" : ""}`}
-                            key={item.id}
-                            onClick={() => navigate(section, item)}
-                          >
-                            <div className="card-top">
-                              <div className="tool-icon">
-                                <Icon name={item.icon} size={24} />
-                              </div>
-                              <Icon name="arrow" size={16} />
-                            </div>
-                            <div className="card-english">{item.english}</div>
-                            <h2>{item.name}</h2>
-                            <p>{item.description}</p>
-                            <div className="card-bottom">
-                              <span>{item.note}</span>
-                              <span className="pending-badge">
-                                {state.basicWorkflows[item.id] ||
-                                resolveToolWorkflow(item, serverWorkflows)
-                                  ? "已匹配"
-                                  : item.workflowNames?.length
-                                    ? "连接后匹配"
-                                    : "暂未匹配"}
-                              </span>
-                            </div>
-                            <span className="card-index">0{index + 1}</span>
-                          </button>
-                        ))}
-                    </div>
-                    <div className="quiet-note">
-                      <Icon name="info" size={15} />
-                      <p>
-                        选择工具后自动加载已声明参数，输入来源默认为当前选区。
-                      </p>
-                    </div>
-                    {state.presets.length > 0 && (
-                      <div className="saved-strip">
-                        <Icon name="folder" size={17} />
-                        <span>已保存 {state.presets.length} 个工作流预设</span>
-                        <button
-                          className="text-button"
-                          onClick={() => navigate("workflow")}
-                        >
-                          查看
+                  {current.id === "basic" && (
+                    <>
+                      <div className="section-toolbar">
+                          <span className="micro-label">
+                            日常工具 <span className="count">05</span>
+                          </span>
+                        <button className="text-button" onClick={openComfy}>
+                          打开 ComfyUI
                           <Icon name="arrow" size={13} />
                         </button>
                       </div>
-                    )}
-                  </>
-                )}
-                {section === "prompt" && (
-                  <PromptPanel
-                    state={state}
-                    saveSkills={async (promptSkills) => {
-                      await save({ ...savedState.current, promptSkills });
-                    }}
-                    openSettings={() => showSettings()}
-                    onSend={(target, text) => {
-                      target === "workflow"
-                        ? setWorkflowPrompt(text)
-                        : setCloudPrompt(text);
-                      navigate(target);
-                    }}
-                    notify={setNotice}
-                  />
-                )}
-                {section === "cloud" && (
-                  <>
-                    {returnOptions}
-                    <CloudPanel
-                      job={job}
-                      onJob={setJob}
-                      openSettings={showSettings}
+                        {returnOptions}
+                      <div className="tool-grid">
+                        {tools
+                          .filter((t) => t.section === current.id)
+                          .map((item, index) => (
+                            <button
+                              className={`tool-card ${item.featured ? "featured" : ""}`}
+                              key={item.id}
+                              data-tool-id={item.id}
+                              onClick={() => navigate(current.id, item)}
+                            >
+                              <div className="card-top">
+                                <div className="tool-icon">
+                                  <Icon name={item.icon} size={24} />
+                                </div>
+                                <Icon name="arrow" size={16} />
+                              </div>
+                              <div className="card-english">{item.english}</div>
+                              <h2>{item.name}</h2>
+                              <p>{item.description}</p>
+                              <div className="card-bottom">
+                                <span>{item.note}</span>
+                                <span className="pending-badge">
+                                  {state.basicWorkflows[item.id] ||
+                                  resolveToolWorkflow(item, serverWorkflows)
+                                    ? "已匹配"
+                                    : item.workflowNames?.length
+                                      ? "连接后匹配"
+                                      : "暂未匹配"}
+                                </span>
+                              </div>
+                              <span className="card-index">0{index + 1}</span>
+                            </button>
+                          ))}
+                      </div>
+                      <div className="quiet-note">
+                        <Icon name="info" size={15} />
+                        <p>
+                          选择工具后自动加载已声明参数，输入来源默认为当前选区。
+                        </p>
+                      </div>
+                      {state.presets.length > 0 && (
+                        <div className="saved-strip">
+                          <Icon name="folder" size={17} />
+                          <span>
+                            已保存 {state.presets.length} 个工作流预设
+                          </span>
+                          <button
+                            className="text-button"
+                            onClick={() => navigate("workflow")}
+                          >
+                            查看
+                            <Icon name="arrow" size={13} />
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                  {current.id === "prompt" && (
+                    <PromptPanel
+                      active={section === "prompt"}
                       state={state}
-                      saveSelection={async (cloudModelKey) => {
-                        await save({
-                          ...savedState.current,
-                          config: {
-                            ...savedState.current.config,
-                            cloudModelKey,
-                          },
-                        });
+                      saveSkills={async (promptSkills) => {
+                        await save((latest) => ({
+                          promptSkills: promptSkills(latest.promptSkills),
+                        }));
                       }}
-                      prompt={cloudPrompt}
-                      setPrompt={setCloudPrompt}
-                    />
-                  </>
-                )}
-                {section === "workflow" && (
-                  <>
-                    {returnOptions}
-                    <WorkflowPanel
-                      job={job}
-                      onJob={setJob}
-                      prompt={workflowPrompt}
-                      setPrompt={setWorkflowPrompt}
-                      presets={state.presets}
-                      catalog={catalog}
-                      host={host}
-                      serverWorkflows={serverWorkflows}
-                      serverUrl={workflowSourceUrl}
-                      scanBusy={workflowScanBusy}
-                      scanError={workflowScanError}
-                      refreshWorkflows={() =>
-                        refreshWorkflows(
-                          workflowSourceUrl || state.config.comfyUrl,
-                        )
-                      }
-                      onSave={async (preset) => {
-                        await save({
-                          ...savedState.current,
-                          presets: [
-                            preset,
-                            ...savedState.current.presets.filter(
-                              (p) => p.id !== preset.id,
-                            ),
-                          ].slice(0, 100),
-                        });
+                      openSettings={() => showSettings()}
+                      onSend={(target, text) => {
+                        target === "workflow"
+                          ? setWorkflowPrompt(text)
+                          : setCloudPrompt(text);
+                        navigate(target);
                       }}
-                      onDelete={async (id) => {
-                        await save({
-                          ...savedState.current,
-                          presets: savedState.current.presets.filter(
-                            (p) => p.id !== id,
-                          ),
-                        });
-                      }}
-                      openComfy={openComfy}
                       notify={setNotice}
                     />
-                  </>
-                )}
-              </>
-            )}
-            <div className="page-footnote">
-              <span className="fine-divider" />
-              <span>独立第三方插件 · 本地优先</span>
-              <span className="fine-divider" />
+                  )}
+                  {current.id === "cloud" && (
+                    <>
+                      {returnOptions}
+                      <CloudPanel
+                        active={section === "cloud"}
+                        job={job}
+                        onJob={setJob}
+                        openSettings={showSettings}
+                        state={state}
+                        saveSelection={(cloudModelKey) =>
+                          save({ config: { cloudModelKey } })
+                        }
+                        prompt={cloudPrompt}
+                        setPrompt={setCloudPrompt}
+                      />
+                    </>
+                  )}
+                  {current.id === "workflow" && (
+                    <>
+                      {returnOptions}
+                      <WorkflowPanel
+                        active={section === "workflow"}
+                        job={job}
+                        onJob={setJob}
+                        prompt={workflowPrompt}
+                        setPrompt={setWorkflowPrompt}
+                        presets={state.presets}
+                        catalog={catalog}
+                        host={host}
+                        serverWorkflows={serverWorkflows}
+                        serverUrl={workflowSourceUrl}
+                        scanBusy={workflowScanBusy}
+                        scanError={workflowScanError}
+                        refreshWorkflows={() =>
+                          refreshWorkflows(
+                            workflowSourceUrl || state.config.comfyUrl,
+                          )
+                        }
+                        onSave={async (preset) => {
+                          await save((latest) => ({
+                            presets: [
+                              preset,
+                              ...latest.presets.filter(
+                                (p) => p.id !== preset.id,
+                              ),
+                            ].slice(0, 100),
+                          }));
+                        }}
+                        onDelete={async (id) => {
+                          await save((latest) => ({
+                            presets: latest.presets.filter((p) => p.id !== id),
+                          }));
+                        }}
+                        openComfy={openComfy}
+                        notify={setNotice}
+                      />
+                    </>
+                  )}
+                </>
+              )}
+              <div className="page-footnote">
+                <span className="fine-divider" />
+                <span>独立第三方插件 · 本地优先</span>
+                <span className="fine-divider" />
+              </div>
             </div>
-          </div>
-        </main>
-        <footer className={`app-footer ${job ? "has-task" : ""}`}>
-          <TaskProgress
-            job={job}
-            error={jobError}
-            notify={setNotice}
-            interrupt={async () => {
-              if (job)
-                setJob(
-                  await requestHost<BasicJob>("job.interrupt", { id: job.id }),
-                );
-            }}
-            retry={async () => {
-              if (job)
-                setJob(
-                  await requestHost<BasicJob>("job.retry", { id: job.id }),
-                );
-            }}
-          />
-          <span className="comfdex-signature">Crafted by Wenzi.</span>
-        </footer>
-        {notice && (
-          <div className="toast" role="status">
-            <Icon name="info" size={17} />
-            <span>{notice}</span>
-            <button
-              className="icon-button"
-              aria-label="关闭提示"
-              onClick={() => setNotice("")}
-            >
-              <Icon name="close" size={14} />
-            </button>
-          </div>
-        )}
-        {settings && (
-          <ConnectionSettings
-            initialTab={settingsTab}
-            serviceId={settingsServiceId}
-            state={state}
-            save={save}
-            applyState={(next) => {
-              savedState.current = next;
-              setState(next);
-            }}
-            connection={connection}
-            message={connectionMessage}
-            connect={connect}
-            cancelCheck={stopConnectionCheck}
-            close={() => setSettings(false)}
-          />
-        )}
-      </div>
-    </WorkspaceContext.Provider>
+          ))}
+      </main>
+      <footer className={`app-footer ${job ? "has-task" : ""}`}>
+        <TaskProgress
+          job={job}
+          error={jobError}
+          notify={setNotice}
+          interrupt={async () => {
+            if (job)
+              setJob(
+                await requestHost<BasicJob>("job.interrupt", { id: job.id }),
+              );
+          }}
+          retry={async () => {
+            if (job)
+              setJob(await requestHost<BasicJob>("job.retry", { id: job.id }));
+          }}
+        />
+        <span className="comfdex-signature">Crafted by Wenzi.</span>
+      </footer>
+      {notice && (
+        <div className="toast" role="status">
+          <Icon name="info" size={17} />
+          <span>{notice}</span>
+          <button
+            className="icon-button"
+            aria-label="关闭提示"
+            onClick={() => setNotice("")}
+          >
+            <Icon name="close" size={14} />
+          </button>
+        </div>
+      )}
+      {settings && (
+        <ConnectionSettings
+          initialTab={settingsTab}
+          serviceId={settingsServiceId}
+          state={state}
+          save={save}
+          editService={editService}
+          connection={connection}
+          message={connectionMessage}
+          connect={connect}
+          cancelCheck={stopConnectionCheck}
+          close={() => setSettings(false)}
+        />
+      )}
+    </div>
   );
 }
 function WorkflowPanel({
+  active,
   job,
   onJob,
   prompt,
@@ -769,6 +782,7 @@ function WorkflowPanel({
   openComfy,
   notify,
 }: {
+  active: boolean;
   job: BasicJob | null;
   onJob: (job: BasicJob) => void;
   prompt: string;
@@ -810,9 +824,10 @@ function WorkflowPanel({
   const profile =
     descriptor.profiles?.find((item) => item.id === profileId) ??
     descriptor.profiles?.[0];
-  const activeWorkflow = workflow
-    ? selectWorkflowProfile(workflow, profile)
-    : undefined;
+  const activeWorkflow = useMemo(
+    () => (workflow ? selectWorkflowProfile(workflow, profile) : undefined),
+    [workflow, profile],
+  );
   const imageNodes = Object.entries(activeWorkflow ?? {}).filter(
     ([, node]) => node.class_type === "LoadImage",
   );
@@ -829,16 +844,20 @@ function WorkflowPanel({
     descriptor.declaration === "comfdex" ||
     !!descriptor.controls?.length ||
     !!profile;
-  const validation = activeWorkflow
-    ? validateWorkflow(activeWorkflow, catalog, {
-        deferredImageNodes: new Set([
-          ...(usePsInput && selectedInput ? [selectedInput] : []),
-          ...bindings
-            .filter((binding) => binding.source === "photoshop-layer")
-            .map((binding) => binding.nodeId),
-        ]),
-      })
-    : null;
+  const validation = useMemo(
+    () =>
+      activeWorkflow
+        ? validateWorkflow(activeWorkflow, catalog, {
+            deferredImageNodes: new Set([
+              ...(usePsInput && selectedInput ? [selectedInput] : []),
+              ...bindings
+                .filter((binding) => binding.source === "photoshop-layer")
+                .map((binding) => binding.nodeId),
+            ]),
+          })
+        : null,
+    [activeWorkflow, catalog, usePsInput, selectedInput, bindings],
+  );
   const extraControls = bindings
     .filter(
       (binding) =>
@@ -1136,6 +1155,7 @@ function WorkflowPanel({
       {sdpppCanvas && serverUrl && (
         <SdpppPanel
           key={`${serverUrl}:${workflowVersion}`}
+          visible={active}
           text={sdpppCanvas}
           serverUrl={serverUrl}
           name={name}

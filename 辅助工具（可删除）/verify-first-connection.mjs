@@ -288,9 +288,10 @@ try {
   mode="normal";await detect.click();await page.locator("dialog .connection-chip.ready").waitFor();
   assert.deepEqual(errors,[]);
   const report={checks,passed:checks.length,errors};
-  const target="D:/Comfyui/low memory/辅助工具（可删除）/四项修复_2026-11-07/";
-  await page.screenshot({path:target+"首次连接校验.png",animations:"disabled"});
-  await writeFile(target+"首次连接校验.json",JSON.stringify(report,null,2));
+  const target = new URL("./测试结果/", import.meta.url);
+  await mkdir(target, { recursive: true });
+  await page.screenshot({ path: fileURLToPath(new URL("首次连接校验.png", target)), animations: "disabled" });
+  await writeFile(new URL("首次连接校验.json", target), JSON.stringify(report, null, 2));
   console.log(JSON.stringify(report,null,2));
 } finally {
   await browser?.close();await new Promise(resolve=>server.close(resolve));

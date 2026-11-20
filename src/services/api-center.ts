@@ -1,10 +1,14 @@
 import { AppError } from "../core/errors";
+import { DEFAULT_CHAT_THINKING_LEVEL, isChatThinkingLevel } from "../core/prompt-chat";
+import type { ChatProgress, ChatStopSignal, ChatThinkingLevel } from "../core/prompt-chat";
 import { grsModels } from "./grsai";
 import type { GrsTask } from "./grsai";
 import { miniMaxAuthHint } from "./minimax";
 import { generateCompatibleImage, validateImageRequest } from "./image-api";
 import type { ImageGenerationRequest } from "./image-api";
 import { imageServiceError } from "./image-errors";
+import { readChatStream } from "./chat-stream";
+import { chatThinkingOptions } from "./chat-thinking";
 export type ApiCapability = "chat" | "vision" | "image-generate" | "image-edit";
 export type ApiProtocol = "openai-compatible" | "google-genai" | "grsai";
 export interface ApiModel {
@@ -24,6 +28,7 @@ export type UnifiedApiRequest =
   | {
       kind: "chat";
       modelId: string;
+      thinkingLevel?: ChatThinkingLevel;
       messages: Array<{
         role: "system" | "user" | "assistant";
         text: string;
@@ -44,7 +49,11 @@ export type UnifiedApiResult =
   | { kind: "image"; assets: Array<{ bytes: Uint8Array; mime: string }> };
 export interface UnifiedApiAdapter {
   listModels(): Promise<ApiModel[]>;
-  execute(request: UnifiedApiRequest): Promise<UnifiedApiResult>;
+  execute(
+    request: UnifiedApiRequest,
+    onProgress?: (progress: ChatProgress) => void,
+    signal?: ChatStopSignal,
+  ): Promise<UnifiedApiResult>;
 }
 export function normalizeApiUrl(value: string): string {
   let url: URL;
@@ -155,7 +164,10 @@ export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
     } = {},
     timeoutMs = 12000,
     maxResponseChars = 2 * 1024 * 1024,
+    onProgress?: (progress: ChatProgress) => void,
+    signal?: ChatStopSignal,
   ): Promise<any> {
+    if (signal?.aborted) throw new AppError("CHAT_STOPPED", "已停止回复。");
     const service = validateApiService(this.service);
     if (!this.allowedOrigins.includes(new URL(service.baseUrl).origin))
       throw new AppError(
@@ -172,6 +184,11 @@ export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
         ? undefined
         : new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    let ended = false;
+    let reportedThinking = false;
+    let resetIdle: (() => void) | undefined;
+    let stop: (() => void) | undefined;
     try {
       const operation = async () => {
         const headers: Record<string, string> =
@@ -184,6 +201,31 @@ export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
           signal: controller?.signal,
           redirect: "error",
         });
+        if (
+          onProgress &&
+          response.ok &&
+          response.headers
+            .get("content-type")
+            ?.toLowerCase()
+            .includes("text/event-stream")
+        ) {
+          const streamedText = await readChatStream(
+            response,
+            service.protocol === "google-genai",
+            (progress) => {
+              if (ended) return;
+              resetIdle?.();
+              if (progress.phase === "thinking") {
+                if (reportedThinking) return;
+                reportedThinking = true;
+              }
+              onProgress(progress);
+            },
+            maxResponseChars,
+            controller?.signal ?? signal,
+          );
+          return { streamedText };
+        }
         const body = await response.text();
         if (body.length > maxResponseChars)
           throw new AppError(
@@ -201,6 +243,12 @@ export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
             providerEvidence ?? body,
             response.status,
           );
+          if (onProgress && classified?.code === "API_TIMEOUT")
+            throw new AppError(
+              "API_PROVIDER_TIMEOUT",
+              "模型服务或中转网关报告超时，请检查服务状态后重试。",
+              true,
+            );
           if (classified) throw classified;
         }
         if (!response.ok)
@@ -239,14 +287,45 @@ export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
         return data;
       };
       const timeout = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          reject(
-            new AppError("API_TIMEOUT", "API 响应超时，请稍后重试。", true),
-          );
+        const expire = (message: string) => {
+          ended = true;
+          reject(new AppError("API_TIMEOUT", message, true));
           controller?.abort();
+        };
+        timer = setTimeout(() => {
+          expire(
+            onProgress
+              ? "等待模型首段响应超过 180 秒，请检查服务状态后重试。"
+              : "API 响应超时，请稍后重试。",
+          );
         }, timeoutMs);
+        if (onProgress) {
+          resetIdle = () => {
+            clearTimeout(timer);
+            timer = setTimeout(
+              () => expire("模型连续 90 秒没有继续响应，本次回复已结束。"),
+              90000,
+            );
+          };
+          deadline = setTimeout(
+            () => expire("模型回复超过 10 分钟，本次请求已结束。"),
+            600000,
+          );
+        }
       });
-      return await Promise.race([operation(), timeout]);
+      const stopped =
+        signal &&
+        new Promise<never>((_, reject) => {
+          stop = () => {
+            ended = true;
+            reject(new AppError("CHAT_STOPPED", "已停止回复。"));
+            controller?.abort();
+          };
+          signal.addEventListener("abort", stop, { once: true });
+        });
+      return await Promise.race(
+        stopped ? [operation(), timeout, stopped] : [operation(), timeout],
+      );
     } catch (error) {
       if (error instanceof AppError) throw error;
       const message =
@@ -264,7 +343,9 @@ export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
         true,
       );
     } finally {
+      if (stop) signal?.removeEventListener("abort", stop);
       clearTimeout(timer);
+      clearTimeout(deadline);
     }
   }
   async listModels(): Promise<ApiModel[]> {
@@ -376,7 +457,11 @@ export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
       throw new AppError("API_IMAGE_TASK", "云端任务标识无效。");
     return this.request(`/api/result?id=${encodeURIComponent(id)}`);
   }
-  async execute(request: UnifiedApiRequest): Promise<UnifiedApiResult> {
+  async execute(
+    request: UnifiedApiRequest,
+    onProgress?: (progress: ChatProgress) => void,
+    signal?: ChatStopSignal,
+  ): Promise<UnifiedApiResult> {
     if (request.kind !== "chat")
       throw new AppError(
         "API_EXECUTION_PENDING",
@@ -446,9 +531,36 @@ export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
         "请选用已标记“看图”能力的 LLM，并通过发送按钮提交附图。",
       );
     let path = "/chat/completions";
+    const thinkingLevel = request.thinkingLevel ?? DEFAULT_CHAT_THINKING_LEVEL;
+    if (!isChatThinkingLevel(thinkingLevel))
+      throw new AppError("API_THINKING", "请选择有效的思考强度。");
+    const thinking = chatThinkingOptions(
+      service,
+      request.modelId,
+      thinkingLevel,
+    );
+    let messages = request.messages;
+    if (request.thinkingLevel !== undefined && thinking.guidance) {
+      const systemIndex = messages.findIndex(
+        (message) => message.role === "system",
+      );
+      if (systemIndex < 0 && messages.length < 40) {
+        messages = [{ role: "system", text: thinking.guidance }, ...messages];
+      } else {
+        const index =
+          systemIndex >= 0
+            ? systemIndex
+            : messages.findIndex((message) => message.role === "user");
+        messages = messages.map((message, i) =>
+          i === index
+            ? { ...message, text: message.text + "\n\n" + thinking.guidance }
+            : message,
+        );
+      }
+    }
     let body: unknown = {
       model: request.modelId,
-      messages: request.messages.map((message) => ({
+      messages: messages.map((message) => ({
         role: message.role,
         content: message.images?.length
           ? [
@@ -460,17 +572,18 @@ export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
             ]
           : message.text,
       })),
-      stream: false,
+      stream: Boolean(onProgress),
+      ...thinking.parameters,
     };
     if (service.protocol === "google-genai") {
-      path = `/models/${encodeURIComponent(request.modelId.replace(/^models\//, ""))}:generateContent`;
-      const system = request.messages
+      path = `/models/${encodeURIComponent(request.modelId.replace(/^models\//, ""))}:${onProgress ? "streamGenerateContent?alt=sse" : "generateContent"}`;
+      const system = messages
         .filter((message) => message.role === "system")
         .map((message) => message.text)
         .join("\n");
       body = {
         ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
-        contents: request.messages
+        contents: messages
           .filter((message) => message.role !== "system")
           .map((message) => ({
             role: message.role === "assistant" ? "model" : "user",
@@ -484,34 +597,45 @@ export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
               })),
             ],
           })),
+        ...thinking.parameters,
       };
     }
     const data = await this.request(
       path,
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(onProgress ? { Accept: "text/event-stream" } : {}),
+        },
         body: JSON.stringify(body),
       },
-      90000,
+      onProgress || thinking.parameters || request.thinkingLevel !== undefined
+        ? 180000
+        : 90000,
+      undefined,
+      onProgress,
+      signal,
     );
     const content = data?.choices?.[0]?.message?.content;
     const text =
-      service.protocol === "google-genai"
-        ? data?.candidates?.[0]?.content?.parts
-            ?.filter(
-              (part: any) => !part.thought && typeof part.text === "string",
-            )
-            .map((part: any) => part.text)
-            .join("")
-        : typeof content === "string"
-          ? content
-          : Array.isArray(content)
+      typeof data?.streamedText === "string"
+        ? data.streamedText
+        : service.protocol === "google-genai"
+          ? data?.candidates?.[0]?.content?.parts
+              ?.filter(
+                (part: any) => !part.thought && typeof part.text === "string",
+              )
+              .map((part: any) => part.text)
+              .join("")
+          : typeof content === "string"
             ? content
-                .filter((part: any) => typeof part?.text === "string")
-                .map((part: any) => part.text)
-                .join("")
-            : undefined;
+            : Array.isArray(content)
+              ? content
+                  .filter((part: any) => typeof part?.text === "string")
+                  .map((part: any) => part.text)
+                  .join("")
+              : undefined;
     if (typeof text !== "string" || !text.trim())
       throw new AppError(
         "API_CHAT_RESPONSE",

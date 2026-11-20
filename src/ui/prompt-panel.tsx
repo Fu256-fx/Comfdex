@@ -1,23 +1,35 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { StoredState } from "../types";
 import { createUuid } from "../core/id";
-import { readableError } from "../core/errors";
+import { AppError, readableError } from "../core/errors";
 import {
+  CHAT_REQUEST_TIMEOUT_MS,
+  CHAT_THINKING_LABELS,
+  DEFAULT_CHAT_THINKING_LEVEL,
+  MAX_CHAT_IMAGES,
   chatContext,
+  isChatThinkingLevel,
   newConversation,
   parsePromptSkill,
 } from "../core/prompt-chat";
 import type {
   ChatImage,
   ChatMessage,
+  ChatSkillSnapshot,
   PromptConversation,
   PromptSkill,
 } from "../core/prompt-chat";
 import { builtinSkills } from "../data/builtin-skills";
 import { promptChatStore } from "../services/prompt-chat-store";
 import { ApiCenter } from "../services/api-center";
+import { chatThinkingOptions } from "../services/chat-thinking";
 import { isPhotoshopHost, requestHost } from "../services/bridge";
-import { droppedSkillFiles, skillsFromFiles } from "./skill-import";
+import {
+  droppedSkillFiles,
+  isSkillFile,
+  skillsFromFiles,
+} from "./skill-import";
+import { chatImagePng, isChatImageFile } from "./chat-image-file";
 import { promptTemplates } from "./catalog";
 import { Icon } from "./icons";
 
@@ -109,14 +121,18 @@ function ChatText({ text }: { text: string }) {
 }
 
 export function PromptPanel({
+  active,
   state,
   saveSkills,
   onSend,
   notify,
   openSettings,
 }: {
+  active: boolean;
   state: StoredState;
-  saveSkills: (skills: PromptSkill[]) => Promise<void>;
+  saveSkills: (
+    update: (skills: PromptSkill[]) => PromptSkill[],
+  ) => Promise<void>;
   onSend: (target: "workflow" | "cloud", text: string) => void;
   notify: (text: string) => void;
   openSettings: () => void;
@@ -125,26 +141,48 @@ export function PromptPanel({
   const [drawer, setDrawer] = useState<"history" | "skills" | null>(null);
   const [search, setSearch] = useState("");
   const [error, setError] = useState("");
+  const [liveReply, setLiveReply] = useState<{
+    id: string;
+    text: string;
+    thinking: boolean;
+  }>();
+  const followReply = useRef(true);
+  const abortReply = useRef<AbortController>();
+  const [completeRetry, setCompleteRetry] = useState<{
+    id: string;
+    message: ChatMessage;
+  }>();
   const sendingId = store.pendingId;
   const capturing = store.capturing;
   const [importing, setImporting] = useState(false);
-  const [dragging, setDragging] = useState(false);
+  const importingSkill = useRef(false);
+  const [importError, setImportError] = useState("");
+  const [dragging, setDragging] = useState<"image" | "files" | null>(null);
   const [editor, setEditor] = useState<{
     id?: string;
     name: string;
+    description?: string;
     content: string;
   } | null>(null);
   const [savingSkill, setSavingSkill] = useState(false);
+  const [skillError, setSkillError] = useState("");
+  const editorDialog = useRef<HTMLDialogElement>(null);
+  const drawerElement = useRef<HTMLElement>(null);
   const blank = useRef(newConversation());
   const composer = useRef<HTMLTextAreaElement>(null);
   const messagesEnd = useRef<HTMLDivElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const folderInput = useRef<HTMLInputElement | null>(null);
   const dragCount = useRef(0);
   const data = store.data;
   const conversation =
     data?.conversations.find((c) => c.id === data.activeId) ?? blank.current;
-  const allSkills = [...builtinSkills, ...state.promptSkills];
-  const skill = allSkills.find((s) => s.id === conversation.skillId);
+  const allSkills = [...state.promptSkills, ...builtinSkills];
+  const skillSnapshots = data?.skillSnapshots;
+  const skill =
+    (conversation.draftSkillRef
+      ? skillSnapshots?.[conversation.draftSkillRef]
+      : undefined) ?? allSkills.find((s) => s.id === conversation.skillId);
   const models = new ApiCenter(state.apiServices).modelsFor("chat");
   const selected =
     models.find(
@@ -154,6 +192,11 @@ export function PromptPanel({
   const modelKey = selected
     ? `${selected.service.id}:${selected.model.id}`
     : "";
+  const thinkingLevel =
+    conversation.thinkingLevel ?? DEFAULT_CHAT_THINKING_LEVEL;
+  const thinking =
+    selected &&
+    chatThinkingOptions(selected.service, selected.model.id, thinkingLevel);
   const context = chatContext(conversation.messages);
   const hasImages =
     conversation.images.length > 0 || context.some((m) => m.images.length > 0);
@@ -176,36 +219,87 @@ export function PromptPanel({
     return unsubscribe;
   }, []);
   useEffect(() => {
-    messagesEnd.current?.scrollIntoView({ behavior: "auto", block: "end" });
-  }, [conversation.id, conversation.messages.length, sendingId]);
+    const messages = messagesEnd.current?.parentElement;
+    if (active && messages && conversation.messages.length)
+      messages.scrollTop = messages.scrollHeight;
+  }, [conversation.id, conversation.messages.length, sendingId, active]);
+  useLayoutEffect(() => {
+    const messages = messagesEnd.current?.parentElement;
+    if (
+      active &&
+      messages &&
+      liveReply?.id === conversation.id &&
+      followReply.current
+    )
+      messages.scrollTop = messages.scrollHeight;
+  }, [liveReply, conversation.id, active]);
   useEffect(() => {
     const textarea = composer.current;
-    if (textarea) {
+    if (textarea && active) {
       textarea.style.height = "auto";
       textarea.style.height = `${Math.min(150, Math.max(68, textarea.scrollHeight))}px`;
     }
-  }, [conversation.draft, conversation.id]);
+  }, [conversation.draft, conversation.id, active]);
+  const editingSkill = editor !== null;
   useEffect(() => {
+    if (!active || editingSkill) return;
     function escape(event: KeyboardEvent) {
-      if (event.key === "Escape") {
-        setEditor(null);
+      if (
+        event.key === "Escape" &&
+        !event.defaultPrevented &&
+        !document.querySelector("dialog[open]")
+      )
         setDrawer(null);
-      }
     }
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
-  }, []);
+  }, [active, editingSkill]);
+  useLayoutEffect(() => {
+    if (!editingSkill) return;
+    const dialog = editorDialog.current;
+    const opener = document.activeElement as HTMLElement | null;
+    dialog?.showModal();
+    dialog?.querySelector("input")?.focus();
+    return () => {
+      dialog?.close();
+      opener?.focus({ preventScroll: true });
+    };
+  }, [editingSkill]);
+  useLayoutEffect(() => {
+    if (active && drawer)
+      drawerElement.current
+        ?.querySelector(".chat-drawer-heading")
+        ?.scrollIntoView({ block: "nearest" });
+  }, [active, drawer]);
+
+  function openEditor(draft: NonNullable<typeof editor>) {
+    setSkillError("");
+    setEditor(draft);
+  }
+  function closeEditor() {
+    editorDialog.current?.close();
+    setEditor(null);
+  }
 
   function patchConversation(
     id: string,
     change: (c: PromptConversation) => PromptConversation,
     create?: PromptConversation,
+    snapshot?: { ref: string; skill: ChatSkillSnapshot },
   ) {
     promptChatStore.update((current) => {
       const exists = current.conversations.some((c) => c.id === id);
       return {
         ...current,
         activeId: current.activeId || id,
+        ...(snapshot
+          ? {
+              skillSnapshots: {
+                ...current.skillSnapshots,
+                [snapshot.ref]: snapshot.skill,
+              },
+            }
+          : {}),
         conversations: exists
           ? current.conversations.map((c) => (c.id === id ? change(c) : c))
           : create
@@ -237,31 +331,83 @@ export function PromptPanel({
     composer.current?.focus();
   }
   async function send() {
-    if (!canSend || !selected) return;
+    if (!canSend || !selected || !data || promptChatStore.get().pendingId)
+      return;
     const id = conversation.id;
+    const complete = conversation.replyMode === "complete";
+    const skillRef = skill
+      ? (Object.entries(skillSnapshots ?? {}).find(
+          ([, saved]) =>
+            saved.id === skill.id &&
+            saved.name === skill.name &&
+            saved.content === skill.content,
+        )?.[0] ?? createUuid())
+      : null;
     const user: ChatMessage = {
       id: createUuid(),
       role: "user",
       text: conversation.draft.trim() || "请根据这张图片帮我整理修图提示词。",
       images: conversation.images,
+      skillRef,
+      thinkingLevel,
     };
     if (conversation.messages.length >= 298) {
       setError("这个对话已达 300 条消息，请新建对话继续。");
       return;
     }
     const nextMessages = [...conversation.messages, user];
-    const chosenSkill = skill;
+    const chosenSkill = skill && {
+      id: skill.id,
+      name: skill.name,
+      content: skill.content,
+    };
+    const answerId = createUuid();
+    const controller = new AbortController();
+    abortReply.current = controller;
+    let text = "";
+    let thinking = false;
+    let frame: number | undefined;
+    let completed = false;
+    function storeReply(reply: string, incomplete = false) {
+      patchConversation(id, (c) => ({
+        ...c,
+        messages: [
+          ...c.messages,
+          {
+            id: answerId,
+            role: "assistant",
+            text: reply,
+            images: [],
+            ...(incomplete ? { incomplete: true as const } : {}),
+          },
+        ],
+        updatedAt: Date.now(),
+      }));
+    }
     promptChatStore.setPending(id);
+    followReply.current = true;
     setError("");
-    patch({
-      messages: nextMessages,
-      draft: "",
-      images: [],
-      modelKey,
-      title: conversation.messages.length
-        ? conversation.title
-        : user.text.slice(0, 28),
-    });
+    setCompleteRetry(undefined);
+    patchConversation(
+      id,
+      (c) => ({
+        ...c,
+        messages: nextMessages,
+        draft: "",
+        images: [],
+        thinkingLevel: undefined,
+        modelKey,
+        updatedAt: Date.now(),
+        title:
+          conversation.title !== "新对话" || conversation.messages.length
+            ? conversation.title
+            : user.text.slice(0, 28),
+      }),
+      conversation,
+      skillRef && chosenSkill
+        ? { ref: skillRef, skill: chosenSkill }
+        : undefined,
+    );
     try {
       await promptChatStore.flush();
       const recent = chatContext(nextMessages);
@@ -270,6 +416,7 @@ export function PromptPanel({
         {
           id: selected.service.id,
           modelId: selected.model.id,
+          thinkingLevel,
           messages: [
             {
               role: "system",
@@ -286,46 +433,95 @@ export function PromptPanel({
             })),
           ],
           uploadConsent: true,
+          stream: !complete,
         },
-        100000,
+        CHAT_REQUEST_TIMEOUT_MS,
+        complete
+          ? undefined
+          : (progress) => {
+              if (progress.phase === "answer")
+                text = (text + progress.delta).slice(0, 20000);
+              else if (thinking) return;
+              else thinking = true;
+              if (frame === undefined)
+                frame = requestAnimationFrame(() => {
+                  frame = undefined;
+                  setLiveReply({ id, text, thinking });
+                });
+            },
+        controller.signal,
       );
-      patchConversation(id, (c) => ({
-        ...c,
-        messages: [
-          ...c.messages,
-          {
-            id: createUuid(),
-            role: "assistant",
-            text: result.text,
-            images: [],
-          },
-        ],
-        updatedAt: Date.now(),
-      }));
+      storeReply(result.text);
+      completed = true;
       await promptChatStore.flush();
     } catch (failure) {
-      setError(readableError(failure));
+      if (!completed && text.trim()) {
+        storeReply(text, true);
+        void promptChatStore.flush().catch(() => {});
+      }
+      if (failure instanceof AppError && failure.code === "CHAT_STOPPED") {
+        notify(
+          text.trim() ? "已停止回复，已收到的文字已保留。" : "已停止回复。",
+        );
+      } else if (promptChatStore.get().data?.activeId === id) {
+        setError(readableError(failure));
+        if (
+          !complete &&
+          failure instanceof AppError &&
+          [
+            "API_CHAT_EMPTY_STREAM",
+            "API_CHAT_STREAM",
+            "API_CHAT_RESPONSE",
+          ].includes(failure.code)
+        )
+          setCompleteRetry({ id, message: user });
+      }
     } finally {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      setLiveReply(undefined);
+      abortReply.current = undefined;
       promptChatStore.setPending("");
     }
   }
-  async function retryLast() {
-    if (
-      busy ||
-      conversation.messages[conversation.messages.length - 1]?.role !== "user"
-    )
+  function editMessage(
+    message: ChatMessage,
+    complete = conversation.replyMode === "complete",
+  ) {
+    if (busy || !data) return;
+    if (data.conversations.length >= 100) {
+      setError("最多保存 100 个对话，请先删除部分对话。");
       return;
-    const last = conversation.messages[conversation.messages.length - 1];
-    patch({
-      draft: last.text,
-      images: last.images,
-      messages: conversation.messages.slice(0, -1),
-    });
+    }
+    const index = conversation.messages.findIndex(
+      (item) => item.id === message.id,
+    );
+    if (index < 0) return;
+    const next = {
+      ...newConversation(),
+      title: `${conversation.title.slice(0, 90)} · 编辑`,
+      modelKey: conversation.modelKey,
+      draft: message.text,
+      images: message.images,
+      messages: conversation.messages.slice(0, index),
+      draftSkillRef: message.skillRef ?? undefined,
+      replyMode: complete ? "complete" : undefined,
+      thinkingLevel: message.thinkingLevel,
+    } satisfies PromptConversation;
+    promptChatStore.update((current) => ({
+      ...current,
+      activeId: next.id,
+      conversations: [...current.conversations, next],
+    }));
     setError("");
+    notify(
+      complete
+        ? "已复制到新对话，可修改后用完整回复模式发送。"
+        : "已复制到新对话，修改后即可发送。",
+    );
     composer.current?.focus();
   }
   async function capture() {
-    if (capturing || conversation.images.length >= 4) return;
+    if (busy || conversation.images.length >= MAX_CHAT_IMAGES) return;
     const id = conversation.id;
     const original = conversation;
     promptChatStore.setCapturing(true);
@@ -341,7 +537,7 @@ export function PromptPanel({
         id,
         (c) => ({
           ...c,
-          images: [...c.images, result.image].slice(0, 4),
+          images: [...c.images, result.image].slice(0, MAX_CHAT_IMAGES),
           updatedAt: Date.now(),
         }),
         original,
@@ -356,57 +552,105 @@ export function PromptPanel({
       promptChatStore.setCapturing(false);
     }
   }
-  async function importSkills(skills: PromptSkill[]) {
-    const additions = skills.filter(
-      (s, index) =>
-        !allSkills.some((existing) => existing.content === s.content) &&
-        !skills
-          .slice(0, index)
-          .some((existing) => existing.content === s.content),
-    );
-    if (state.promptSkills.length + additions.length > 100)
-      throw new Error("最多保存 100 个自定义 SKILL，请先删除部分模板。");
-    await saveSkills([...state.promptSkills, ...additions]);
-    setDrawer("skills");
-    notify(
-      additions.length
-        ? `已导入 ${additions.length} 个 SKILL。`
-        : "这些 SKILL 已在库中。",
-    );
-  }
-  async function importFiles(files: File[]) {
-    setImporting(true);
-    setError("");
-    try {
-      await importSkills(await skillsFromFiles(files));
-    } catch (failure) {
-      setError(readableError(failure));
-    } finally {
-      setImporting(false);
-    }
-  }
-  async function pickSkills() {
-    if (!isPhotoshopHost()) {
-      fileInput.current?.click();
+  async function attachImages(files: File[]) {
+    if (!data || !isPhotoshopHost()) {
+      setError("请在 Photoshop 的 Comfdex 面板中拖入附图。");
       return;
     }
-    setImporting(true);
+    const current = promptChatStore.get();
+    if (current.capturing || current.pendingId) {
+      setError("请等当前图片读取或回复结束，再拖入图片。");
+      return;
+    }
+    if (conversation.images.length + files.length > MAX_CHAT_IMAGES) {
+      setError(`每条消息最多加入 ${MAX_CHAT_IMAGES} 张附图。`);
+      return;
+    }
+    const id = conversation.id;
+    const imageErrors: string[] = [];
+    let added = 0;
+    promptChatStore.setCapturing(true);
     setError("");
     try {
-      const files = await requestHost<{ name: string; text: string }[]>(
-        "skill.pick",
-        undefined,
-        300000,
-      );
-      if (files.length)
-        await importSkills(
-          files.map((file) => parsePromptSkill(file.text, file.name)),
-        );
+      for (const file of files) {
+        try {
+          const dataUrl = await chatImagePng(file);
+          const image = await requestHost<ChatImage>(
+            "chat.importImage",
+            { cacheId: data.cacheId, label: file.name, dataUrl },
+            30000,
+          );
+          if (promptChatStore.get().data?.cacheId !== data.cacheId)
+            throw new Error("对话缓存已更改，请重新拖入图片。");
+          rememberPreview(image.name, dataUrl);
+          patchConversation(
+            id,
+            (c) => ({
+              ...c,
+              images: [...c.images, image],
+              updatedAt: Date.now(),
+            }),
+            conversation,
+          );
+          added++;
+        } catch (failure) {
+          imageErrors.push(readableError(failure));
+        }
+      }
+      if (added) await promptChatStore.flush();
+      if (imageErrors.length) setError(imageErrors.join(" "));
+      if (active && promptChatStore.get().data?.activeId === id)
+        composer.current?.focus();
     } catch (failure) {
       setError(readableError(failure));
     } finally {
+      promptChatStore.setCapturing(false);
+    }
+  }
+  async function importSkills(
+    read: () => Promise<PromptSkill[]>,
+    showDrawer = true,
+  ) {
+    if (importingSkill.current) return;
+    importingSkill.current = true;
+    setImporting(true);
+    setImportError("");
+    if (showDrawer) setDrawer("skills");
+    try {
+      const skills = await read();
+      if (!skills.length) return;
+      let added = 0;
+      await saveSkills((current) => {
+        const seen = new Set(
+          [...builtinSkills, ...current].map((item) => item.content),
+        );
+        const additions = skills.filter((item) => {
+          if (seen.has(item.content)) return false;
+          seen.add(item.content);
+          return true;
+        });
+        if (current.length + additions.length > 100)
+          throw new Error("最多保存 100 个自定义 SKILL，请先删除部分模板。");
+        added = additions.length;
+        return [...additions, ...current];
+      });
+      setSearch("");
+      notify(added ? `已导入 ${added} 个 SKILL。` : "这些 SKILL 已在库中。");
+    } catch (failure) {
+      (showDrawer ? setImportError : setError)(readableError(failure));
+    } finally {
+      importingSkill.current = false;
       setImporting(false);
     }
+  }
+  function pickSkills(folder = false) {
+    if (!isPhotoshopHost()) {
+      (folder ? folderInput : fileInput).current?.click();
+      return;
+    }
+    void importSkills(() =>
+      requestHost<PromptSkill[]>("skill.pick", { folder }, 300000),
+    );
   }
   function fillDraft(text: string) {
     patch({
@@ -431,6 +675,10 @@ export function PromptPanel({
       .toLowerCase()
       .includes(search.toLowerCase()),
   );
+  const retryMessage =
+    completeRetry?.id === conversation.id && error
+      ? completeRetry.message
+      : undefined;
 
   return (
     <section
@@ -440,7 +688,13 @@ export function PromptPanel({
         if (event.dataTransfer.types.includes("Files")) {
           event.preventDefault();
           dragCount.current++;
-          setDragging(true);
+          setDragging(
+            Array.from(event.dataTransfer.items).some((item) =>
+              isChatImageFile({ name: "", type: item.type }),
+            )
+              ? "image"
+              : "files",
+          );
         }
       }}
       onDragOver={(event) => {
@@ -451,18 +705,33 @@ export function PromptPanel({
       }}
       onDragLeave={() => {
         dragCount.current = Math.max(0, dragCount.current - 1);
-        if (!dragCount.current) setDragging(false);
+        if (!dragCount.current) setDragging(null);
       }}
       onDrop={(event) => {
         event.preventDefault();
         dragCount.current = 0;
-        setDragging(false);
-        if (event.dataTransfer.types.includes("Files")) {
-          const pending = droppedSkillFiles(event.dataTransfer);
-          void pending
-            .then(importFiles)
-            .catch((failure) => setError(readableError(failure)));
-        }
+        setDragging(null);
+        const transfer = event.dataTransfer;
+        if (!transfer.types.includes("Files")) return;
+        const items = Array.from(transfer.items);
+        const files = transfer.files.length
+          ? Array.from(transfer.files)
+          : items.flatMap((item) => {
+              const file = item.getAsFile();
+              return file ? [file] : [];
+            });
+        const images = files.filter(isChatImageFile);
+        const hasSkill =
+          files.some(isSkillFile) ||
+          items.some((item) => item.webkitGetAsEntry?.()?.isDirectory);
+        if (images.length) void attachImages(images);
+        if (hasSkill)
+          void importSkills(
+            async () => skillsFromFiles(await droppedSkillFiles(transfer)),
+            !images.length,
+          );
+        if (!images.length && !hasSkill)
+          setError("请拖入图片、SKILL 文件或包含 SKILL.md 的文件夹。");
       }}
     >
       <div className="chat-toolbar">
@@ -488,10 +757,15 @@ export function PromptPanel({
         </button>
       </div>
       <div
-        className="chat-messages"
+        className={`chat-messages ${conversation.messages.length ? "" : "is-empty"}`}
         role="log"
         aria-label="对话消息"
         aria-live="polite"
+        onScroll={(event) => {
+          const log = event.currentTarget;
+          followReply.current =
+            log.scrollHeight - log.scrollTop - log.clientHeight < 48;
+        }}
       >
         {!data ? (
           <div className="chat-empty">
@@ -512,7 +786,7 @@ export function PromptPanel({
               <Icon name="spark" size={27} />
             </div>
             <h2>聊聊你想怎么改。</h2>
-            <p>写下想法，或把 PS 选区加入对话。</p>
+            <p>写下想法、拖入图片，或加入 PS 选区。</p>
             <div className="chat-starters">
               <button onClick={() => fillDraft("帮我把修图想法整理成提示词：")}>
                 整理修图想法
@@ -525,72 +799,126 @@ export function PromptPanel({
             </div>
           </div>
         ) : (
-          conversation.messages.map((message) => (
-            <article
-              className={`chat-message ${message.role}`}
-              key={message.id}
-            >
-              <span className="chat-speaker">
-                {message.role === "user" ? "你" : "Comfdex"}
-              </span>
-              {!!message.images.length && (
-                <div className="chat-images">
-                  {message.images.map((image) => (
-                    <ChatImageView image={image} key={image.name} />
-                  ))}
-                </div>
-              )}
-              <ChatText text={message.text} />
-              <div className="chat-message-actions">
-                <button
-                  className="text-button"
-                  aria-label={`复制${message.role === "assistant" ? "回复" : "消息"}`}
-                  onClick={() => void copy(message.text)}
-                >
-                  <Icon name="copy" size={13} />
-                  复制
-                </button>
-                {message.role === "assistant" && (
-                  <details className="chat-result-menu">
-                    <summary>
-                      使用回复
-                      <Icon name="chevron" size={12} />
-                    </summary>
-                    <div>
-                      <button onClick={() => onSend("workflow", message.text)}>
-                        发送至自定义工作流
-                      </button>
-                      <button onClick={() => onSend("cloud", message.text)}>
-                        发送至云端生图
-                      </button>
-                      <button
-                        onClick={(event) => {
-                          event.currentTarget
-                            .closest("details")
-                            ?.removeAttribute("open");
-                          setEditor({
-                            name: "自定义提示词",
-                            content: message.text,
-                          });
-                        }}
-                      >
-                        保存为 SKILL
-                      </button>
-                    </div>
-                  </details>
+          conversation.messages.map((message) => {
+            const sentSkill = message.skillRef
+              ? skillSnapshots?.[message.skillRef]
+              : undefined;
+            return (
+              <article
+                className={`chat-message ${message.role}`}
+                key={message.id}
+              >
+                <span className="chat-speaker">
+                  {message.role === "user" ? "你" : "Comfdex"}
+                </span>
+                {message.thinkingLevel && (
+                  <div className="chat-message-skill">
+                    思考 · {CHAT_THINKING_LABELS[message.thinkingLevel]}
+                  </div>
                 )}
-              </div>
+                {!!message.images.length && (
+                  <div className="chat-images">
+                    {message.images.map((image) => (
+                      <ChatImageView image={image} key={image.name} />
+                    ))}
+                  </div>
+                )}
+                <ChatText text={message.text} />
+                {message.role === "user" &&
+                  (sentSkill ? (
+                    <details className="chat-message-skill">
+                      <summary>
+                        <Icon name="style" size={12} /> SKILL · {sentSkill.name}
+                      </summary>
+                      <div>{sentSkill.content}</div>
+                    </details>
+                  ) : (
+                    <div className="chat-message-skill">
+                      {message.skillRef === null
+                        ? "未使用 SKILL"
+                        : "SKILL 未记录"}
+                    </div>
+                  ))}
+                {message.incomplete && (
+                  <p className="chat-message-skill">
+                    回复中断 · 已保留收到的文字
+                  </p>
+                )}
+                <div className="chat-message-actions">
+                  <button
+                    className="text-button"
+                    aria-label={`复制${message.role === "assistant" ? "回复" : "消息"}`}
+                    onClick={() => void copy(message.text)}
+                  >
+                    <Icon name="copy" size={13} />
+                    复制
+                  </button>
+                  {message.role === "user" ? (
+                    <button
+                      className="text-button"
+                      disabled={busy}
+                      onClick={() => editMessage(message)}
+                    >
+                      <Icon name="edit" size={13} />
+                      编辑并重发
+                    </button>
+                  ) : (
+                    <details className="chat-result-menu">
+                      <summary>
+                        使用回复
+                        <Icon name="chevron" size={12} />
+                      </summary>
+                      <div>
+                        <button
+                          onClick={() => onSend("workflow", message.text)}
+                        >
+                          发送至自定义工作流
+                        </button>
+                        <button onClick={() => onSend("cloud", message.text)}>
+                          发送至云端生图
+                        </button>
+                        <button
+                          onClick={(event) => {
+                            event.currentTarget
+                              .closest("details")
+                              ?.removeAttribute("open");
+                            openEditor({
+                              name: "自定义提示词",
+                              content: message.text,
+                            });
+                          }}
+                        >
+                          保存为 SKILL
+                        </button>
+                      </div>
+                    </details>
+                  )}
+                </div>
+              </article>
+            );
+          })
+        )}
+        {sendingId === conversation.id &&
+          (liveReply?.id === conversation.id && liveReply.text ? (
+            <article
+              className="chat-message assistant chat-live-reply"
+              aria-live="off"
+            >
+              <span className="chat-speaker">Comfdex</span>
+              <ChatText text={liveReply.text} />
             </article>
-          ))
-        )}
-        {sendingId === conversation.id && (
-          <div className="chat-thinking" role="status">
-            <span />
-            <span />
-            <span />
-            正在思考
-          </div>
-        )}
+          ) : (
+            <div className="chat-thinking" role="status">
+              <span />
+              <span />
+              <span />
+              {liveReply?.thinking && liveReply.id === conversation.id
+                ? "模型正在推理"
+                : conversation.replyMode === "complete"
+                  ? "等待完整回复"
+                  : "等待模型响应"}
+            </div>
+          ))}
         {conversation.messages.length > context.length && (
           <p className="chat-context-note">
             本轮使用最近 {context.length} 条消息作为上下文，完整记录保留在本机。
@@ -610,18 +938,26 @@ export function PromptPanel({
           </button>
         </div>
       )}
-      {conversation.messages[conversation.messages.length - 1]?.role ===
-        "user" &&
-        !busy && (
+      {retryMessage && !busy && (
+        <button
+          className="text-button chat-retry-mode"
+          onClick={() => editMessage(retryMessage, true)}
+        >
+          改用完整回复，编辑后重发
+        </button>
+      )}
+      <div className="chat-composer">
+        {conversation.replyMode === "complete" && (
           <button
-            className="text-button chat-retry"
-            onClick={() => void retryLast()}
+            className="text-button chat-retry-mode"
+            aria-label="恢复流式回复"
+            title="点击恢复流式回复"
+            onClick={() => patch({ replyMode: undefined })}
+            disabled={busy}
           >
-            <Icon name="refresh" size={13} />
-            取回上一条，编辑后重发
+            完整回复 <Icon name="close" size={12} />
           </button>
         )}
-      <div className="chat-composer">
         {!!conversation.images.length && (
           <div className="chat-attachments">
             {conversation.images.map((image) => (
@@ -651,7 +987,7 @@ export function PromptPanel({
             <button
               className="icon-button"
               aria-label="取消当前 SKILL"
-              onClick={() => patch({ skillId: "" })}
+              onClick={() => patch({ skillId: "", draftSkillRef: undefined })}
             >
               <Icon name="close" size={12} />
             </button>
@@ -725,15 +1061,52 @@ export function PromptPanel({
               </option>
             ))}
           </select>
-          <button
-            className="chat-send"
-            aria-label="发送消息"
-            title="发送 · Enter（Shift+Enter 换行）"
-            disabled={!canSend}
-            onClick={() => void send()}
-          >
-            <Icon name="send" size={18} />
-          </button>
+          <label className="chat-thinking-level">
+            <span>思考</span>
+            <select
+              aria-label="思考强度"
+              title={
+                !thinking?.parameters
+                  ? "本条消息的思考强度。该模型通过提示词接收此偏好。"
+                  : thinking.approximate
+                    ? "当前模型使用最接近的支持档位。"
+                    : "本条消息的思考强度，发送后恢复默认高。"
+              }
+              value={thinkingLevel}
+              disabled={!data || !!sendingId}
+              onChange={(event) => {
+                const value = event.target.value;
+                if (isChatThinkingLevel(value)) patch({ thinkingLevel: value });
+              }}
+            >
+              {Object.entries(CHAT_THINKING_LABELS).map(([value, label]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </label>
+          {sendingId ? (
+            <button
+              type="button"
+              className="chat-send chat-stop"
+              aria-label="停止回复"
+              title="停止回复"
+              onClick={() => abortReply.current?.abort()}
+            >
+              <span className="stop-square" /> 停止
+            </button>
+          ) : (
+            <button
+              className="chat-send"
+              aria-label="发送消息"
+              title="发送 · Enter（Shift+Enter 换行）"
+              disabled={!canSend}
+              onClick={() => void send()}
+            >
+              <Icon name="send" size={18} />
+            </button>
+          )}
         </div>
       </div>
       <div className="chat-footnote">
@@ -758,6 +1131,7 @@ export function PromptPanel({
 
       {drawer && (
         <aside
+          ref={drawerElement}
           className="chat-drawer"
           aria-label={drawer === "history" ? "对话历史列表" : "SKILL 库"}
         >
@@ -860,7 +1234,7 @@ export function PromptPanel({
               <div className="chat-library-toolbar">
                 <button
                   className="secondary-button"
-                  onClick={() => setEditor({ name: "", content: "" })}
+                  onClick={() => openEditor({ name: "", content: "" })}
                 >
                   <Icon name="plus" size={14} />
                   自定义
@@ -873,8 +1247,20 @@ export function PromptPanel({
                   <Icon name="upload" size={14} />
                   {importing ? "导入中…" : "导入文件"}
                 </button>
+                <button
+                  className="text-button"
+                  disabled={importing}
+                  onClick={() => pickSkills(true)}
+                >
+                  导入文件夹
+                </button>
               </div>
               <div className="chat-drawer-scroll">
+                {importError && (
+                  <p className="chat-error" role="alert">
+                    {importError}
+                  </p>
+                )}
                 <p className="chat-library-label">助手模板</p>
                 {library.map((item) => {
                   const builtin = builtinSkills.some((s) => s.id === item.id);
@@ -887,7 +1273,7 @@ export function PromptPanel({
                         className="chat-skill-use"
                         disabled={!data}
                         onClick={() => {
-                          patch({ skillId: item.id });
+                          patch({ skillId: item.id, draftSkillRef: undefined });
                           setDrawer(null);
                           composer.current?.focus();
                         }}
@@ -911,9 +1297,10 @@ export function PromptPanel({
                               className="text-button"
                               aria-label={`编辑 SKILL ${item.name}`}
                               onClick={() =>
-                                setEditor({
+                                openEditor({
                                   id: item.id,
                                   name: item.name,
+                                  description: item.description,
                                   content: item.raw,
                                 })
                               }
@@ -924,10 +1311,8 @@ export function PromptPanel({
                               className="icon-button"
                               aria-label={`删除 SKILL ${item.name}`}
                               onClick={() =>
-                                void saveSkills(
-                                  state.promptSkills.filter(
-                                    (s) => s.id !== item.id,
-                                  ),
+                                void saveSkills((current) =>
+                                  current.filter((s) => s.id !== item.id),
                                 ).catch((failure) =>
                                   setError(readableError(failure)),
                                 )
@@ -983,35 +1368,22 @@ export function PromptPanel({
         </aside>
       )}
       {editor && (
-        <div
-          className="chat-editor-overlay"
-          onKeyDown={(event) => {
-            if (event.key !== "Tab") return;
-            const focusable = Array.from(
-              event.currentTarget.querySelectorAll<HTMLElement>(
-                "button:not([disabled]), input, textarea",
-              ),
-            );
-            const first = focusable[0],
-              last = focusable[focusable.length - 1];
-            if (event.shiftKey && document.activeElement === first) {
-              event.preventDefault();
-              last?.focus();
-            } else if (!event.shiftKey && document.activeElement === last) {
-              event.preventDefault();
-              first?.focus();
-            }
+        <dialog
+          ref={editorDialog}
+          className="chat-editor-dialog"
+          aria-labelledby="skill-editor-title"
+          onCancel={(event) => {
+            event.preventDefault();
+            if (!savingSkill) closeEditor();
           }}
         >
           <form
             className="chat-skill-editor"
-            role="dialog"
-            aria-modal="true"
-            aria-label={editor.id ? "编辑 SKILL" : "新建 SKILL"}
             onSubmit={async (event) => {
               event.preventDefault();
+              if (savingSkill) return;
               setSavingSkill(true);
-              setError("");
+              setSkillError("");
               try {
                 const parsed = parsePromptSkill(
                   editor.content,
@@ -1021,75 +1393,81 @@ export function PromptPanel({
                 const custom = {
                   ...parsed,
                   name: editor.name.trim() || parsed.name,
+                  description: parsed.description || editor.description || "",
                 };
-                if (!editor.id && state.promptSkills.length >= 100)
-                  throw new Error("最多保存 100 个自定义 SKILL。");
-                await saveSkills(
-                  editor.id
-                    ? state.promptSkills.map((s) =>
-                        s.id === editor.id ? custom : s,
-                      )
-                    : [...state.promptSkills, custom],
-                );
-                setEditor(null);
+                await saveSkills((current) => {
+                  if (editor.id)
+                    return current.map((s) =>
+                      s.id === editor.id ? custom : s,
+                    );
+                  if (current.length >= 100)
+                    throw new Error("最多保存 100 个自定义 SKILL。");
+                  return [custom, ...current];
+                });
+                closeEditor();
                 setDrawer("skills");
                 notify("SKILL 已保存。");
               } catch (failure) {
-                setError(readableError(failure));
+                setSkillError(readableError(failure));
               } finally {
                 setSavingSkill(false);
               }
             }}
           >
             <div className="chat-drawer-heading">
-              <h2>{editor.id ? "编辑 SKILL" : "新建 SKILL"}</h2>
+              <h2 id="skill-editor-title">
+                {editor.id ? "编辑 SKILL" : "新建 SKILL"}
+              </h2>
               <button
                 className="icon-button"
                 type="button"
                 aria-label="关闭 SKILL 编辑器"
-                onClick={() => setEditor(null)}
+                disabled={savingSkill}
+                onClick={closeEditor}
               >
                 <Icon name="close" size={17} />
               </button>
             </div>
-            <label>
-              名称
-              <input
-                aria-label="SKILL 名称"
-                autoFocus
-                maxLength={80}
-                placeholder="例如：自然光人像"
-                value={editor.name}
-                onChange={(event) =>
-                  setEditor({ ...editor, name: event.target.value })
-                }
-              />
-            </label>
-            <label className="chat-editor-content">
-              模板内容
-              <textarea
-                aria-label="SKILL 内容"
-                placeholder="粘贴提示词模板，或完整的 SKILL.md 内容…"
-                value={editor.content}
-                maxLength={100000}
-                onChange={(event) =>
-                  setEditor({ ...editor, content: event.target.value })
-                }
-              />
-            </label>
-            <p className="chat-library-note">
-              使用后作为助手指令；也可以从 SKILL 库直接填入输入框。
-            </p>
-            {error && (
-              <p className="chat-error" role="alert">
-                {error}
+            <div className="chat-editor-fields">
+              <label>
+                名称
+                <input
+                  aria-label="SKILL 名称"
+                  maxLength={80}
+                  placeholder="例如：自然光人像"
+                  value={editor.name}
+                  onChange={(event) =>
+                    setEditor({ ...editor, name: event.target.value })
+                  }
+                />
+              </label>
+              <label className="chat-editor-content">
+                模板内容
+                <textarea
+                  aria-label="SKILL 内容"
+                  placeholder="粘贴提示词模板，或完整的 SKILL.md 内容…"
+                  value={editor.content}
+                  maxLength={100000}
+                  onChange={(event) =>
+                    setEditor({ ...editor, content: event.target.value })
+                  }
+                />
+              </label>
+              <p className="chat-library-note">
+                使用后作为助手指令；也可以从 SKILL 库直接填入输入框。
               </p>
-            )}
+              {skillError && (
+                <p className="chat-error" role="alert">
+                  {skillError}
+                </p>
+              )}
+            </div>
             <div className="button-row">
               <button
                 className="secondary-button"
                 type="button"
-                onClick={() => setEditor(null)}
+                disabled={savingSkill}
+                onClick={closeEditor}
               >
                 取消
               </button>
@@ -1102,13 +1480,16 @@ export function PromptPanel({
               </button>
             </div>
           </form>
-        </div>
+        </dialog>
       )}
       {dragging && (
         <div className="chat-drop-overlay">
           <Icon name="upload" size={32} />
-          <strong>松开以导入 SKILL</strong>
-          <span>SKILL.md · 文本 · 文件夹 · ZIP</span>
+          <strong>
+            {dragging === "image"
+              ? "松开以加入对话附图"
+              : "松开以添加图片或导入 SKILL"}
+          </strong>
         </div>
       )}
       <input
@@ -1121,7 +1502,24 @@ export function PromptPanel({
         onChange={(event) => {
           const files = Array.from(event.target.files ?? []);
           event.target.value = "";
-          if (files.length) void importFiles(files);
+          if (files.length) void importSkills(() => skillsFromFiles(files));
+        }}
+      />
+      <input
+        ref={(input) => {
+          folderInput.current = input;
+          input?.setAttribute("webkitdirectory", "");
+        }}
+        hidden
+        type="file"
+        multiple
+        aria-label="导入 SKILL 文件夹"
+        onChange={(event) => {
+          const files = Array.from(event.target.files ?? []).filter((file) =>
+            /^SKILL\.md$/i.test(file.name),
+          );
+          event.target.value = "";
+          void importSkills(() => skillsFromFiles(files));
         }}
       />
     </section>

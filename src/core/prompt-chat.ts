@@ -14,17 +14,54 @@ export interface ChatImage {
   width: number;
   height: number;
 }
+export type ChatSkillSnapshot = Pick<PromptSkill, "id" | "name" | "content">;
+export type ChatThinkingLevel = "off" | "low" | "high" | "xhigh";
+export const DEFAULT_CHAT_THINKING_LEVEL: ChatThinkingLevel = "high";
+export const CHAT_THINKING_LABELS: Record<ChatThinkingLevel, string> = {
+  off: "关闭",
+  low: "低",
+  high: "高",
+  xhigh: "最高",
+};
+export function isChatThinkingLevel(
+  value: unknown,
+): value is ChatThinkingLevel {
+  return (
+    value === "off" || value === "low" || value === "high" || value === "xhigh"
+  );
+}
+export type ChatProgress =
+  | { phase: "thinking" }
+  | { phase: "answer"; delta: string };
+export interface ChatStopSignal {
+  readonly aborted: boolean;
+  addEventListener(
+    type: "abort",
+    listener: () => void,
+    options?: { once: boolean },
+  ): void;
+  removeEventListener(type: "abort", listener: () => void): void;
+}
+export const CHAT_REQUEST_TIMEOUT_MS = 630000;
+export const MAX_CHAT_IMAGES = 4;
+export const CHAT_IMAGE_SIDE = 1536;
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   text: string;
   images: ChatImage[];
+  skillRef?: string | null;
+  thinkingLevel?: ChatThinkingLevel;
+  incomplete?: true;
 }
 export interface PromptConversation {
   id: string;
   title: string;
   modelKey: string;
   skillId: string;
+  draftSkillRef?: string;
+  replyMode?: "complete";
+  thinkingLevel?: ChatThinkingLevel;
   draft: string;
   images: ChatImage[];
   messages: ChatMessage[];
@@ -35,6 +72,7 @@ export interface ChatCacheData {
   cacheId: string;
   activeId: string;
   conversations: PromptConversation[];
+  skillSnapshots?: Record<string, ChatSkillSnapshot>;
 }
 export const chatImageName = /^comfdex-chat-[0-9a-f-]{36}\.png$/i;
 export const CHAT_CACHE_FILE = "comfdex-chat-v1.json";
@@ -64,7 +102,7 @@ export function parsePromptSkill(
     } catch {
       throw new AppError("SKILL_JSON", "模板 JSON 格式有误。");
     }
-    content = value.content ?? value.text ?? value.prompt;
+    content = value?.content ?? value?.text ?? value?.prompt;
     if (typeof content !== "string" || !content.trim())
       throw new AppError(
         "SKILL_JSON",
@@ -159,7 +197,7 @@ export function validateChatCache(value: unknown): ChatCacheData {
     typeof v === "string" && v.length <= limit;
   const images = (v: ChatImage[]) =>
     Array.isArray(v) &&
-    v.length <= 4 &&
+    v.length <= MAX_CHAT_IMAGES &&
     v.every(
       (i) =>
         i &&
@@ -182,6 +220,29 @@ export function validateChatCache(value: unknown): ChatCacheData {
   )
     return fail();
   const ids = new Set<string>();
+  const usedSkills = new Map<string, ChatSkillSnapshot>();
+  function rememberSkill(ref: unknown): boolean {
+    if (typeof ref !== "string" || !/^[a-zA-Z0-9-]{1,100}$/.test(ref))
+      return false;
+    const snapshots = data.skillSnapshots;
+    if (!snapshots || !Object.prototype.hasOwnProperty.call(snapshots, ref))
+      return false;
+    const item = snapshots[ref];
+    if (
+      !item ||
+      !text(item.id, 100) ||
+      !text(item.name, 80) ||
+      !text(item.content, 100000) ||
+      !item.content.trim()
+    )
+      return false;
+    usedSkills.set(ref, {
+      id: item.id,
+      name: item.name,
+      content: item.content,
+    });
+    return true;
+  }
   for (const c of data.conversations) {
     if (
       !c ||
@@ -191,6 +252,10 @@ export function validateChatCache(value: unknown): ChatCacheData {
       !text(c.title, 100) ||
       !text(c.modelKey, 400) ||
       !text(c.skillId, 100) ||
+      (c.draftSkillRef !== undefined && !rememberSkill(c.draftSkillRef)) ||
+      (c.replyMode !== undefined && c.replyMode !== "complete") ||
+      (c.thinkingLevel !== undefined &&
+        !isChatThinkingLevel(c.thinkingLevel)) ||
       !text(c.draft, 20000) ||
       !Number.isFinite(c.updatedAt) ||
       !images(c.images) ||
@@ -206,12 +271,18 @@ export function validateChatCache(value: unknown): ChatCacheData {
           !text(m.id, 100) ||
           !["user", "assistant"].includes(m.role) ||
           !text(m.text, 20000) ||
-          !images(m.images),
+          !images(m.images) ||
+          (m.skillRef !== undefined &&
+            (m.role !== "user" ||
+              (m.skillRef !== null && !rememberSkill(m.skillRef)))) ||
+          (m.thinkingLevel !== undefined &&
+            (m.role !== "user" || !isChatThinkingLevel(m.thinkingLevel))) ||
+          (m.incomplete !== undefined &&
+            (m.role !== "assistant" || m.incomplete !== true)),
       )
     )
       return fail();
   }
-  if (JSON.stringify(data).length > 8 * 1024 * 1024) return fail();
   // Keep only the chat schema; never accept arbitrary properties from the view.
   const copyImage = (i: ChatImage): ChatImage => ({
     name: i.name,
@@ -219,17 +290,25 @@ export function validateChatCache(value: unknown): ChatCacheData {
     width: i.width,
     height: i.height,
   });
-  return {
+  const result: ChatCacheData = {
     schemaVersion: 1,
     cacheId: data.cacheId,
     activeId: ids.has(data.activeId)
       ? data.activeId
       : (data.conversations[0]?.id ?? ""),
+    ...(usedSkills.size
+      ? { skillSnapshots: Object.fromEntries(usedSkills) }
+      : {}),
     conversations: data.conversations.map((c) => ({
       id: c.id,
       title: c.title,
       modelKey: c.modelKey,
       skillId: c.skillId,
+      ...(c.draftSkillRef === undefined
+        ? {}
+        : { draftSkillRef: c.draftSkillRef }),
+      ...(c.replyMode ? { replyMode: c.replyMode } : {}),
+      ...(c.thinkingLevel ? { thinkingLevel: c.thinkingLevel } : {}),
       draft: c.draft,
       images: c.images.map(copyImage),
       updatedAt: c.updatedAt,
@@ -238,9 +317,14 @@ export function validateChatCache(value: unknown): ChatCacheData {
         role: m.role,
         text: m.text,
         images: m.images.map(copyImage),
+        ...(m.skillRef === undefined ? {} : { skillRef: m.skillRef }),
+        ...(m.thinkingLevel ? { thinkingLevel: m.thinkingLevel } : {}),
+        ...(m.incomplete ? { incomplete: true } : {}),
       })),
     })),
   };
+  if (JSON.stringify(result).length > 8 * 1024 * 1024) return fail();
+  return result;
 }
 
 export function chatContext(messages: ChatMessage[]): ChatMessage[] {
@@ -250,6 +334,7 @@ export function chatContext(messages: ChatMessage[]): ChatMessage[] {
     imageCount = 0;
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
+    if (message.incomplete) continue;
     if (
       context.length >= 38 ||
       length + message.text.length > 80000 ||

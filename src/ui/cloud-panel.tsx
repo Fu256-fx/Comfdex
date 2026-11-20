@@ -12,6 +12,7 @@ import { Field } from "./fields";
 import { Icon } from "./icons";
 
 export function CloudPanel({
+  active,
   state,
   prompt,
   setPrompt,
@@ -20,6 +21,7 @@ export function CloudPanel({
   openSettings,
   saveSelection,
 }: {
+  active: boolean;
   state: StoredState;
   prompt: string;
   setPrompt: (value: string) => void;
@@ -98,7 +100,7 @@ export function CloudPanel({
   const cloud = job?.toolId === "cloud" ? (job as CloudJob) : null;
   useEffect(() => {
     let alive = true;
-    if (native && !running && !cloud?.hasImage)
+    if (active && native && !running && !cloud?.hasImage)
       void requestHost<CloudJob | null>("cloud.restore", undefined, 20000)
         .then((restored) => {
           if (alive && restored?.hasImage) onJob(restored);
@@ -107,7 +109,7 @@ export function CloudPanel({
     return () => {
       alive = false;
     };
-  }, [native]);
+  }, [active, native, running, cloud?.hasImage]);
   useEffect(() => {
     returnToken.current = "";
     setReturnFeedback(undefined);
@@ -146,6 +148,7 @@ export function CloudPanel({
   }, [cloud?.id]);
   useEffect(() => {
     let alive = true;
+    if (!active) return;
     if (!native) {
       setChecking(false);
       return;
@@ -183,10 +186,10 @@ export function CloudPanel({
     return () => {
       alive = false;
     };
-  }, [state.apiServices, native]);
+  }, [active, state.apiServices, native]);
   useEffect(() => {
     let alive = true;
-    if (native)
+    if (active && native && useSelection)
       void requestHost<ReferenceImage>("reference.capture", undefined, 45000)
         .then((image) => {
           if (alive) setSourceImage(image);
@@ -195,7 +198,7 @@ export function CloudPanel({
     return () => {
       alive = false;
     };
-  }, [native]);
+  }, [active, native, useSelection]);
   async function imageAction(pick: boolean, source = false) {
     setImageBusy(true);
     setFeedback(undefined);

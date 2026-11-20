@@ -25,4 +25,5 @@ jobs:
       - run: npm test
       - run: npm run test:updater
       - run: npm run verify:updates
+      - run: npm run verify:ui
       - run: npm run package:plugins
