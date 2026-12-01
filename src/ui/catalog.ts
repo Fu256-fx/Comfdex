@@ -1,49 +1,37 @@
 import type { SectionId, ServerWorkflow } from "../types";
 export const sections: {
   id: SectionId;
-  number: string;
   label: string;
-  english: string;
-  description: string;
+  icon: string;
 }[] = [
   {
     id: "basic",
-    number: "01",
     label: "基础编辑",
-    english: "ESSENTIAL TOOLS",
-    description: "把日常修图，交给更顺手的工具。",
+    icon: "layers",
   },
   {
     id: "workflow",
-    number: "02",
     label: "自定义工作流",
-    english: "YOUR OWN PROCESS",
-    description: "集中管理全部工作流，自由选择处理方式。",
+    icon: "workflow",
   },
   {
     id: "prompt",
-    number: "03",
     label: "提示词生成器",
-    english: "WORDS INTO VISION",
-    description: "把修图想法，变成可复用的提示词。",
+    icon: "chat",
   },
   {
     id: "cloud",
-    number: "04",
     label: "云端生图",
-    english: "BEYOND LOCAL",
-    description: "用当前选区与参考图，描述你想要的修改。",
+    icon: "cloud",
   },
 ];
 export interface Tool {
   id: string;
   section: SectionId;
   name: string;
-  english: string;
   description: string;
   note: string;
   icon: string;
-  featured?: boolean;
   workflowNames?: string[];
 }
 export const tools: Tool[] = [
@@ -51,18 +39,15 @@ export const tools: Tool[] = [
     id: "cutout",
     section: "basic",
     name: "智能抠图",
-    english: "REMOVE BACKGROUND",
     description: "分离主体与背景，保留透明输出。",
     note: "边缘细化 / 透明图层",
     icon: "cutout",
-    featured: true,
     workflowNames: ["Qwen一键抠图", "Qwen抠图"],
   },
   {
     id: "outpaint",
     section: "basic",
     name: "智能扩图",
-    english: "EXPAND CANVAS",
     description: "按选区补全画面，保留选区外的原图。",
     note: "选区生成 / 区域外保护",
     icon: "expand",
@@ -72,8 +57,7 @@ export const tools: Tool[] = [
     id: "remove",
     section: "basic",
     name: "对象移除",
-    english: "CLEAN UP",
-    description: "以选区定位，让多余的元素退场。",
+    description: "移除选区内的对象并修补背景。",
     note: "选区输入 / 内容修补",
     icon: "erase",
     workflowNames: ["Qwen一键移除", "QWEN选区物体移除"],
@@ -82,8 +66,7 @@ export const tools: Tool[] = [
     id: "upscale",
     section: "basic",
     name: "超清增强",
-    english: "REFINE DETAILS",
-    description: "放大画面，为细节提供更多表达。",
+    description: "放大画面并增强细节。",
     note: "800万像素 / 原图校色",
     icon: "upscale",
     workflowNames: ["SeedVR2无感超分_8MP"],
@@ -92,11 +75,28 @@ export const tools: Tool[] = [
     id: "image-edit",
     section: "basic",
     name: "图像编辑",
-    english: "IMAGE EDITING",
-    description: "选择主模型，让编辑参数跟随你的工作流。",
+    description: "根据选定模型和参考图编辑画面。",
     note: "FLUX3 / Qwen · 单图 / 多图",
     icon: "edit",
     workflowNames: ["Comfdex统一编辑_FLUX3_Qwen"],
+  },
+  {
+    id: "relight",
+    section: "basic",
+    name: "二次打光",
+    description: "拖动光源，实时预览光影并回贴到新图层。",
+    note: "拖灯预览 / 局部补光",
+    icon: "relight",
+    workflowNames: ["Comfdex_Qwen2.1二次打光"],
+  },
+  {
+    id: "outfit",
+    section: "basic",
+    name: "一键换衣",
+    description: "选择服装参考图，再切回人物文档运行。可框选换衣区域。",
+    note: "服装参考 / 2MP 或 4MP",
+    icon: "outfit",
+    workflowNames: ["一键换衣"],
   },
 ];
 export function resolveToolWorkflow(

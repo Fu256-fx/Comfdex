@@ -12,6 +12,8 @@ import { AppError, readableError } from "../../src/core/errors";
 import {
   bindCapturedInput,
   declaredWorkflowControls,
+  hasMissingOutfitReference,
+  prepareBasicWorkflow,
   selectWorkflowProfile,
   updateWorkflowInput,
 } from "../../src/core/workflow-document";
@@ -306,8 +308,12 @@ test("basic tools resolve requested workflows and expose only explicitly declare
     "Qwen一键扩图",
     "Qwen一键移除",
     "Comfdex统一编辑_FLUX3_Qwen",
+    "Comfdex_Qwen2.1二次打光",
+    "一键换衣",
   ].map((name) => ({ path: `${name}.json`, size: 1, modified: 1 }));
-  assert.equal(tools.length, 5);
+  assert.equal(tools.length, 7);
+  assert.equal(resolveToolWorkflow(tools.find(({ id }) => id === "relight")!, files)?.path, "Comfdex_Qwen2.1二次打光.json");
+  assert.equal(resolveToolWorkflow(tools.find(({ id }) => id === "outfit")!, files)?.path, "一键换衣.json");
   assert.equal(
     resolveToolWorkflow(tools.find((tool) => tool.id === "cutout")!, files)
       ?.path,
@@ -333,6 +339,36 @@ test("basic tools resolve requested workflows and expose only explicitly declare
     declaredWorkflowControls(workflow).map((control) => control.nodeId),
     ["1"],
   );
+});
+test("outfit captures the person separately from its declared clothing reference", () => {
+  const workflow: ApiWorkflow = {
+    "1": { class_type: "LoadImage", inputs: { image: "" } },
+    "2": { class_type: "LoadImage", inputs: { image: "" } },
+    "3": {
+      class_type: "ImageCompositeMasked",
+      inputs: { destination: ["1", 0], source: ["2", 0], mask: ["1", 1] },
+    },
+  };
+  const prepared = prepareBasicWorkflow({
+    workflow,
+    descriptor: { controls: [{ nodeId: "2", field: "image", label: "衣服参考图" }] },
+  }, "outfit");
+  const controls = prepared.descriptor.controls!;
+  assert.deepEqual(controls.map(({ nodeId }) => nodeId), ["1", "2"]);
+  assert.equal(hasMissingOutfitReference(workflow, controls), true);
+  const referenced = updateWorkflowInput(workflow, "2", "image", "clothing.png");
+  assert.equal(hasMissingOutfitReference(referenced, controls), false);
+  const bound = bindCapturedInput(referenced, controls[0].nodeId, "image", {
+    image: "person.png",
+    mask: "person-selection.png",
+    document,
+    bounds: document.selection!,
+    noSelection: false,
+  });
+  const graph = selectWorkflowProfile(bound);
+  assert.equal(graph["1"].inputs.image, "person.png");
+  assert.equal(graph["2"].inputs.image, "clothing.png");
+  assert.deepEqual(graph["3"].inputs.mask, ["comfdex_mask_1", 0]);
 });
 test("captured masks connect to mask consumers while keeping image RGB and the source graph intact", () => {
   const graph: ApiWorkflow = {

@@ -10,6 +10,7 @@ import "./natural-color.test";
 import "./sdppp.test";
 import "./sdppp-return.test";
 import "./workflow-output-size.test";
+import "./relight.test";
 import "./updates.test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";

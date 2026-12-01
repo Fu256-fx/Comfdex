@@ -3276,6 +3276,10 @@ function naturalColorSummary(results = []) {
 }
 
 // ../src/core/config.ts
+var DEFAULT_COMPLETION_SOUND_VOLUME = 100;
+function normalizeCompletionSoundVolume(value) {
+  return typeof value === "number" && Number.isFinite(value) ? Math.min(100, Math.max(0, Math.round(value))) : DEFAULT_COMPLETION_SOUND_VOLUME;
+}
 var DEFAULT_CONFIG = {
   schemaVersion: 1,
   comfyUrl: "http://localhost:8188",
@@ -3285,6 +3289,7 @@ var DEFAULT_CONFIG = {
   grsImageCatalogVersion: 1,
   repairGrid: true,
   completionSound: true,
+  completionSoundVolume: DEFAULT_COMPLETION_SOUND_VOLUME,
   naturalColor: true,
   naturalColorSettings: { ...DEFAULT_NATURAL_COLOR_SETTINGS }
 };
@@ -3355,6 +3360,9 @@ function restoreState(value) {
       grsImageCatalogVersion: 1,
       repairGrid: true,
       completionSound: data.config.completionSound !== false,
+      completionSoundVolume: normalizeCompletionSoundVolume(
+        data.config.completionSoundVolume
+      ),
       naturalColor: data.config.naturalColor !== false,
       naturalColorSettings: normalizeNaturalColorSettings(
         data.config.naturalColorSettings
@@ -3404,7 +3412,7 @@ function restoreState(value) {
     );
   }
   for (const [id, binding] of Object.entries(data.basicWorkflows ?? {})) {
-    if (!["cutout", "outpaint", "remove", "upscale", "image-edit"].includes(id) || typeof binding?.name !== "string" || typeof binding.text !== "string")
+    if (!["cutout", "outpaint", "remove", "upscale", "image-edit", "relight", "outfit"].includes(id) || typeof binding?.name !== "string" || typeof binding.text !== "string")
       continue;
     parseWorkflowJson(binding.text);
     state.basicWorkflows[id] = {
@@ -3854,7 +3862,31 @@ function placePixels(data, width, height, components, source, target, mask = fal
   }
   return result;
 }
-function crc32(bytes) {
+function placePixels16(data, width, height, components, source, target) {
+  const result = new Uint16Array(target.width * target.height * 4);
+  if (data.length !== width * height * components || ![1, 2, 3, 4].includes(components))
+    throw new AppError("PS_PIXELS", "Photoshop \u8FD4\u56DE\u7684\u50CF\u7D20\u683C\u5F0F\u4E0D\u5B8C\u6574\u3002");
+  const isU16 = data instanceof Uint16Array;
+  const isF32 = data instanceof Float32Array;
+  const sample16 = (value) => isU16 ? value : isF32 ? Math.round(Math.max(0, Math.min(65535, value * 65535))) : value * 257;
+  for (let y = 0; y < height; y++) {
+    const targetY = source.y - target.y + y;
+    if (targetY < 0 || targetY >= target.height) continue;
+    for (let x = 0; x < width; x++) {
+      const targetX = source.x - target.x + x;
+      if (targetX < 0 || targetX >= target.width) continue;
+      const from = (y * width + x) * components;
+      const to = (targetY * target.width + targetX) * 4;
+      const opacity = components === 4 || components === 2 ? sample16(data[from + components - 1]) : 65535;
+      result[to] = sample16(data[from]);
+      result[to + 1] = sample16(data[from + (components >= 3 ? 1 : 0)]);
+      result[to + 2] = sample16(data[from + (components >= 3 ? 2 : 0)]);
+      result[to + 3] = opacity;
+    }
+  }
+  return result;
+}
+var CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let index = 0; index < table.length; index++) {
     let entry = index;
@@ -3862,8 +3894,12 @@ function crc32(bytes) {
       entry = entry >>> 1 ^ (entry & 1 ? 3988292384 : 0);
     table[index] = entry;
   }
+  return table;
+})();
+function crc32(bytes) {
   let crc = 4294967295;
-  for (const byte of bytes) crc = crc >>> 8 ^ table[(crc ^ byte) & 255];
+  for (let i = 0; i < bytes.length; i++)
+    crc = crc >>> 8 ^ CRC32_TABLE[(crc ^ bytes[i]) & 255];
   return (crc ^ 4294967295) >>> 0;
 }
 function chunk(type, data) {
@@ -3895,6 +3931,76 @@ function encodePng(pixels, width, height, components) {
     new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
     chunk("IHDR", header),
     chunk("IDAT", zlibSync(rows, { level: 3 })),
+    chunk("IEND", new Uint8Array())
+  ];
+  const result = new Uint8Array(
+    blocks.reduce((size, block) => size + block.length, 0)
+  );
+  let offset = 0;
+  for (const block of blocks) {
+    result.set(block, offset);
+    offset += block.length;
+  }
+  return result;
+}
+function encodePng16(pixels, width, height, components) {
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1 || pixels.length !== width * height * components)
+    throw new AppError("PNG_INPUT", "\u56FE\u7247\u5C3A\u5BF8\u4E0E\u50CF\u7D20\u6570\u636E\u4E0D\u4E00\u81F4\u3002");
+  let opaqueRgb = false;
+  if (components === 4) {
+    opaqueRgb = true;
+    for (let i = 3; i < pixels.length; i += 4) {
+      if (pixels[i] !== 65535) {
+        opaqueRgb = false;
+        break;
+      }
+    }
+  }
+  const outChannels = opaqueRgb ? 3 : components;
+  const bpp = outChannels * 2;
+  const stride = width * bpp;
+  const rows = new Uint8Array((stride + 1) * height);
+  const rawRow = new Uint8Array(stride);
+  for (let y = 0; y < height; y++) {
+    const srcRow = y * width * components;
+    if (opaqueRgb) {
+      for (let x = 0; x < width; x++) {
+        const s = srcRow + x * 4;
+        const d = x * 6;
+        const r = pixels[s];
+        const g = pixels[s + 1];
+        const b = pixels[s + 2];
+        rawRow[d] = r >>> 8;
+        rawRow[d + 1] = r & 255;
+        rawRow[d + 2] = g >>> 8;
+        rawRow[d + 3] = g & 255;
+        rawRow[d + 4] = b >>> 8;
+        rawRow[d + 5] = b & 255;
+      }
+    } else {
+      const count = width * components;
+      for (let k = 0; k < count; k++) {
+        const v = pixels[srcRow + k];
+        rawRow[k * 2] = v >>> 8;
+        rawRow[k * 2 + 1] = v & 255;
+      }
+    }
+    const rStart = y * (stride + 1);
+    rows[rStart] = 1;
+    for (let i = 0; i < bpp; i++) rows[rStart + 1 + i] = rawRow[i];
+    for (let i = bpp; i < stride; i++)
+      rows[rStart + 1 + i] = rawRow[i] - rawRow[i - bpp] & 255;
+  }
+  const header = new Uint8Array(13);
+  const view2 = new DataView(header.buffer);
+  view2.setUint32(0, width);
+  view2.setUint32(4, height);
+  header[8] = 16;
+  header[9] = opaqueRgb ? 2 : components === 4 ? 6 : 0;
+  const blocks = [
+    new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk("IHDR", header),
+    chunk("IDAT", zlibSync(rows, { level: 1 })),
     chunk("IEND", new Uint8Array())
   ];
   const result = new Uint8Array(
@@ -3951,7 +4057,7 @@ function inspectDocument(document2, sessionId2) {
     activeLayerBounds: bounds(document2.activeLayers[0]?.boundsNoEffects)
   };
 }
-async function readInput(photoshop2, sessionId2, options) {
+async function readInput(photoshop2, sessionId2, options, requireSelection = false, preserve16Bit = false) {
   if (!["selection", "document", "layer"].includes(options?.kind) || !["auto", "selection", "document", "layer"].includes(options?.range) || !["selection", "layer-mask", "layer-alpha", "none"].includes(options?.mask))
     throw new AppError("PS_INPUT", "\u8BF7\u9009\u62E9\u6709\u6548\u7684\u56FE\u7247\u6765\u6E90\u3001\u56FE\u50CF\u8303\u56F4\u548C\u906E\u7F69\u3002");
   const capture = async () => {
@@ -3959,6 +4065,8 @@ async function readInput(photoshop2, sessionId2, options) {
       throw new AppError("PS_DOCUMENT", "\u8BF7\u5148\u6253\u5F00 Photoshop \u6587\u6863\u3002");
     const document2 = photoshop2.app.activeDocument;
     const snapshot = inspectDocument(document2, sessionId2);
+    if (requireSelection && !snapshot.selection)
+      throw new AppError("PS_SELECTION", "\u8BF7\u5148\u5728 Photoshop \u6846\u9009\u8981\u5904\u7406\u7684\u533A\u57DF\u3002");
     if (options.kind === "layer" && !snapshot.layerIds.length)
       throw new AppError("PS_LAYER", "\u8BF7\u5148\u9009\u62E9\u56FE\u5C42\u3002");
     const region = captureBounds(snapshot, options);
@@ -3989,18 +4097,58 @@ async function readInput(photoshop2, sessionId2, options) {
         image2?.dispose();
       }
     }
-    const image = await read(
+    async function readMain(result) {
+      const image2 = result.imageData;
+      try {
+        if (!image2)
+          throw new AppError("PS_PIXELS", "\u6240\u9009\u6765\u6E90\u6CA1\u6709\u53EF\u8BFB\u53D6\u7684\u50CF\u7D20\u3002");
+        const data = await image2.getData({ chunky: true, fullRange: true });
+        const srcBounds = bounds(result.sourceBounds) ?? region;
+        const bitDepth2 = data instanceof Uint16Array ? 16 : data instanceof Float32Array ? 32 : 8;
+        if (preserve16Bit && bitDepth2 > 8) {
+          return {
+            image: new Uint8Array(),
+            image16: placePixels16(
+              data,
+              image2.width,
+              image2.height,
+              image2.components,
+              srcBounds,
+              region
+            ),
+            bitDepth: bitDepth2
+          };
+        }
+        return {
+          image: placePixels(
+            data,
+            image2.width,
+            image2.height,
+            image2.components,
+            srcBounds,
+            region,
+            false,
+            false
+          ),
+          bitDepth: bitDepth2
+        };
+      } finally {
+        image2?.dispose();
+      }
+    }
+    const main = await readMain(
       await photoshop2.imaging.getPixels({
         ...common,
         ...options.kind === "layer" ? { layerID: snapshot.layerIds[0] } : {},
         colorSpace: "RGB",
         colorProfile: "sRGB IEC61966-2.1",
         // PS 26.x can reject 16 -> 8 conversion (notably ACR documents).
-        // Read native depth and let placePixels normalize the transfer data.
+        // Read native depth and let placePixels/placePixels16 normalize the transfer data.
         componentSize: -1,
         applyAlpha: false
       })
     );
+    const { image, image16, bitDepth } = main;
     let mask;
     if (options.mask === "selection") {
       mask = snapshot.selection ? await read(await photoshop2.imaging.getSelection(common), true) : new Uint8Array(region.width * region.height).fill(255);
@@ -4037,7 +4185,7 @@ async function readInput(photoshop2, sessionId2, options) {
         );
       }
     }
-    return { document: snapshot, region, image, mask };
+    return { document: snapshot, region, image, image16, bitDepth, mask };
   };
   let captureError;
   try {
@@ -4063,7 +4211,17 @@ async function uploadCapture(captured, client, cache) {
     return client.uploadImage(bytes, name);
   }
   const image = await upload(
-    encodePng(captured.image, captured.region.width, captured.region.height, 4),
+    captured.image16 ? encodePng16(
+      captured.image16,
+      captured.region.width,
+      captured.region.height,
+      4
+    ) : encodePng(
+      captured.image,
+      captured.region.width,
+      captured.region.height,
+      4
+    ),
     `comfdex-${id}.png`
   );
   const mask = captured.mask ? await upload(
@@ -4080,13 +4238,20 @@ async function uploadCapture(captured, client, cache) {
     mask,
     bounds: captured.region,
     document: captured.document,
-    noSelection: !captured.document.selection
+    noSelection: !captured.document.selection,
+    ...captured.bitDepth ? { bitDepth: captured.bitDepth } : {}
   };
 }
-async function captureInput(photoshop2, sessionId2, options, client, cache, maskChannel) {
+async function captureInput(photoshop2, sessionId2, options, client, cache, maskChannel, captureOptions) {
   if (maskChannel !== void 0 && !["red", "green", "blue", "alpha"].includes(maskChannel))
     throw new AppError("PS_MASK", "\u906E\u7F69\u901A\u9053\u4E0D\u6B63\u786E\u3002");
-  const captured = await readInput(photoshop2, sessionId2, options);
+  const captured = await readInput(
+    photoshop2,
+    sessionId2,
+    options,
+    false,
+    captureOptions?.preserve16Bit === true && !maskChannel
+  );
   if (maskChannel) {
     const mask = captured.mask ?? new Uint8Array(captured.region.width * captured.region.height).fill(255);
     const pixels = new Uint8Array(mask.length * 4);
@@ -4117,7 +4282,7 @@ async function captureInput(photoshop2, sessionId2, options, client, cache, mask
       )
     };
   }
-  const previewDataUrl = thumbnail(
+  const previewDataUrl = captureOptions?.skipPreview || !captured.image.length ? void 0 : thumbnail(
     captured.image,
     captured.region.width,
     captured.region.height
@@ -4126,7 +4291,7 @@ async function captureInput(photoshop2, sessionId2, options, client, cache, mask
 }
 
 // ../src/core/image-result.ts
-function decodePng(bytes) {
+function decodePng(bytes, expectedSize) {
   const invalid = () => new AppError("PNG_OUTPUT", "\u8F93\u51FA\u9700\u8981\u6709\u6548\u7684\u975E\u4EA4\u9519 PNG \u56FE\u7247\u3002");
   if (bytes.length < 33 || ![137, 80, 78, 71, 13, 10, 26, 10].every((v, i) => bytes[i] === v))
     throw invalid();
@@ -4145,7 +4310,7 @@ function decodePng(bytes) {
       height = view2.getUint32(offset + 12);
       depth = data[8];
       color = data[9];
-      if (!width || !height || width * height > 4e7 || data[10] || data[11] || data[12])
+      if (!width || !height || width * height > 4e7 && (width !== expectedSize?.width || height !== expectedSize.height || width * height > 1e8) || data[10] || data[11] || data[12])
         throw invalid();
     }
     if (type === "PLTE") palette = data;
@@ -4179,6 +4344,7 @@ function decodePng(bytes) {
   }
   if (raw.length !== (stride + 1) * height) throw invalid();
   const pixels = new Uint8Array(width * height * 4);
+  const pixels16 = depth === 16 ? new Uint16Array(width * height * 4) : void 0;
   const previous = new Uint8Array(stride);
   const row = new Uint8Array(stride);
   const maxSample = 2 ** depth - 1;
@@ -4212,22 +4378,61 @@ function decodePng(bytes) {
         pixels[to + 3] = transparency?.[entry] ?? 255;
       } else {
         const r = sample(index), g = channels >= 3 ? sample(index + 1) : r, b = channels >= 3 ? sample(index + 2) : r;
+        const clear = color === 0 ? r === transparent(0) : color === 2 && r === transparent(0) && g === transparent(1) && b === transparent(2);
+        const aRaw = channels === 2 || channels === 4 ? sample(index + channels - 1) : clear ? 0 : maxSample;
+        if (pixels16) {
+          pixels16[to] = r;
+          pixels16[to + 1] = g;
+          pixels16[to + 2] = b;
+          pixels16[to + 3] = aRaw;
+        }
         pixels[to] = Math.round(r * 255 / maxSample);
         pixels[to + 1] = Math.round(g * 255 / maxSample);
         pixels[to + 2] = Math.round(b * 255 / maxSample);
-        const clear = color === 0 ? r === transparent(0) : color === 2 && r === transparent(0) && g === transparent(1) && b === transparent(2);
-        pixels[to + 3] = channels === 2 || channels === 4 ? Math.round(sample(index + channels - 1) * 255 / maxSample) : clear ? 0 : 255;
+        pixels[to + 3] = Math.round(aRaw * 255 / maxSample);
       }
     }
     previous.set(row);
   }
-  return { width, height, pixels };
+  return pixels16 ? { width, height, pixels, pixels16 } : { width, height, pixels };
 }
 function prepareResult(image, capture, target, mask) {
   const pixels = new Uint8Array(target.width * target.height * 4);
+  const src16 = image.pixels16;
+  const pixels16 = src16 ? new Uint16Array(target.width * target.height * 4) : void 0;
+  const left = target.x - capture.x;
+  const top = target.y - capture.y;
+  if (image.width === capture.width && image.height === capture.height && Number.isInteger(left) && Number.isInteger(top) && left >= 0 && top >= 0 && left + target.width <= image.width && top + target.height <= image.height) {
+    for (let y = 0; y < target.height; y++) {
+      const start = (top + y) * image.width + left;
+      for (let x = 0; x < target.width; x++) {
+        const from = (start + x) * 4;
+        const to = (y * target.width + x) * 4;
+        const selection = mask ? mask[start + x] : 255;
+        if (pixels16 && src16) {
+          const alpha16 = src16[from + 3];
+          if (selection && alpha16) {
+            pixels16[to] = src16[from];
+            pixels16[to + 1] = src16[from + 1];
+            pixels16[to + 2] = src16[from + 2];
+            pixels16[to + 3] = selection === 255 ? alpha16 : Math.round(alpha16 * selection / 255);
+          }
+        }
+        const alpha = image.pixels[from + 3];
+        if (selection && alpha) {
+          pixels[to] = image.pixels[from];
+          pixels[to + 1] = image.pixels[from + 1];
+          pixels[to + 2] = image.pixels[from + 2];
+          pixels[to + 3] = Math.round(alpha * selection / 255);
+        }
+      }
+    }
+    return pixels16 ? { width: target.width, height: target.height, pixels, pixels16 } : { width: target.width, height: target.height, pixels };
+  }
   const indices = new Int32Array(4);
   const weights = new Float64Array(4);
   const rgb = new Float64Array(3);
+  const rgb16 = new Float64Array(3);
   for (let y = 0; y < target.height; y++) {
     const my = target.y - capture.y + y;
     const sy = Math.max(
@@ -4259,6 +4464,18 @@ function prepareResult(image, capture, target, mask) {
       weights[2] = (1 - fx) * fy;
       weights[3] = fx * fy;
       const to = (y * target.width + x) * 4;
+      if (pixels16 && src16) {
+        let alpha16 = 0;
+        rgb16.fill(0);
+        for (let i = 0; i < 4; i++) {
+          const a = src16[indices[i] + 3] * weights[i];
+          alpha16 += a;
+          for (let c = 0; c < 3; c++) rgb16[c] += src16[indices[i] + c] * a;
+        }
+        for (let c = 0; c < 3; c++)
+          pixels16[to + c] = alpha16 ? Math.round(rgb16[c] / alpha16) : 0;
+        pixels16[to + 3] = Math.round(alpha16 * opacity);
+      }
       let alpha = 0;
       rgb.fill(0);
       for (let i = 0; i < 4; i++) {
@@ -4271,7 +4488,7 @@ function prepareResult(image, capture, target, mask) {
       pixels[to + 3] = Math.round(alpha * opacity);
     }
   }
-  return { width: target.width, height: target.height, pixels };
+  return pixels16 ? { width: target.width, height: target.height, pixels, pixels16 } : { width: target.width, height: target.height, pixels };
 }
 
 // ../src/host/natural-color.ts
@@ -4623,23 +4840,22 @@ async function putDocumentPixels(photoshop2, document2, layerId, image, target) 
   const depth = nativeDepth === 16 || nativeDepth === "bitDepth16" ? 16 : nativeDepth === 32 || nativeDepth === "bitDepth32" ? 32 : nativeDepth === void 0 || nativeDepth === 8 || nativeDepth === "bitDepth8" ? 8 : 0;
   if (!depth)
     throw new AppError("PS_DEPTH", "\u65E0\u6CD5\u8BC6\u522B\u5F53\u524D\u6587\u6863\u7684\u50CF\u7D20\u4F4D\u6DF1\uFF0C\u5DF2\u505C\u6B62\u56DE\u5199\u3002");
-  if (!Number.isInteger(image.width) || !Number.isInteger(image.height) || image.width < 1 || image.height < 1 || image.pixels.length !== image.width * image.height * 4)
+  if (!Number.isInteger(image.width) || !Number.isInteger(image.height) || image.width < 1 || image.height < 1 || image.pixels.length !== image.width * image.height * 4 || image.pixels16 && image.pixels16.length !== image.width * image.height * 4)
     throw new AppError("PS_PIXELS", "\u56DE\u4F20\u56FE\u7247\u7684\u50CF\u7D20\u6570\u636E\u4E0D\u5B8C\u6574\u3002");
-  const rows = depth === 8 ? image.height : Math.max(1, Math.floor(1048576 / image.width));
-  const linear = (byte) => {
-    const value = byte / 255;
-    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
-  };
+  const rows = depth === 8 ? Math.max(1, Math.floor(8388608 / image.width)) : Math.max(1, Math.floor(1048576 / image.width));
+  const linear = (value) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  const pixels16 = image.pixels16;
   for (let y = 0; y < image.height; y += rows) {
     const height = Math.min(rows, image.height - y);
-    const bytes = image.pixels.subarray(
-      y * image.width * 4,
-      (y + height) * image.width * 4
-    );
-    const pixels = depth === 16 ? Uint16Array.from(bytes, (value) => value * 257) : depth === 32 ? Float32Array.from(
-      bytes,
-      (value, index) => index % 4 === 3 ? value / 255 : linear(value)
-    ) : bytes;
+    const start = y * image.width * 4;
+    const end = (y + height) * image.width * 4;
+    const pixels = depth === 16 ? pixels16 ? pixels16.slice(start, end) : Uint16Array.from(image.pixels.subarray(start, end), (value) => value * 257) : depth === 32 ? pixels16 ? Float32Array.from(
+      pixels16.subarray(start, end),
+      (value, index) => index % 4 === 3 ? value / 65535 : linear(value / 65535)
+    ) : Float32Array.from(
+      image.pixels.subarray(start, end),
+      (value, index) => index % 4 === 3 ? value / 255 : linear(value / 255)
+    ) : image.pixels.subarray(start, end);
     const data = await photoshop2.imaging.createImageDataFromBuffer(pixels, {
       width: image.width,
       height,
@@ -5183,7 +5399,7 @@ function outpaintMask(pixels, width, height, selection) {
 }
 
 // ../src/core/workflow-output-size.ts
-function restoreWorkflowOutputSize(workflow, primary, output, catalog) {
+function restoreWorkflowOutputSize(workflow, primary, output, catalog, preserveAlpha = false, skipResize = false) {
   if (!primary || !output) return workflow;
   const source = workflow[primary];
   const destination = workflow[output];
@@ -5198,16 +5414,39 @@ function restoreWorkflowOutputSize(workflow, primary, output, catalog) {
       "OUTPUT_SIZE",
       "\u56DE\u4F20\u8F93\u51FA\u7F3A\u5C11\u6709\u6548\u56FE\u7247\u8FDE\u63A5\uFF0C\u65E0\u6CD5\u5339\u914D\u4E3B\u56FE\u5C3A\u5BF8\u3002"
     );
-  if (!catalog.GetImageSize || !catalog.ImageScale)
+  if (!skipResize && (!catalog.GetImageSize || !catalog.ImageScale))
     throw new AppError(
       "OUTPUT_SIZE",
       "\u5185\u6838\u7F3A\u5C11\u6062\u590D\u8F93\u5165\u5C3A\u5BF8\u6240\u9700\u7684 GetImageSize / ImageScale \u8282\u70B9\u3002"
     );
+  if (preserveAlpha && !catalog.JoinImageWithAlpha)
+    throw new AppError(
+      "OUTPUT_ALPHA",
+      "\u5185\u6838\u7F3A\u5C11\u4FDD\u7559\u539F\u56FE\u900F\u660E\u5EA6\u7684 JoinImageWithAlpha \u8282\u70B9\u3002"
+    );
+  if (skipResize && !preserveAlpha) return workflow;
   const available = (name) => {
     let id = name;
     for (let suffix = 1; workflow[id]; suffix++) id = `${name}_${suffix}`;
     return id;
   };
+  const alphaId = available("comfdex_return_alpha");
+  if (skipResize) {
+    return {
+      ...workflow,
+      [alphaId]: {
+        class_type: "JoinImageWithAlpha",
+        inputs: { image, alpha: [primary, 1] }
+      },
+      [output]: {
+        ...destination,
+        inputs: {
+          ...destination.inputs,
+          images: [alphaId, 0]
+        }
+      }
+    };
+  }
   const sizeId = available("comfdex_return_size");
   const scaleId = available("comfdex_return_image");
   return {
@@ -5226,9 +5465,42 @@ function restoreWorkflowOutputSize(workflow, primary, output, catalog) {
         crop: "disabled"
       }
     },
+    ...preserveAlpha ? {
+      [alphaId]: {
+        class_type: "JoinImageWithAlpha",
+        inputs: { image: [scaleId, 0], alpha: [primary, 1] }
+      }
+    } : {},
     [output]: {
       ...destination,
-      inputs: { ...destination.inputs, images: [scaleId, 0] }
+      inputs: {
+        ...destination.inputs,
+        images: [preserveAlpha ? alphaId : scaleId, 0]
+      }
+    }
+  };
+}
+function upgradeRelightGraphTo16Bit(workflow, primary, output, catalog) {
+  if (!primary || !output || !catalog.ComfdexLoadImage16 || !catalog.ComfdexSaveImage16)
+    return workflow;
+  const source = workflow[primary];
+  const destination = workflow[output];
+  if (source?.class_type !== "LoadImage" || destination?.class_type !== "SaveImage")
+    return workflow;
+  return {
+    ...workflow,
+    [primary]: {
+      ...source,
+      class_type: "ComfdexLoadImage16",
+      inputs: { image: source.inputs.image }
+    },
+    [output]: {
+      ...destination,
+      class_type: "ComfdexSaveImage16",
+      inputs: {
+        images: destination.inputs.images,
+        ...destination.inputs.filename_prefix !== void 0 ? { filename_prefix: destination.inputs.filename_prefix } : {}
+      }
     }
   };
 }
@@ -5472,7 +5744,16 @@ function readWorkflowDescriptor(value, workflow, sdppp2) {
       unique.set(`${control.nodeId}:${control.field}`, control);
     controls = [...unique.values()];
   }
-  const declaration = explicit ? { declaration: "comfdex" } : {};
+  const photoshopSelection = explicit ? value.photoshopSelection : void 0;
+  if (photoshopSelection !== void 0 && (typeof photoshopSelection?.inputNode !== "string" || workflow[photoshopSelection.inputNode]?.class_type !== "LoadImage" || typeof photoshopSelection?.outputNode !== "string" || workflow[photoshopSelection.outputNode]?.class_type !== "SaveImage"))
+    throw new AppError(
+      "WORKFLOW_PROFILE",
+      "\u81EA\u52A8\u8BFB\u53D6 Photoshop \u9009\u533A\u9700\u8981\u6307\u5B9A LoadImage \u8F93\u5165\u548C SaveImage \u8F93\u51FA\u3002"
+    );
+  const declaration = explicit ? {
+    declaration: "comfdex",
+    ...photoshopSelection && { photoshopSelection }
+  } : {};
   if (!value?.profiles) return { ...declaration, sdppp: sdppp2, controls };
   if (value.schemaVersion !== 1 || !Array.isArray(value.profiles))
     throw new AppError("WORKFLOW_PROFILE", "\u5DE5\u4F5C\u6D41\u7684\u6A21\u578B\u5206\u652F\u58F0\u660E\u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
@@ -5657,6 +5938,35 @@ function parseWorkflowDocument(text, catalog) {
   };
 }
 function prepareBasicWorkflow(document2, toolId, catalog) {
+  if (toolId === "outfit") {
+    const { workflow: workflow2, descriptor } = document2;
+    const controls2 = descriptor.controls ?? declaredWorkflowControls(workflow2);
+    const images = Object.entries(workflow2).filter(([, node]) => node.class_type === "LoadImage").map(([id]) => id);
+    const references = controls2.filter(
+      ({ nodeId, field }) => field === "image" && images.includes(nodeId)
+    );
+    const unlisted = images.filter(
+      (id) => !references.some(({ nodeId }) => nodeId === id)
+    );
+    const person = descriptor.photoshopSelection?.inputNode ?? images.find((id) => workflow2[id]._meta?.title === "#\u4EBA\u7269\u539F\u56FE\u9009\u533A") ?? (unlisted.length === 1 ? unlisted[0] : void 0);
+    if (!person || !references.some(({ nodeId }) => nodeId !== person))
+      throw new AppError(
+        "OUTFIT_INPUT",
+        "\u6362\u8863\u5DE5\u4F5C\u6D41\u9700\u8981\u4EBA\u7269\u539F\u56FE\u548C\u670D\u88C5\u53C2\u8003\u56FE\u4E24\u4E2A\u5165\u53E3\u3002"
+      );
+    return {
+      workflow: workflow2,
+      descriptor: {
+        ...descriptor,
+        controls: [
+          { nodeId: person, field: "image", label: "\u4EBA\u7269\u539F\u56FE" },
+          ...controls2.filter(
+            ({ nodeId, field }) => nodeId !== person || field !== "image"
+          )
+        ]
+      }
+    };
+  }
   if (toolId !== "cutout") return document2;
   const workflow = { ...document2.workflow };
   const controls = document2.descriptor.controls ?? declaredWorkflowControls(workflow);
@@ -5701,6 +6011,13 @@ function prepareBasicWorkflow(document2, toolId, catalog) {
       )
     }
   };
+}
+function hasMissingOutfitReference(workflow, controls) {
+  const [, ...referenceControls] = controls;
+  return referenceControls.some(({ nodeId, field }) => {
+    const node = workflow[nodeId];
+    return node?.class_type === "LoadImage" && field === "image" && !String(node.inputs.image ?? "").trim();
+  });
 }
 function selectWorkflowProfile(workflow, profile, options) {
   const copy = parseWorkflow(JSON.stringify(workflow));
@@ -5843,18 +6160,15 @@ var tools = [
     id: "cutout",
     section: "basic",
     name: "\u667A\u80FD\u62A0\u56FE",
-    english: "REMOVE BACKGROUND",
     description: "\u5206\u79BB\u4E3B\u4F53\u4E0E\u80CC\u666F\uFF0C\u4FDD\u7559\u900F\u660E\u8F93\u51FA\u3002",
     note: "\u8FB9\u7F18\u7EC6\u5316 / \u900F\u660E\u56FE\u5C42",
     icon: "cutout",
-    featured: true,
     workflowNames: ["Qwen\u4E00\u952E\u62A0\u56FE", "Qwen\u62A0\u56FE"]
   },
   {
     id: "outpaint",
     section: "basic",
     name: "\u667A\u80FD\u6269\u56FE",
-    english: "EXPAND CANVAS",
     description: "\u6309\u9009\u533A\u8865\u5168\u753B\u9762\uFF0C\u4FDD\u7559\u9009\u533A\u5916\u7684\u539F\u56FE\u3002",
     note: "\u9009\u533A\u751F\u6210 / \u533A\u57DF\u5916\u4FDD\u62A4",
     icon: "expand",
@@ -5864,8 +6178,7 @@ var tools = [
     id: "remove",
     section: "basic",
     name: "\u5BF9\u8C61\u79FB\u9664",
-    english: "CLEAN UP",
-    description: "\u4EE5\u9009\u533A\u5B9A\u4F4D\uFF0C\u8BA9\u591A\u4F59\u7684\u5143\u7D20\u9000\u573A\u3002",
+    description: "\u79FB\u9664\u9009\u533A\u5185\u7684\u5BF9\u8C61\u5E76\u4FEE\u8865\u80CC\u666F\u3002",
     note: "\u9009\u533A\u8F93\u5165 / \u5185\u5BB9\u4FEE\u8865",
     icon: "erase",
     workflowNames: ["Qwen\u4E00\u952E\u79FB\u9664", "QWEN\u9009\u533A\u7269\u4F53\u79FB\u9664"]
@@ -5874,8 +6187,7 @@ var tools = [
     id: "upscale",
     section: "basic",
     name: "\u8D85\u6E05\u589E\u5F3A",
-    english: "REFINE DETAILS",
-    description: "\u653E\u5927\u753B\u9762\uFF0C\u4E3A\u7EC6\u8282\u63D0\u4F9B\u66F4\u591A\u8868\u8FBE\u3002",
+    description: "\u653E\u5927\u753B\u9762\u5E76\u589E\u5F3A\u7EC6\u8282\u3002",
     note: "800\u4E07\u50CF\u7D20 / \u539F\u56FE\u6821\u8272",
     icon: "upscale",
     workflowNames: ["SeedVR2\u65E0\u611F\u8D85\u5206_8MP"]
@@ -5884,11 +6196,28 @@ var tools = [
     id: "image-edit",
     section: "basic",
     name: "\u56FE\u50CF\u7F16\u8F91",
-    english: "IMAGE EDITING",
-    description: "\u9009\u62E9\u4E3B\u6A21\u578B\uFF0C\u8BA9\u7F16\u8F91\u53C2\u6570\u8DDF\u968F\u4F60\u7684\u5DE5\u4F5C\u6D41\u3002",
+    description: "\u6839\u636E\u9009\u5B9A\u6A21\u578B\u548C\u53C2\u8003\u56FE\u7F16\u8F91\u753B\u9762\u3002",
     note: "FLUX3 / Qwen \xB7 \u5355\u56FE / \u591A\u56FE",
     icon: "edit",
     workflowNames: ["Comfdex\u7EDF\u4E00\u7F16\u8F91_FLUX3_Qwen"]
+  },
+  {
+    id: "relight",
+    section: "basic",
+    name: "\u4E8C\u6B21\u6253\u5149",
+    description: "\u62D6\u52A8\u5149\u6E90\uFF0C\u5B9E\u65F6\u9884\u89C8\u5149\u5F71\u5E76\u56DE\u8D34\u5230\u65B0\u56FE\u5C42\u3002",
+    note: "\u62D6\u706F\u9884\u89C8 / \u5C40\u90E8\u8865\u5149",
+    icon: "relight",
+    workflowNames: ["Comfdex_Qwen2.1\u4E8C\u6B21\u6253\u5149"]
+  },
+  {
+    id: "outfit",
+    section: "basic",
+    name: "\u4E00\u952E\u6362\u8863",
+    description: "\u9009\u62E9\u670D\u88C5\u53C2\u8003\u56FE\uFF0C\u518D\u5207\u56DE\u4EBA\u7269\u6587\u6863\u8FD0\u884C\u3002\u53EF\u6846\u9009\u6362\u8863\u533A\u57DF\u3002",
+    note: "\u670D\u88C5\u53C2\u8003 / 2MP \u6216 4MP",
+    icon: "outfit",
+    workflowNames: ["\u4E00\u952E\u6362\u8863"]
   }
 ];
 
@@ -6017,6 +6346,7 @@ var BasicJobs = class {
     __publicField(this, "croppedOutput", false);
     __publicField(this, "outputNode");
     __publicField(this, "losslessWorkflow", false);
+    __publicField(this, "preserveSceneColor", false);
     __publicField(this, "workflowCanvas");
     __publicField(this, "outpaintCalibration");
     __publicField(this, "batch");
@@ -6040,6 +6370,7 @@ var BasicJobs = class {
       ];
   }
   async colorWriteOptions() {
+    if (this.preserveSceneColor) return { naturalColor: false };
     const value = await this.naturalColorEnabled();
     return typeof value === "boolean" ? { naturalColor: value } : value;
   }
@@ -6083,7 +6414,9 @@ var BasicJobs = class {
     this.croppedOutput = false;
     this.outputRegion = void 0;
     this.outputNode = void 0;
-    this.losslessWorkflow = request.toolId === "workflow" && request.losslessWorkflow === true;
+    const preparedWorkflow = ["workflow", "relight"].includes(request.toolId);
+    this.losslessWorkflow = preparedWorkflow && request.losslessWorkflow === true;
+    this.preserveSceneColor = preparedWorkflow && (request.workflowSelectionRequired === true || request.workflowPreserveColor === true);
     this.workflowCanvas = void 0;
     this.outpaintCalibration = void 0;
     this.batch = void 0;
@@ -6183,6 +6516,7 @@ var BasicJobs = class {
     this.client = client;
     if (request.toolId === "workflow") return this.runCustom(request, client);
     const tool = tools.find((tool2) => tool2.id === request.toolId);
+    if (tool.id === "relight") return this.runCustom(request, client, tool.name);
     if (!request.workflowText) {
       const files = await client.listWorkflows();
       if (!files.some((file) => file.path === request.path))
@@ -6230,6 +6564,8 @@ var BasicJobs = class {
       );
     }
     const active2 = selectWorkflowProfile(graph, profile);
+    if (tool.id === "outfit" && hasMissingOutfitReference(active2, controls))
+      throw new AppError("OUTFIT_REFERENCE", "\u8BF7\u5148\u9009\u62E9\u670D\u88C5\u53C2\u8003\u56FE\u3002");
     const selectionOutpaint = request.toolId === "outpaint" ? Object.entries(active2).find(
       ([, node]) => node.class_type === "LMSelectionOutpaintPrepare"
     ) : void 0;
@@ -6444,7 +6780,7 @@ var BasicJobs = class {
         node.inputs.filename_prefix = `Comfdex/${tool.id}`;
     await this.submit(graph, catalog, client, tool.name);
   }
-  async runCustom(request, client) {
+  async runCustom(request, client, label = "\u81EA\u5B9A\u4E49\u7F16\u8F91") {
     if (typeof request.workflowText !== "string" || request.values.length)
       throw new AppError(
         "TASK_WORKFLOW",
@@ -6506,10 +6842,15 @@ var BasicJobs = class {
         image: new Uint8Array()
       };
     } else {
-      captured = await readInput(this.photoshop, this.sessionId, {
-        ...defaultImageInput(),
-        range: request.fullReference ? "document" : "selection"
-      });
+      captured = await readInput(
+        this.photoshop,
+        this.sessionId,
+        {
+          ...defaultImageInput(),
+          range: request.fullReference ? "document" : "selection"
+        },
+        request.workflowSelectionRequired
+      );
     }
     this.captured = captured;
     this.target = source && !inputNodes.length ? { ...captured.region } : captureBounds(captured.document, defaultImageInput());
@@ -6535,12 +6876,16 @@ var BasicJobs = class {
         graph,
         primary,
         this.outputNode,
-        catalog
+        catalog,
+        request.workflowPreserveAlpha === true,
+        request.toolId === "relight"
       );
+    if (request.toolId === "relight" && request.preserve16Bit)
+      graph = upgradeRelightGraphTo16Bit(graph, primary, this.outputNode, catalog);
     if (!this.losslessWorkflow)
       graph[this.outputNode].inputs.filename_prefix = "Comfdex/workflow";
     await this.checkpoint();
-    await this.submit(graph, catalog, client, "\u81EA\u5B9A\u4E49\u7F16\u8F91");
+    await this.submit(graph, catalog, client, label);
   }
   async submit(graph, catalog, client, label) {
     this.state(
@@ -6661,7 +7006,11 @@ var BasicJobs = class {
       const bytes = await client.download(output);
       await this.checkpoint();
       await this.cache?.write(bytes, `comfdex-${this.job.id}-result.png`);
-      const decoded = decodePng(bytes);
+      const region = this.outputRegion;
+      const decoded = decodePng(
+        bytes,
+        region ? { width: region.width, height: region.height } : void 0
+      );
       this.result = this.alignResult(decoded);
       this.retryAction = () => this.write(label);
       await this.write(label);
@@ -7876,6 +8225,105 @@ var ReferenceImages = class {
   }
 };
 
+// ../src/host/relight-preview.ts
+async function prepareRelightPreview(client, image, bitDepth, preloadedCatalog) {
+  const catalog = preloadedCatalog ?? await client.getNodes();
+  for (const type of [
+    "LoadMoGeModel",
+    "MoGeInference",
+    "MoGeRender",
+    "LMPixelBudget",
+    "ComfdexRelight",
+    "JoinImageWithAlpha"
+  ]) {
+    if (!catalog[type])
+      throw new AppError(
+        "RELIGHT_DEPENDENCY",
+        type === "ComfdexRelight" ? "\u5F53\u524D ComfyUI \u7F3A\u5C11 ComfdexRelight\uFF0C\u8BF7\u66F4\u65B0 comfdex_workflows \u5E76\u91CD\u542F\u672C\u5730 ComfyUI \u670D\u52A1\u3002" : `\u5F53\u524D ComfyUI \u7F3A\u5C11 ${type}\uFF0C\u8BF7\u8FDE\u63A5\u5DF2\u5B89\u88C5\u6253\u5149\u7EC4\u4EF6\u7684\u73AF\u5883\u3002`
+      );
+  }
+  const loaderType = (bitDepth ?? 8) > 8 && catalog.ComfdexLoadImage16 ? "ComfdexLoadImage16" : "LoadImage";
+  const graph = {
+    "1": { class_type: loaderType, inputs: { image } },
+    "2": {
+      class_type: "LMPixelBudget",
+      inputs: { image: ["1", 0], megapixels: 1 }
+    },
+    "3": {
+      class_type: "LoadMoGeModel",
+      inputs: { model_name: "moge_2_vitl_normal_fp16.safetensors" }
+    },
+    "4": {
+      class_type: "MoGeInference",
+      inputs: {
+        moge_model: ["3", 0],
+        image: ["2", 0],
+        resolution_level: 7,
+        fov_x_degrees: 0,
+        batch_size: 1,
+        force_projection: true,
+        apply_mask: false,
+        refine_steps: 3
+      }
+    },
+    "5": {
+      class_type: "MoGeRender",
+      inputs: { moge_geometry: ["4", 0], output: "depth" }
+    },
+    "6": {
+      class_type: "MoGeRender",
+      inputs: { moge_geometry: ["4", 0], output: "normal_opengl" }
+    }
+  };
+  const passes = { rgb: "2", depth: "5", normals: "6" };
+  for (const [pass, nodeId] of Object.entries(passes)) {
+    graph[`small_${pass}`] = {
+      class_type: "LMPixelBudget",
+      inputs: { image: [nodeId, 0], megapixels: 0.45 }
+    };
+    graph[pass] = {
+      class_type: "PreviewImage",
+      inputs: { images: [`small_${pass}`, 0] }
+    };
+  }
+  graph.preview_alpha = {
+    class_type: "JoinImageWithAlpha",
+    inputs: { image: ["small_rgb", 0], alpha: ["1", 1] }
+  };
+  graph.rgb.inputs.images = ["preview_alpha", 0];
+  const { promptId } = await client.submit(graph, catalog);
+  const deadline = Date.now() + 12e4;
+  while (Date.now() < deadline) {
+    const assets = await client.getOutputs(promptId);
+    if (assets.length) {
+      async function loadPass(pass) {
+        const asset = assets.find(
+          (item) => item.nodeId === pass && item.type === "temp"
+        );
+        if (!asset)
+          throw new AppError(
+            "RELIGHT_PREVIEW",
+            "\u6253\u5149\u9884\u89C8\u7F3A\u5C11\u56FE\u50CF\u3001\u6DF1\u5EA6\u6216\u6CD5\u7EBF\u3002"
+          );
+        return `data:image/png;base64,${encodeBase64(await client.download(asset))}`;
+      }
+      const [rgb, depth, normals] = await Promise.all([
+        loadPass("rgb"),
+        loadPass("depth"),
+        loadPass("normals")
+      ]);
+      return { rgb, depth, normals };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  }
+  await client.interrupt(promptId).catch(() => {
+  });
+  throw new AppError(
+    "RELIGHT_TIMEOUT",
+    "\u6253\u5149\u9884\u89C8\u7B49\u5F85\u8D85\u65F6\u3002\u8BF7\u68C0\u67E5 ComfyUI \u961F\u5217\u540E\u91CD\u8BD5\u3002"
+  );
+}
+
 // ../src/services/credentials.ts
 function decodeStoredCredential(value) {
   let text;
@@ -8081,7 +8529,7 @@ async function readSkillFiles(files) {
 
 // ../src/release.json
 var release_default = {
-  version: "0.0.34",
+  version: "1.0.7",
   repository: "Fu256-fx/Comfdex"
 };
 
@@ -8367,6 +8815,13 @@ var imageCache = new ImageCache(storage);
 var chatCache = new ChatCache(imageCache, storage);
 var referenceImages = new ReferenceImages(imageCache, storage);
 var chatActive = 0;
+var relightPreparing = false;
+var relightModal = null;
+var relightFullscreenAllowed = /* @__PURE__ */ new Set([
+  "relight.fullscreen.init",
+  "relight.fullscreen.sync",
+  "relight.fullscreen.finish"
+]);
 function chatRequestStop() {
   let stopped = false;
   const callbacks = /* @__PURE__ */ new Set();
@@ -8444,6 +8899,8 @@ var allowed = /* @__PURE__ */ new Set([
   "reference.capture",
   "reference.pick",
   "comfy.image.preview",
+  "relight.prepare",
+  "relight.fullscreen",
   "job.start",
   "job.get",
   "job.retry",
@@ -8677,6 +9134,83 @@ async function dispatch(op, payload, progress, signal) {
       return {
         dataUrl: `data:${imageMime(bytes)};base64,${encodeBase64(bytes)}`
       };
+    }
+    case "relight.prepare": {
+      if (cacheChanging || relightPreparing || active(jobs.get()) || active(cloudJobs.get()))
+        throw new AppError("TASK_BUSY", "\u8BF7\u5148\u5904\u7406\u5F53\u524D\u4EFB\u52A1\uFF0C\u518D\u5F00\u59CB\u6253\u5149\u3002");
+      relightPreparing = true;
+      chatActive++;
+      try {
+        const client = new ComfyClient(payload?.url, sessionId);
+        const catalog = await client.getNodes();
+        const supports16Bit = Boolean(
+          catalog.ComfdexLoadImage16 && catalog.ComfdexSaveImage16
+        );
+        const capture = await captureInput(
+          photoshop,
+          sessionId,
+          { kind: "document", range: "document", mask: "none" },
+          client,
+          imageCache,
+          void 0,
+          { preserve16Bit: supports16Bit, skipPreview: true }
+        );
+        const preview = await prepareRelightPreview(
+          client,
+          capture.image,
+          capture.bitDepth,
+          catalog
+        );
+        return { capture: { ...capture, previewDataUrl: void 0 }, preview };
+      } finally {
+        chatActive--;
+        relightPreparing = false;
+      }
+    }
+    case "relight.fullscreen": {
+      if (relightModal)
+        throw new AppError("TASK_BUSY", "\u5168\u5C4F\u6253\u5149\u9884\u89C8\u7A97\u53E3\u5DF2\u6253\u5F00\u3002");
+      if (typeof document === "undefined" || typeof document.createElement !== "function" || !document.body)
+        return { supported: false };
+      const uxpDialog = document.createElement("dialog");
+      if (typeof uxpDialog?.uxpShowModal !== "function")
+        return { supported: false };
+      uxpDialog.style.cssText = "padding:0;margin:0;border:0;width:100%;height:100%;background:#12151b;display:flex;flex-direction:column;overflow:hidden;";
+      const modalView = document.createElement("webview");
+      modalView.style.cssText = "flex:1;width:100%;height:100%;border:0;";
+      modalView.setAttribute("src", "plugin:/webview/index.html#relight-fullscreen");
+      uxpDialog.appendChild(modalView);
+      document.body.appendChild(uxpDialog);
+      relightModal = {
+        view: modalView,
+        dialog: uxpDialog,
+        payload,
+        latestState: payload?.state,
+        action: "back"
+      };
+      const availW = Number(window.screen?.availWidth) || 1440;
+      const availH = Number(window.screen?.availHeight) || 900;
+      const width = Math.max(920, Math.min(1840, Math.round(availW * 0.92)));
+      const height = Math.max(620, Math.min(1120, Math.round(availH * 0.9)));
+      try {
+        await uxpDialog.uxpShowModal({
+          title: "Comfdex \xB7 \u4E8C\u6B21\u6253\u5149\u5168\u5C4F\u9884\u89C8",
+          resize: "both",
+          size: { width, height },
+          minSize: { width: 760, height: 540 }
+        });
+        return {
+          supported: true,
+          action: relightModal?.action ?? "back",
+          state: relightModal?.latestState ?? payload?.state
+        };
+      } finally {
+        relightModal = null;
+        try {
+          uxpDialog.remove();
+        } catch {
+        }
+      }
     }
     case "job.start":
       if (cacheChanging)
@@ -9135,10 +9669,48 @@ async function dispatch(op, payload, progress, signal) {
   }
 }
 async function onMessage(event) {
-  if (event.source !== view) return;
+  const isFullscreenView = !!relightModal && event.source === relightModal.view;
+  if (event.source !== view && !isFullscreenView) return;
   const message = event.data;
   if (!message || message.channel !== "comfdex:v1" || typeof message.id !== "string" || !/^cd-[0-9]+-[0-9]+$/.test(message.id))
     return;
+  if (isFullscreenView) {
+    if (message.direction !== "request" || !relightFullscreenAllowed.has(message.op))
+      return;
+    const modal = relightModal;
+    const response2 = {
+      channel: "comfdex:v1",
+      direction: "response",
+      id: message.id,
+      ok: true
+    };
+    if (message.op === "relight.fullscreen.init") {
+      response2.result = modal?.payload ?? null;
+    } else if (message.op === "relight.fullscreen.sync") {
+      if (modal && message.payload?.state) modal.latestState = message.payload.state;
+      response2.result = { ok: true };
+    } else if (message.op === "relight.fullscreen.finish") {
+      if (modal) {
+        if (message.payload?.state) modal.latestState = message.payload.state;
+        modal.action = message.payload?.action === "apply" ? "apply" : "back";
+      }
+      response2.result = { ok: true };
+      try {
+        modal?.view?.postMessage(response2, "*");
+      } catch {
+      }
+      try {
+        modal?.dialog?.close();
+      } catch {
+      }
+      return;
+    }
+    try {
+      modal?.view?.postMessage(response2, "*");
+    } catch {
+    }
+    return;
+  }
   if (message.direction === "cancel") {
     chatRequests.get(message.id)?.abort();
     return;
@@ -9207,6 +9779,13 @@ entrypoints.setup({
         window.removeEventListener("message", onMessage);
         for (const request of chatRequests.values()) request.abort();
         chatRequests.clear();
+        if (relightModal) {
+          try {
+            relightModal.dialog?.close();
+          } catch {
+          }
+          relightModal = null;
+        }
         view = null;
       }
     }

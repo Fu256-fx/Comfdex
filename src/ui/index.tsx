@@ -6,6 +6,7 @@ import { ConnectionSettings } from "./connection-settings";
 import type { ServiceMutation, SettingsTab } from "./connection-settings";
 import { CloudPanel } from "./cloud-panel";
 import { BasicToolDetail } from "./basic-tool";
+import { RelightFullscreenApp } from "./relight-studio";
 import { NaturalColorControl } from "./natural-color-control";
 import { createUuid } from "../core/id";
 import { PLUGIN_VERSION } from "../core/updates";
@@ -75,6 +76,9 @@ const statusLabels: Record<ConnectionStatus, string> = {
 function App() {
   const [section, setSection] = useState<SectionId>("basic");
   const [tool, setTool] = useState<Tool | null>(null);
+  const [navMotion, setNavMotion] = useState<
+    "right" | "left" | "detail" | "back"
+  >("right");
   const [state, setState] = useState<StoredState>(defaultState);
   const [loaded, setLoaded] = useState(false);
   const [colorSaving, setColorSaving] = useState(false);
@@ -107,11 +111,16 @@ function App() {
     ) {
       soundedJobs.current.add(job.id);
       if (state.config.completionSound !== false)
-        void playCompletionSound().catch(() =>
+        void playCompletionSound(state.config.completionSoundVolume).catch(() =>
           setNotice("结果已完成。音效未能播放，可在设置中点击试听。"),
         );
     }
-  }, [job?.id, job?.status, state.config.completionSound]);
+  }, [
+    job?.id,
+    job?.status,
+    state.config.completionSound,
+    state.config.completionSoundVolume,
+  ]);
   useEffect(() => {
     if (!isPhotoshopHost()) return;
     let alive = true;
@@ -296,10 +305,16 @@ function App() {
     if (next === section && nextTool === tool) return;
     if (!tool && scroll.current)
       scrollPositions.current.set(section, scroll.current.scrollTop);
-    if (next === "basic" && section === "basic")
+    if (next === "basic" && section === "basic") {
+      setNavMotion(nextTool ? "detail" : "back");
       focusAfterNavigation.current = nextTool
         ? ".back-button"
         : `[data-tool-id="${tool?.id}"]`;
+    } else {
+      const prevIdx = sections.findIndex((s) => s.id === section);
+      const nextIdx = sections.findIndex((s) => s.id === next);
+      setNavMotion(nextIdx >= prevIdx ? "right" : "left");
+    }
     setVisited((previous) =>
       previous.includes(next) ? previous : [...previous, next],
     );
@@ -346,7 +361,7 @@ function App() {
       setConnection("ready");
       setWorkflowSourceUrl(url);
       void refreshWorkflows(url);
-      setConnectionMessage("服务已连接，正在后台读取节点列表…");
+      setConnectionMessage("已连接，读取节点中…");
       void save((latest) =>
         attempt === connectAttempt.current && latest.config.comfyUrl !== url
           ? { config: { comfyUrl: url } }
@@ -359,9 +374,7 @@ function App() {
         .then((result) => {
           if (attempt !== connectAttempt.current) return;
           setCatalog(result.nodes);
-          setConnectionMessage(
-            `服务已连接，已读取 ${result.nodeCount} 种节点；工作流仍需分别校验。`,
-          );
+          setConnectionMessage(`已连接 · 已读取 ${result.nodeCount} 种节点`);
         })
         .catch((error) => {
           if (attempt === connectAttempt.current)
@@ -416,11 +429,8 @@ function App() {
           >
             <BrandMark />
           </button>
-          <div>
-            <div className="brand-name">
-              Comfdex<span className="version">{PLUGIN_VERSION}</span>
-            </div>
-            <div className="brand-caption">AI IMAGE WORKSPACE</div>
+          <div className="brand-name">
+            Comfdex<span className="version">{PLUGIN_VERSION}</span>
           </div>
         </div>
         <div className="header-actions">
@@ -432,8 +442,13 @@ function App() {
             <span className="status-dot" />
             {statusLabels[connection]}
           </button>
+          <ThemeSwitcher
+            selected={theme}
+            onSelect={switchTheme}
+            disabled={!loaded}
+          />
           <button
-            className="icon-button"
+            className="icon-button settings-trigger"
             aria-label="设置"
             onClick={() => showSettings()}
           >
@@ -441,13 +456,20 @@ function App() {
           </button>
         </div>
       </header>
-      <ThemeSwitcher
-        selected={theme}
-        onSelect={switchTheme}
-        disabled={!loaded}
-      />
       <nav className="primary-nav" aria-label="一级板块">
-        <div className="tabs" role="tablist">
+        <div
+          className="tabs"
+          role="tablist"
+          style={
+            {
+              "--tab-index": Math.max(
+                0,
+                sections.findIndex((s) => s.id === section),
+              ),
+            } as React.CSSProperties
+          }
+        >
+          <span className="tab-slider" aria-hidden="true" />
           {sections.map((s, index) => (
             <button
               key={s.id}
@@ -479,7 +501,7 @@ function App() {
                 }
               }}
             >
-              <span className="nav-number">{s.number}</span>
+              <Icon name={s.icon} size={16} />
               <span>{s.label}</span>
             </button>
           ))}
@@ -487,11 +509,8 @@ function App() {
       </nav>
       {!isPhotoshopHost() && (
         <div className="preview-notice">
-          <span className="tiny-square" />
-          界面预览
-          <span className="preview-detail">
-            Photoshop 未连接 · 不执行生成任务
-          </span>
+          预览模式
+          <span className="preview-detail">未连接 Photoshop</span>
         </div>
       )}
       {storageError && (
@@ -514,7 +533,7 @@ function App() {
                 current.id === "basic" ? (tool?.id ?? current.id) : current.id
               }
               hidden={current.id !== section}
-              className={`page-content ${current.id === "prompt" ? "prompt-page" : ""} ${current.id === section ? "page-enter" : ""}`}
+              className={`page-content ${current.id === "prompt" ? "prompt-page" : ""} ${current.id === section ? `page-enter page-enter-${navMotion}` : ""}`}
             >
               {current.id === "basic" && tool ? (
                 <BasicToolDetail
@@ -549,68 +568,51 @@ function App() {
               ) : (
                 <>
                   <div className="section-heading">
-                    <div className="eyebrow">
-                      <span className="blue-line" />
-                      {current.number} / {current.english}
-                    </div>
-                    <h1>
-                      {current.label}
-                      <span className="heading-period">.</span>
-                    </h1>
-                    <p>{current.description}</p>
+                    <h1>{current.label}</h1>
+                    {current.id === "basic" && (
+                      <button className="secondary-button open-comfy" onClick={openComfy}>
+                        打开 ComfyUI
+                        <Icon name="arrow" size={13} />
+                      </button>
+                    )}
                   </div>
                   {current.id === "basic" && (
                     <>
-                      <div className="section-toolbar">
-                          <span className="micro-label">
-                            日常工具 <span className="count">05</span>
-                          </span>
-                        <button className="text-button" onClick={openComfy}>
-                          打开 ComfyUI
-                          <Icon name="arrow" size={13} />
-                        </button>
-                      </div>
-                        {returnOptions}
-                      <div className="tool-grid">
+                      {returnOptions}
+                      <ul className="tool-grid">
                         {tools
                           .filter((t) => t.section === current.id)
-                          .map((item, index) => (
-                            <button
-                              className={`tool-card ${item.featured ? "featured" : ""}`}
-                              key={item.id}
-                              data-tool-id={item.id}
-                              onClick={() => navigate(current.id, item)}
-                            >
-                              <div className="card-top">
-                                <div className="tool-icon">
-                                  <Icon name={item.icon} size={24} />
-                                </div>
-                                <Icon name="arrow" size={16} />
-                              </div>
-                              <div className="card-english">{item.english}</div>
-                              <h2>{item.name}</h2>
-                              <p>{item.description}</p>
-                              <div className="card-bottom">
-                                <span>{item.note}</span>
-                                <span className="pending-badge">
-                                  {state.basicWorkflows[item.id] ||
-                                  resolveToolWorkflow(item, serverWorkflows)
-                                    ? "已匹配"
-                                    : item.workflowNames?.length
-                                      ? "连接后匹配"
-                                      : "暂未匹配"}
-                                </span>
-                              </div>
-                              <span className="card-index">0{index + 1}</span>
-                            </button>
-                          ))}
-                      </div>
-                      <div className="quiet-note">
-                        <Icon name="info" size={15} />
-                        <p>
-                          选择工具后自动加载已声明参数，输入来源默认为当前选区。
-                        </p>
-                      </div>
+                          .map((item, index) => {
+                            const matched =
+                              !!state.basicWorkflows[item.id] ||
+                              !!resolveToolWorkflow(item, serverWorkflows);
+                            return (
+                              <li
+                                key={item.id}
+                                style={{ "--tool-index": index } as React.CSSProperties}
+                              >
+                                <button
+                                  className="tool-card"
+                                  data-tool-id={item.id}
+                                  onClick={() => navigate(current.id, item)}
+                                >
+                                  <span className="tool-icon">
+                                    <Icon name={item.icon} size={20} />
+                                  </span>
+                                  <span className="tool-card-copy">
+                                    <strong>{item.name}</strong>
+                                    <span>{item.note}</span>
+                                  </span>
+                                  <span className={`pending-badge ${matched ? "is-matched" : ""}`}>
+                                    {matched && <Icon name="check" size={12} />}
+                                    {matched ? "已匹配" : "待匹配"}
+                                  </span>
+                                  <Icon name="next" size={14} />
+                                </button>
+                              </li>
+                            );
+                          })}
+                      </ul>
                       {state.presets.length > 0 && (
                         <div className="saved-strip">
                           <Icon name="folder" size={17} />
@@ -707,14 +709,22 @@ function App() {
                   )}
                 </>
               )}
-              <div className="page-footnote">
-                <span className="fine-divider" />
-                <span>独立第三方插件 · 本地优先</span>
-                <span className="fine-divider" />
-              </div>
             </div>
           ))}
       </main>
+      {notice && (
+        <div className="toast" role="status">
+          <Icon name="info" size={17} />
+          <span>{notice}</span>
+          <button
+            className="icon-button"
+            aria-label="关闭提示"
+            onClick={() => setNotice("")}
+          >
+            <Icon name="close" size={14} />
+          </button>
+        </div>
+      )}
       <footer className={`app-footer ${job ? "has-task" : ""}`}>
         <TaskProgress
           job={job}
@@ -733,19 +743,6 @@ function App() {
         />
         <span className="comfdex-signature">Crafted by Wenzi.</span>
       </footer>
-      {notice && (
-        <div className="toast" role="status">
-          <Icon name="info" size={17} />
-          <span>{notice}</span>
-          <button
-            className="icon-button"
-            aria-label="关闭提示"
-            onClick={() => setNotice("")}
-          >
-            <Icon name="close" size={14} />
-          </button>
-        </div>
-      )}
       {settings && (
         <ConnectionSettings
           initialTab={settingsTab}
@@ -817,6 +814,8 @@ function WorkflowPanel({
   const [inputNode, setInputNode] = useState("");
   const [outputNode, setOutputNode] = useState("");
   const [fullReference, setFullReference] = useState(false);
+  const photoshopSelection = descriptor.photoshopSelection;
+  const captureAtRun = !!photoshopSelection || usePsInput;
   const startToken = useRef("");
   const startActive = useRef(false);
   const workflowLoad = useRef(0);
@@ -834,12 +833,16 @@ function WorkflowPanel({
   const outputNodes = Object.entries(activeWorkflow ?? {}).filter(
     ([, node]) => node.class_type === "SaveImage",
   );
-  const selectedInput = imageNodes.some(([id]) => id === inputNode)
-    ? inputNode
-    : (imageNodes[0]?.[0] ?? "");
-  const selectedOutput = outputNodes.some(([id]) => id === outputNode)
-    ? outputNode
-    : (outputNodes[0]?.[0] ?? "");
+  const selectedInput =
+    photoshopSelection?.inputNode ??
+    (imageNodes.some(([id]) => id === inputNode)
+      ? inputNode
+      : (imageNodes[0]?.[0] ?? ""));
+  const selectedOutput =
+    photoshopSelection?.outputNode ??
+    (outputNodes.some(([id]) => id === outputNode)
+      ? outputNode
+      : (outputNodes[0]?.[0] ?? ""));
   const declared =
     descriptor.declaration === "comfdex" ||
     !!descriptor.controls?.length ||
@@ -849,14 +852,14 @@ function WorkflowPanel({
       activeWorkflow
         ? validateWorkflow(activeWorkflow, catalog, {
             deferredImageNodes: new Set([
-              ...(usePsInput && selectedInput ? [selectedInput] : []),
+              ...(captureAtRun && selectedInput ? [selectedInput] : []),
               ...bindings
                 .filter((binding) => binding.source === "photoshop-layer")
                 .map((binding) => binding.nodeId),
             ]),
           })
         : null,
-    [activeWorkflow, catalog, usePsInput, selectedInput, bindings],
+    [activeWorkflow, catalog, captureAtRun, selectedInput, bindings],
   );
   const extraControls = bindings
     .filter(
@@ -971,13 +974,54 @@ function WorkflowPanel({
   }
   return (
     <>
-      <div className="quiet-note">
-        <Icon name="info" size={15} />
-        <p>
-          连接后自动收录 ComfyUI 已保存的工作流，包含 SDPPP
-          声明。新增或修改的文件每 15 秒刷新，也可手动导入 JSON。
-        </p>
+      <div className="workflow-actions">
+        <button
+          className="primary-button"
+          onClick={() => fileInput.current?.click()}
+        >
+          <Icon name="upload" size={17} />
+          导入工作流
+        </button>
+        <button className="secondary-button" onClick={openComfy}>
+          打开 ComfyUI
+          <Icon name="arrow" size={14} />
+        </button>
+        <input
+          ref={fileInput}
+          className="file-input"
+          type="file"
+          accept=".json,application/json"
+          aria-label="导入 ComfyUI 工作流或 API JSON"
+          onChange={async (event) => {
+            const file = event.target.files?.[0];
+            event.target.value = "";
+            if (!file) return;
+            try {
+              if (file.size > MAX_WORKFLOW_BYTES)
+                throw new AppError(
+                  "WORKFLOW_SIZE",
+                  "工作流文件不能超过 2 MB。",
+                );
+              workflowLoad.current++;
+              setOpeningPath("");
+              openDocument(
+                await file.text(),
+                file.name.replace(/\.json$/i, ""),
+              );
+            } catch (error) {
+              setImportError(readableError(error));
+            }
+          }}
+        />
       </div>
+      {!sdpppCanvas && !workflow && (
+        <p className="field-note">支持画布 / API JSON（≤ 2 MB）</p>
+      )}
+      {importError && (
+        <div className="error-banner inline" role="alert">
+          {importError}
+        </div>
+      )}
       <div className="form-panel server-workflows">
         <div className="panel-heading">
           <h2>
@@ -988,7 +1032,7 @@ function WorkflowPanel({
             disabled={!serverUrl || scanBusy}
             onClick={() => void refreshWorkflows()}
           >
-            <Icon name="refresh" size={14} />
+            <Icon name="refresh" size={14} spin={scanBusy} />
             {scanBusy ? "读取中…" : "刷新列表"}
           </button>
         </div>
@@ -1095,61 +1139,11 @@ function WorkflowPanel({
                     : binding,
                 ),
               );
-              notify("提示词已应用到所选参数，保存预设后生效；尚未执行任务。");
+              notify("已填入所选参数");
             }}
           >
             应用到选中参数
           </button>
-        </div>
-      )}
-      <div className="workflow-actions">
-        <button
-          className="primary-button"
-          onClick={() => fileInput.current?.click()}
-        >
-          <Icon name="upload" size={17} />
-          自定义加入工作流
-        </button>
-        <button className="secondary-button" onClick={openComfy}>
-          打开 ComfyUI
-          <Icon name="arrow" size={14} />
-        </button>
-        <input
-          ref={fileInput}
-          className="file-input"
-          type="file"
-          accept=".json,application/json"
-          aria-label="导入 ComfyUI 工作流或 API JSON"
-          onChange={async (event) => {
-            const file = event.target.files?.[0];
-            event.target.value = "";
-            if (!file) return;
-            try {
-              if (file.size > MAX_WORKFLOW_BYTES)
-                throw new AppError(
-                  "WORKFLOW_SIZE",
-                  "工作流文件不能超过 2 MB。",
-                );
-              workflowLoad.current++;
-              setOpeningPath("");
-              openDocument(
-                await file.text(),
-                file.name.replace(/\.json$/i, ""),
-              );
-            } catch (error) {
-              setImportError(readableError(error));
-            }
-          }}
-        />
-      </div>
-      <p className="field-note">
-        {sdpppCanvas
-          ? "功能切换使用节点原有控件，保存预设可保留当前设置。"
-          : "画布按保存时启用的分支导入，切换功能后请在 ComfyUI 保存并重新读取。"}
-      </p>
-      {importError && (
-        <div className="error-banner inline" role="alert">
-          {importError}
         </div>
       )}
       {sdpppCanvas && serverUrl && (
@@ -1166,28 +1160,6 @@ function WorkflowPanel({
           onSave={onSave}
           notify={notify}
         />
-      )}
-      {!workflow && !sdpppCanvas && (
-        <div className="import-area">
-          <div className="import-glyph">
-            <Icon name="folder" size={32} />
-            <span className="geometry-dot" />
-          </div>
-          <h2>你的流程，简洁呈现。</h2>
-          <p>
-            导入 ComfyUI 工作流或 API 格式 JSON，
-            <br />
-            映射常用参数，再保存为自己的工具。
-          </p>
-          <span className="micro-label">JSON ONLY · MAX 2 MB</span>
-          <button
-            className="text-button"
-            onClick={() => fileInput.current?.click()}
-          >
-            选择工作流文件
-            <Icon name="plus" size={14} />
-          </button>
-        </div>
       )}
       {workflow && validation && (
         <>
@@ -1228,7 +1200,7 @@ function WorkflowPanel({
               <h2>运行与回传</h2>
               <span className="soft-badge">原位新图层</span>
             </div>
-            {!!imageNodes.length && (
+            {!photoshopSelection && !!imageNodes.length && (
               <>
                 <label className="checkbox-row">
                   <input
@@ -1270,7 +1242,7 @@ function WorkflowPanel({
                 )}
               </>
             )}
-            <Field label="回传输出">
+            {!photoshopSelection && <Field label="回传输出">
               <select
                 aria-label="自定义编辑回传输出"
                 value={selectedOutput}
@@ -1285,13 +1257,10 @@ function WorkflowPanel({
                   </option>
                 ))}
               </select>
-            </Field>
-            <p className="field-note">
-              {usePsInput && imageNodes.length
-                ? "主图在运行时读取最新选区，其他参考图保留所选输入。"
-                : "使用工作流原有输入。"}
-              结果回传到运行时的选区，无选区时使用整幅画布。所选输出含多张图片时回传第一张。
-            </p>
+            </Field>}
+            {photoshopSelection && (
+              <p className="field-note">框选含白边区域，原位回写新图层</p>
+            )}
             <button
               className="primary-button full"
               disabled={
@@ -1352,10 +1321,11 @@ function WorkflowPanel({
                       profileId: "",
                       values: [],
                       fullReference:
-                        usePsInput && imageNodes.length > 0 && fullReference,
+                        !!photoshopSelection || (usePsInput && imageNodes.length > 0 && fullReference),
+                      workflowSelectionRequired: !!photoshopSelection,
                       workflowInputNodes: [
                         ...new Set([
-                          ...(usePsInput && selectedInput
+                          ...(captureAtRun && selectedInput
                             ? [selectedInput]
                             : []),
                           ...psBindings.map((binding) => binding.nodeId),
@@ -1620,7 +1590,7 @@ function WorkflowPanel({
                 };
                 await onSave(preset);
                 setPresetId(preset.id);
-                notify("预设已保存到本机，可在上方运行自定义编辑。");
+                notify("预设已保存");
               } catch (error) {
                 notify(readableError(error));
               } finally {
@@ -1631,9 +1601,6 @@ function WorkflowPanel({
             <Icon name="check" size={16} />
             {saving ? "保存中…" : "保存本地预设"}
           </button>
-          <p className="field-note centered">
-            保存仅更新本机预设，点击运行后才提交任务。
-          </p>
         </>
       )}
       <div className="section-toolbar saved-heading">
@@ -1669,6 +1636,7 @@ function WorkflowPanel({
                         declaration: preset.descriptor?.declaration,
                         profiles: preset.descriptor?.profiles,
                         controls: preset.descriptor?.controls,
+                        photoshopSelection: preset.descriptor?.photoshopSelection,
                       },
                       parsed,
                       preset.descriptor?.sdppp === true,
@@ -1722,11 +1690,13 @@ function WorkflowPanel({
           ))}
         </div>
       )}
-      <div className="quiet-note">
-        <Icon name="info" size={15} />
-        <p>不运行导入的脚本，不自动安装节点。复杂工作流请在浏览器内编辑。</p>
-      </div>
     </>
   );
 }
-createRoot(document.getElementById("root")!).render(<App />);
+createRoot(document.getElementById("root")!).render(
+  window.location.hash === "#relight-fullscreen" ? (
+    <RelightFullscreenApp />
+  ) : (
+    <App />
+  ),
+);

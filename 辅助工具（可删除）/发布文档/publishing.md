@@ -12,7 +12,7 @@ GitHub 仓库：https://github.com/Fu256-fx/Comfdex
 node '辅助工具（可删除）/version.mjs' 0.0.28
 ```
 
-修改 `docs/release-notes.md`，写明新版改动与安装提示。进入开发工具目录执行：
+修改 [发布说明](release-notes.md)，写明新版改动与安装提示。进入开发工具目录执行：
 
 ```powershell
 cd '辅助工具（可删除）'

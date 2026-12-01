@@ -4049,6 +4049,7 @@ var DEFAULT_NATURAL_COLOR_SETTINGS = {
 };
 
 // ../src/core/config.ts
+var DEFAULT_COMPLETION_SOUND_VOLUME = 100;
 var DEFAULT_CONFIG = {
   schemaVersion: 1,
   comfyUrl: "http://localhost:8188",
@@ -4058,6 +4059,7 @@ var DEFAULT_CONFIG = {
   grsImageCatalogVersion: 1,
   repairGrid: true,
   completionSound: true,
+  completionSoundVolume: DEFAULT_COMPLETION_SOUND_VOLUME,
   naturalColor: true,
   naturalColorSettings: { ...DEFAULT_NATURAL_COLOR_SETTINGS }
 };
@@ -4087,7 +4089,7 @@ function normalizeComfyUrl(value2) {
 }
 
 // ../src/core/image-result.ts
-function decodePng(bytes) {
+function decodePng(bytes, expectedSize) {
   const invalid = () => new AppError("PNG_OUTPUT", "\u8F93\u51FA\u9700\u8981\u6709\u6548\u7684\u975E\u4EA4\u9519 PNG \u56FE\u7247\u3002");
   if (bytes.length < 33 || ![137, 80, 78, 71, 13, 10, 26, 10].every((v, i) => bytes[i] === v))
     throw invalid();
@@ -4106,7 +4108,7 @@ function decodePng(bytes) {
       height = view.getUint32(offset + 12);
       depth = data[8];
       color = data[9];
-      if (!width || !height || width * height > 4e7 || data[10] || data[11] || data[12])
+      if (!width || !height || width * height > 4e7 && (width !== expectedSize?.width || height !== expectedSize.height || width * height > 1e8) || data[10] || data[11] || data[12])
         throw invalid();
     }
     if (type === "PLTE") palette = data;
@@ -4140,6 +4142,7 @@ function decodePng(bytes) {
   }
   if (raw.length !== (stride + 1) * height) throw invalid();
   const pixels = new Uint8Array(width * height * 4);
+  const pixels16 = depth === 16 ? new Uint16Array(width * height * 4) : void 0;
   const previous = new Uint8Array(stride);
   const row = new Uint8Array(stride);
   const maxSample = 2 ** depth - 1;
@@ -4173,16 +4176,23 @@ function decodePng(bytes) {
         pixels[to + 3] = transparency?.[entry] ?? 255;
       } else {
         const r = sample(index), g = channels >= 3 ? sample(index + 1) : r, b = channels >= 3 ? sample(index + 2) : r;
+        const clear = color === 0 ? r === transparent(0) : color === 2 && r === transparent(0) && g === transparent(1) && b === transparent(2);
+        const aRaw = channels === 2 || channels === 4 ? sample(index + channels - 1) : clear ? 0 : maxSample;
+        if (pixels16) {
+          pixels16[to] = r;
+          pixels16[to + 1] = g;
+          pixels16[to + 2] = b;
+          pixels16[to + 3] = aRaw;
+        }
         pixels[to] = Math.round(r * 255 / maxSample);
         pixels[to + 1] = Math.round(g * 255 / maxSample);
         pixels[to + 2] = Math.round(b * 255 / maxSample);
-        const clear = color === 0 ? r === transparent(0) : color === 2 && r === transparent(0) && g === transparent(1) && b === transparent(2);
-        pixels[to + 3] = channels === 2 || channels === 4 ? Math.round(sample(index + channels - 1) * 255 / maxSample) : clear ? 0 : 255;
+        pixels[to + 3] = Math.round(aRaw * 255 / maxSample);
       }
     }
     previous.set(row);
   }
-  return { width, height, pixels };
+  return pixels16 ? { width, height, pixels, pixels16 } : { width, height, pixels };
 }
 
 // ../src/services/sdppp-connection.ts

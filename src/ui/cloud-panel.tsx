@@ -324,20 +324,20 @@ export function CloudPanel({
           <div className="cloud-connection-note" role="status">
             <span>
               {!native
-                ? "在 Photoshop 插件中配置连接后生成。"
+                ? "需在 Photoshop 中配置后生成"
                 : !selected
-                  ? "在设置中导入或添加一个图像模型。"
+                  ? "未配置图像模型"
                   : checking
-                    ? "正在检查所选服务的凭据…"
+                    ? "检查凭据中…"
                     : !configured
-                      ? `尚未为「${selected.service.name}」保存有效 Key。`
-                      : "云端请求已暂停，请在设置中启用连接。"}
+                      ? `未填写「${selected.service.name}」Key`
+                      : "已暂停云端请求"}
             </span>
             <button
               className="text-button"
               onClick={() => openSettings(selected?.service.id)}
             >
-              {!selected ? "添加连接" : "配置此服务"}
+              {!selected ? "添加连接" : "配置"}
               <Icon name="arrow" size={12} />
             </button>
           </div>
@@ -369,22 +369,16 @@ export function CloudPanel({
               </button>
             )}
           </div>
-          {useSelection && (
+          {useSelection && sourceImage && (
             <div className="cloud-source-image">
-              {sourceImage ? (
-                <>
-                  <img src={sourceImage.previewDataUrl} alt="PS 输入图片" />
-                  <div>
-                    <span>{sourceImage.label}</span>
-                    <small>
-                      {sourceImage.width} × {sourceImage.height}
-                      {sourceImage.noSelection ? " · 无选区，使用整幅画布" : ""}
-                    </small>
-                  </div>
-                </>
-              ) : (
-                <span>生成时自动读取当前 PS 选区；无选区时使用整幅画布。</span>
-              )}
+              <img src={sourceImage.previewDataUrl} alt="PS 输入图片" />
+              <div>
+                <span>{sourceImage.label}</span>
+                <small>
+                  {sourceImage.width} × {sourceImage.height}
+                  {sourceImage.noSelection ? " · 整幅画布" : ""}
+                </small>
+              </div>
             </div>
           )}
           <div className="cloud-reference-toolbar">
@@ -438,13 +432,11 @@ export function CloudPanel({
               ))}
             </div>
           )}
-          <p className="cloud-request-note">
-            {imageBusy
-              ? "正在读取图片…"
-              : useSelection
-                ? "生成时会重新读取最新选区。图片只在点击生成后发送给所选服务。"
-                : "使用上传的参考图进行图生图，请至少添加一张。"}
-          </p>
+          {(imageBusy || (!useSelection && !references.length)) && (
+            <p className="cloud-request-note">
+              {imageBusy ? "正在读取图片…" : "请至少添加一张参考图"}
+            </p>
+          )}
         </div>
         <Field label="提示词">
           <textarea
@@ -487,9 +479,7 @@ export function CloudPanel({
           )}
         </div>
         {options.gifOnly && (
-          <p className="cloud-request-note">
-            此模型当前仅返回 GIF，生成结果将按 GIF 缓存并打开。
-          </p>
+          <p className="cloud-request-note">此模型仅输出 GIF</p>
         )}
         {feedback && (
           <p
@@ -561,11 +551,6 @@ export function CloudPanel({
           <Icon name="spark" size={16} />
           {starting ? "正在启动…" : running && cloud ? "正在生成…" : "生成图片"}
         </button>
-        <p className="cloud-request-note">
-          {selected
-            ? `输入图片与提示词发送给 ${selected.service.name}，费用以该服务账单为准。`
-            : "支持 OpenAI 兼容图像接口、Google 原生及 GRS。"}
-        </p>
       </div>
       {cloud?.hasImage && (
         <div className="cloud-result">

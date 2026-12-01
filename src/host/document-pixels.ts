@@ -29,33 +29,37 @@ export async function putDocumentPixels(
     !Number.isInteger(image.height) ||
     image.width < 1 ||
     image.height < 1 ||
-    image.pixels.length !== image.width * image.height * 4
+    image.pixels.length !== image.width * image.height * 4 ||
+    (image.pixels16 && image.pixels16.length !== image.width * image.height * 4)
   )
     throw new AppError("PS_PIXELS", "回传图片的像素数据不完整。");
   // A full-resolution RAW selection can exceed 40MP. Bound temporary native
   // buffers instead of tripling memory with one full 16/32-bit allocation.
   const rows =
     depth === 8
-      ? image.height
+      ? Math.max(1, Math.floor(8_388_608 / image.width))
       : Math.max(1, Math.floor(1_048_576 / image.width));
-  const linear = (byte: number) => {
-    const value = byte / 255;
-    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
-  };
+  const linear = (value: number) =>
+    value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  const pixels16 = image.pixels16;
   for (let y = 0; y < image.height; y += rows) {
     const height = Math.min(rows, image.height - y);
-    const bytes = image.pixels.subarray(
-      y * image.width * 4,
-      (y + height) * image.width * 4,
-    );
+    const start = y * image.width * 4;
+    const end = (y + height) * image.width * 4;
     const pixels =
       depth === 16
-        ? Uint16Array.from(bytes, (value) => value * 257)
+        ? pixels16
+          ? pixels16.slice(start, end)
+          : Uint16Array.from(image.pixels.subarray(start, end), (value) => value * 257)
         : depth === 32
-          ? Float32Array.from(bytes, (value, index) =>
-              index % 4 === 3 ? value / 255 : linear(value),
-            )
-          : bytes;
+          ? pixels16
+            ? Float32Array.from(pixels16.subarray(start, end), (value, index) =>
+                index % 4 === 3 ? value / 65535 : linear(value / 65535),
+              )
+            : Float32Array.from(image.pixels.subarray(start, end), (value, index) =>
+                index % 4 === 3 ? value / 255 : linear(value / 255),
+              )
+          : image.pixels.subarray(start, end);
     const data = await photoshop.imaging.createImageDataFromBuffer(pixels, {
       width: image.width,
       height,

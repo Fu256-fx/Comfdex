@@ -20,6 +20,7 @@ import { ImageCache } from "./image-cache";
 import { CloudJobs } from "./cloud-jobs";
 import { ChatCache } from "./chat-cache";
 import { ReferenceImages } from "./reference-images";
+import { prepareRelightPreview } from "./relight-preview";
 import { imageMime } from "../core/image-reference";
 import { encodeBase64 } from "../core/base64";
 import { configureApi } from "./api-config";
@@ -50,6 +51,19 @@ const imageCache = new ImageCache(storage);
 const chatCache = new ChatCache(imageCache, storage);
 const referenceImages = new ReferenceImages(imageCache, storage);
 let chatActive = 0;
+let relightPreparing = false;
+let relightModal: {
+  view: any;
+  dialog: any;
+  payload: any;
+  latestState: any;
+  action: "back" | "apply";
+} | null = null;
+const relightFullscreenAllowed = new Set([
+  "relight.fullscreen.init",
+  "relight.fullscreen.sync",
+  "relight.fullscreen.finish",
+]);
 function chatRequestStop() {
   let stopped = false;
   const callbacks = new Set<() => void>();
@@ -140,6 +154,8 @@ const allowed = new Set([
   "reference.capture",
   "reference.pick",
   "comfy.image.preview",
+  "relight.prepare",
+  "relight.fullscreen",
   "job.start",
   "job.get",
   "job.retry",
@@ -383,6 +399,91 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
       return {
         dataUrl: `data:${imageMime(bytes)};base64,${encodeBase64(bytes)}`,
       };
+    }
+    case "relight.prepare": {
+      if (
+        cacheChanging || relightPreparing || active(jobs.get()) || active(cloudJobs.get())
+      )
+        throw new AppError("TASK_BUSY", "请先处理当前任务，再开始打光。");
+      relightPreparing = true;
+      chatActive++;
+      try {
+        const client = new ComfyClient(payload?.url, sessionId);
+        const catalog = await client.getNodes();
+        const supports16Bit = Boolean(
+          catalog.ComfdexLoadImage16 && catalog.ComfdexSaveImage16,
+        );
+        const capture = await captureInput(
+          photoshop,
+          sessionId,
+          { kind: "document", range: "document", mask: "none" },
+          client,
+          imageCache,
+          undefined,
+          { preserve16Bit: supports16Bit, skipPreview: true },
+        );
+        const preview = await prepareRelightPreview(
+          client,
+          capture.image,
+          capture.bitDepth,
+          catalog,
+        );
+        return { capture: { ...capture, previewDataUrl: undefined }, preview };
+      } finally {
+        chatActive--;
+        relightPreparing = false;
+      }
+    }
+    case "relight.fullscreen": {
+      if (relightModal)
+        throw new AppError("TASK_BUSY", "全屏打光预览窗口已打开。");
+      if (
+        typeof document === "undefined" ||
+        typeof (document as any).createElement !== "function" ||
+        !document.body
+      )
+        return { supported: false };
+      const uxpDialog: any = document.createElement("dialog");
+      if (typeof uxpDialog?.uxpShowModal !== "function")
+        return { supported: false };
+      uxpDialog.style.cssText =
+        "padding:0;margin:0;border:0;width:100%;height:100%;background:#12151b;display:flex;flex-direction:column;overflow:hidden;";
+      const modalView: any = document.createElement("webview");
+      modalView.style.cssText = "flex:1;width:100%;height:100%;border:0;";
+      modalView.setAttribute("src", "plugin:/webview/index.html#relight-fullscreen");
+      uxpDialog.appendChild(modalView);
+      document.body.appendChild(uxpDialog);
+      relightModal = {
+        view: modalView,
+        dialog: uxpDialog,
+        payload,
+        latestState: payload?.state,
+        action: "back",
+      };
+      const availW = Number((window as any).screen?.availWidth) || 1440;
+      const availH = Number((window as any).screen?.availHeight) || 900;
+      const width = Math.max(920, Math.min(1840, Math.round(availW * 0.92)));
+      const height = Math.max(620, Math.min(1120, Math.round(availH * 0.9)));
+      try {
+        await uxpDialog.uxpShowModal({
+          title: "Comfdex · 二次打光全屏预览",
+          resize: "both",
+          size: { width, height },
+          minSize: { width: 760, height: 540 },
+        });
+        return {
+          supported: true,
+          action: relightModal?.action ?? "back",
+          state: relightModal?.latestState ?? payload?.state,
+        };
+      } finally {
+        relightModal = null;
+        try {
+          uxpDialog.remove();
+        } catch {
+          /* Ignore detached modal cleanup errors. */
+        }
+      }
     }
     case "job.start":
       if (cacheChanging)
@@ -907,7 +1008,8 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
   }
 }
 async function onMessage(event: any): Promise<void> {
-  if (event.source !== view) return;
+  const isFullscreenView = !!relightModal && event.source === relightModal.view;
+  if (event.source !== view && !isFullscreenView) return;
   const message = event.data;
   if (
     !message ||
@@ -916,6 +1018,49 @@ async function onMessage(event: any): Promise<void> {
     !/^cd-[0-9]+-[0-9]+$/.test(message.id)
   )
     return;
+  if (isFullscreenView) {
+    if (
+      message.direction !== "request" ||
+      !relightFullscreenAllowed.has(message.op)
+    )
+      return;
+    const modal = relightModal;
+    const response: Record<string, unknown> = {
+      channel: "comfdex:v1",
+      direction: "response",
+      id: message.id,
+      ok: true,
+    };
+    if (message.op === "relight.fullscreen.init") {
+      response.result = modal?.payload ?? null;
+    } else if (message.op === "relight.fullscreen.sync") {
+      if (modal && message.payload?.state) modal.latestState = message.payload.state;
+      response.result = { ok: true };
+    } else if (message.op === "relight.fullscreen.finish") {
+      if (modal) {
+        if (message.payload?.state) modal.latestState = message.payload.state;
+        modal.action = message.payload?.action === "apply" ? "apply" : "back";
+      }
+      response.result = { ok: true };
+      try {
+        modal?.view?.postMessage(response, "*");
+      } catch {
+        /* Ignore closing webview errors. */
+      }
+      try {
+        modal?.dialog?.close();
+      } catch {
+        /* Ignore already-closed dialog errors. */
+      }
+      return;
+    }
+    try {
+      modal?.view?.postMessage(response, "*");
+    } catch {
+      /* Ignore closing webview errors. */
+    }
+    return;
+  }
   if (message.direction === "cancel") {
     chatRequests.get(message.id)?.abort();
     return;
@@ -990,6 +1135,14 @@ entrypoints.setup({
         window.removeEventListener("message", onMessage);
         for (const request of chatRequests.values()) request.abort();
         chatRequests.clear();
+        if (relightModal) {
+          try {
+            relightModal.dialog?.close();
+          } catch {
+            /* Ignore dialog close errors during destroy. */
+          }
+          relightModal = null;
+        }
         view = null;
       },
     },

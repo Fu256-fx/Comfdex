@@ -17,11 +17,15 @@ import {
   selectedModel,
 } from "../core/api-profile";
 import type { ModelPurpose } from "../core/api-profile";
-import { normalizeComfyUrl } from "../core/config";
+import {
+  normalizeComfyUrl,
+  normalizeCompletionSoundVolume,
+} from "../core/config";
 import { readableError } from "../core/errors";
 import { CHAT_REQUEST_TIMEOUT_MS } from "../core/prompt-chat";
 import { Field } from "./fields";
 import { Icon } from "./icons";
+import { PanelDialog } from "./panel-dialog";
 import { playCompletionSound } from "./completion-sound";
 import { NaturalColorPreferences } from "./natural-color-preferences";
 import { UpdateSettings } from "./update-settings";
@@ -59,43 +63,33 @@ const tabs: { id: Tab; label: string }[] = [
 
 export function ConnectionSettings(props: SettingsProps) {
   const [tab, setTab] = useState<Tab>(props.initialTab ?? "services");
-  const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const previous = document.activeElement as HTMLElement;
-    const element = dialog.current;
-    element?.showModal();
-    return () => {
-      element?.close();
-      previous?.focus({ preventScroll: true });
-    };
-  }, []);
+  const [tabDir, setTabDir] = useState<"right" | "left">("right");
+  function selectTab(next: Tab) {
+    if (next === tab) return;
+    const prevIdx = tabs.findIndex((item) => item.id === tab);
+    const nextIdx = tabs.findIndex((item) => item.id === next);
+    setTabDir(nextIdx >= prevIdx ? "right" : "left");
+    setTab(next);
+  }
+  const activeTabIndex = Math.max(
+    0,
+    tabs.findIndex((item) => item.id === tab),
+  );
   return (
-    <dialog
-      ref={dialog}
-      className="settings-dialog connection-settings"
-      aria-labelledby="settings-title"
-      onCancel={(event) => {
-        event.preventDefault();
-        props.close();
-      }}
-      onClick={(event) => {
-        if (event.target === event.currentTarget) props.close();
-      }}
+    <PanelDialog
+      className="connection-settings"
+      title="连接与设置"
+      titleId="settings-title"
+      closeLabel="关闭设置"
+      onDismiss={props.close}
     >
-      <header className="connection-header">
-        <div>
-          <h2 id="settings-title">连接与设置</h2>
-          <p>连接模型，开始创作。</p>
-        </div>
-        <button
-          className="icon-button"
-          aria-label="关闭设置"
-          onClick={props.close}
-        >
-          <Icon name="close" size={19} />
-        </button>
-      </header>
-      <div className="connection-tabs" role="tablist" aria-label="设置分类">
+      <div
+        className="connection-tabs"
+        role="tablist"
+        aria-label="设置分类"
+        style={{ "--tab-index": activeTabIndex } as React.CSSProperties}
+      >
+        <span className="tab-slider" aria-hidden="true" />
         {tabs.map((item, index) => (
           <button
             key={item.id}
@@ -104,7 +98,7 @@ export function ConnectionSettings(props: SettingsProps) {
             aria-selected={tab === item.id}
             aria-controls={`settings-${item.id}`}
             tabIndex={tab === item.id ? 0 : -1}
-            onClick={() => setTab(item.id)}
+            onClick={() => selectTab(item.id)}
             onKeyDown={(event) => {
               const next =
                 event.key === "ArrowRight"
@@ -118,7 +112,7 @@ export function ConnectionSettings(props: SettingsProps) {
                         : -1;
               if (next >= 0) {
                 event.preventDefault();
-                setTab(tabs[next].id);
+                selectTab(tabs[next].id);
                 document
                   .getElementById(`settings-${tabs[next].id}-tab`)
                   ?.focus();
@@ -135,6 +129,7 @@ export function ConnectionSettings(props: SettingsProps) {
           role="tabpanel"
           aria-labelledby="settings-services-tab"
           hidden={tab !== "services"}
+          className={tab === "services" ? `settings-enter-${tabDir}` : undefined}
         >
           <ServiceSettings
             state={props.state}
@@ -148,6 +143,7 @@ export function ConnectionSettings(props: SettingsProps) {
           role="tabpanel"
           aria-labelledby="settings-comfy-tab"
           hidden={tab !== "comfy"}
+          className={tab === "comfy" ? `settings-enter-${tabDir}` : undefined}
         >
           <ComfySettings {...props} />
         </section>
@@ -156,6 +152,9 @@ export function ConnectionSettings(props: SettingsProps) {
           role="tabpanel"
           aria-labelledby="settings-preferences-tab"
           hidden={tab !== "preferences"}
+          className={
+            tab === "preferences" ? `settings-enter-${tabDir}` : undefined
+          }
         >
           <Preferences
             state={props.state}
@@ -168,11 +167,12 @@ export function ConnectionSettings(props: SettingsProps) {
           role="tabpanel"
           aria-labelledby="settings-updates-tab"
           hidden={tab !== "updates"}
+          className={tab === "updates" ? `settings-enter-${tabDir}` : undefined}
         >
           <UpdateSettings active={tab === "updates"} />
         </section>
       </div>
-    </dialog>
+    </PanelDialog>
   );
 }
 
@@ -516,7 +516,7 @@ function ServiceSettings({
       const service = await prepare(true, true);
       if (purpose !== "chat") {
         setFeedback({
-          text: "连接已保存并启用，可在云端生图中使用；本次没有提交生图任务。",
+          text: "连接已保存并启用",
         });
         return;
       }
@@ -632,9 +632,7 @@ function ServiceSettings({
             value={key}
             disabled={!native || !!busy}
             placeholder={
-              sameCredential
-                ? "已保存 · 留空沿用"
-                : "粘贴 Key，保存或测试时自动保存"
+              sameCredential ? "已保存 · 留空沿用" : "输入 API Key"
             }
             onChange={(event) => {
               setKey(event.target.value);
@@ -649,7 +647,7 @@ function ServiceSettings({
             disabled={!native || !!busy}
             onClick={() => void fetchModels()}
           >
-            <Icon name="refresh" size={13} />
+            <Icon name="refresh" size={13} spin={busy === "models"} />
             {busy === "models" ? "获取中…" : "获取模型"}
           </button>
         </div>
@@ -752,9 +750,6 @@ function ServiceSettings({
                 删除所选
               </button>
             </div>
-            <p className="model-batch-hint">
-              新增模型按下方“模型类型”添加；已添加的模型保留原类型。
-            </p>
             <div
               id="settings-model-options"
               role="listbox"
@@ -987,7 +982,11 @@ function ServiceSettings({
             disabled={!!busy || !native}
             onClick={() => void testConnection()}
           >
-            <Icon name={busy === "test" ? "refresh" : "check"} size={15} />
+            <Icon
+              name={busy === "test" ? "refresh" : "check"}
+              size={15}
+              spin={busy === "test"}
+            />
             {busy === "test"
               ? "测试中…"
               : purpose === "chat"
@@ -995,16 +994,9 @@ function ServiceSettings({
                 : "保存并启用"}
           </button>
         </div>
-        <p className="settings-caption">
-          {!native
-            ? "浏览器预览不接收 Key，测试请在 Photoshop 中使用。"
-            : purpose === "chat"
-              ? "测试会自动保存配置，并向所选服务发送一条简短文本。"
-              : "连接只发往所填服务，Key 保存在本机。"}
-          {native && state.config.localOnly
-            ? " 获取或测试时会启用云端请求。"
-            : ""}
-        </p>
+        {!native && (
+          <p className="settings-caption">仅在 Photoshop 内保存 Key 与测试</p>
+        )}
       </footer>
       <input
         ref={importInput}
@@ -1089,7 +1081,6 @@ function ComfySettings({
             </button>
           ))}
         </div>
-        <p className="settings-caption">连接成功后自动保存地址并同步工作流。</p>
         {error && (
           <p className="settings-feedback error" role="alert">
             {error}
@@ -1123,13 +1114,11 @@ function ComfySettings({
             }
           }}
         >
-          <Icon name="refresh" size={15} />
+          <Icon name="refresh" size={15} spin={connection === "connecting"} />
           {connection === "connecting" ? "停止检测" : "连接 ComfyUI"}
         </button>
         {!isPhotoshopHost() && (
-          <p className="settings-caption">
-            请在 Photoshop 插件中检测本机服务。
-          </p>
+          <p className="settings-caption">需在 Photoshop 插件中检测</p>
         )}
       </footer>
     </div>
@@ -1148,6 +1137,37 @@ function Preferences({
   }>();
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
+  const [soundVolumeDraft, setSoundVolumeDraft] = useState<number>();
+  const soundVolumeInput = useRef<HTMLInputElement>(null);
+  const soundVolumeWrite = useRef(0);
+  const soundVolume =
+    soundVolumeDraft ??
+    normalizeCompletionSoundVolume(state.config.completionSoundVolume);
+  useEffect(() => {
+    const slider = soundVolumeInput.current;
+    if (!slider) return;
+    // The native change event commits the slider once per drag.
+    const commitVolume = async () => {
+      const value = slider.valueAsNumber;
+      const write = ++soundVolumeWrite.current;
+      setFeedback(undefined);
+      try {
+        await save((latest) =>
+          latest.config.completionSoundVolume === value
+            ? undefined
+            : { config: { completionSoundVolume: value } },
+        );
+      } catch (error) {
+        if (write === soundVolumeWrite.current)
+          setFeedback({ text: readableError(error), error: true });
+      } finally {
+        if (write === soundVolumeWrite.current)
+          setSoundVolumeDraft((draft) => (draft === value ? undefined : draft));
+      }
+    };
+    slider.addEventListener("change", commitVolume);
+    return () => slider.removeEventListener("change", commitVolume);
+  }, [save]);
   useEffect(() => {
     if (active && isPhotoshopHost())
       void requestHost<NonNullable<typeof info>>("cache.status")
@@ -1222,9 +1242,7 @@ function Preferences({
               清理缓存
             </button>
           </div>
-          <p className="settings-caption">
-            一起清理图片、对话和草稿，保留 SKILL。
-          </p>
+          <p className="settings-caption">清理图片、对话与草稿，保留 SKILL</p>
           <details className="settings-cache-location">
             <summary>缓存位置</summary>
             <p className="settings-cache-path" title={info?.path}>
@@ -1248,29 +1266,50 @@ function Preferences({
             </div>
           </details>
         </div>
-        <div className="settings-preference-card settings-sound">
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              aria-label="完成提示音"
-              checked={state.config.completionSound !== false}
-              disabled={busy}
-              onChange={(event) =>
-                void config({ completionSound: event.target.checked })
+        <div className="settings-preference-card">
+          <div className="settings-sound-heading">
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                aria-label="完成提示音"
+                checked={state.config.completionSound !== false}
+                disabled={busy}
+                onChange={(event) =>
+                  void config({ completionSound: event.target.checked })
+                }
+              />
+              完成提示音
+            </label>
+            <button
+              className="text-button"
+              onClick={() =>
+                void playCompletionSound(soundVolume).catch((error) =>
+                  setFeedback({ text: readableError(error), error: true }),
+                )
               }
-            />
-            完成提示音
-          </label>
-          <button
-            className="text-button"
-            onClick={() =>
-              void playCompletionSound().catch((error) =>
-                setFeedback({ text: readableError(error), error: true }),
-              )
-            }
-          >
-            试听
-          </button>
+            >
+              试听
+            </button>
+          </div>
+          <Field label="音量">
+            <div className="settings-range">
+              <input
+                ref={soundVolumeInput}
+                aria-label="完成提示音音量"
+                aria-valuetext={`${soundVolume}%`}
+                type="range"
+                min="0"
+                max="100"
+                step="1"
+                value={soundVolume}
+                disabled={busy}
+                onChange={(event) =>
+                  setSoundVolumeDraft(event.currentTarget.valueAsNumber)
+                }
+              />
+              <span className="settings-range-value">{soundVolume}%</span>
+            </div>
+          </Field>
         </div>
         <details className="settings-advanced">
           <summary>隐私与离线</summary>
@@ -1286,12 +1325,7 @@ function Preferences({
             />
             暂停云端请求
           </label>
-          <p className="settings-caption">
-            暂停后只使用本地 ComfyUI；主动获取模型或测试连接时会重新启用。
-          </p>
-          <p className="settings-caption">
-            配置与 Key 保存在本机，请求只发送到你配置的服务。
-          </p>
+          <p className="settings-caption">暂停后仅使用本地 ComfyUI</p>
         </details>
         {feedback && (
           <p

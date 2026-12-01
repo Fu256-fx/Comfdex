@@ -1,10 +1,10 @@
 import { deflateSync } from "node:zlib";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-const iconDir = path.resolve(
+const pluginDir = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
-  "../Comfdex/icons",
+  "../Comfdex",
 );
 function crc32(bytes) {
   let crc = 0xffffffff;
@@ -23,8 +23,23 @@ function chunk(type, bytes) {
   out.writeUInt32BE(crc32(Buffer.concat([name, bytes])), 8 + bytes.length);
   return out;
 }
-await mkdir(iconDir, { recursive: true });
-for (const size of [23, 48]) {
+const manifest = JSON.parse(
+  await readFile(path.join(pluginDir, "manifest.json"), "utf8"),
+);
+const icons = manifest.icons.map((icon) => [icon.path, icon.width]);
+for (const entry of manifest.entrypoints) {
+  for (const icon of entry.icons ?? []) {
+    const { dir, name, ext } = path.parse(icon.path);
+    icons.push([icon.path, icon.width]);
+    for (const scale of icon.scale ?? [1]) {
+      icons.push([
+        path.join(dir, `${name}@${scale}x${ext}`),
+        Math.round(icon.width * scale),
+      ]);
+    }
+  }
+}
+for (const [filename, size] of icons) {
   const rowBytes = size * 4 + 1,
     raw = Buffer.alloc(size * rowBytes);
   for (let y = 0; y < size; y++)
@@ -50,8 +65,10 @@ for (const size of [23, 48]) {
   header.writeUInt32BE(size, 4);
   header[8] = 8;
   header[9] = 6;
+  const output = path.join(pluginDir, filename);
+  await mkdir(path.dirname(output), { recursive: true });
   await writeFile(
-    path.join(iconDir, `comfdex-${size}.png`),
+    output,
     Buffer.concat([
       Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
       chunk("IHDR", header),

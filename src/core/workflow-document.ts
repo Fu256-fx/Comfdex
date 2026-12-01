@@ -342,7 +342,24 @@ export function readWorkflowDescriptor(
       unique.set(`${control.nodeId}:${control.field}`, control);
     controls = [...unique.values()];
   }
-  const declaration = explicit ? { declaration: "comfdex" as const } : {};
+  const photoshopSelection = explicit ? value.photoshopSelection : undefined;
+  if (
+    photoshopSelection !== undefined &&
+    (typeof photoshopSelection?.inputNode !== "string" ||
+      workflow[photoshopSelection.inputNode]?.class_type !== "LoadImage" ||
+      typeof photoshopSelection?.outputNode !== "string" ||
+      workflow[photoshopSelection.outputNode]?.class_type !== "SaveImage")
+  )
+    throw new AppError(
+      "WORKFLOW_PROFILE",
+      "自动读取 Photoshop 选区需要指定 LoadImage 输入和 SaveImage 输出。",
+    );
+  const declaration = explicit
+    ? {
+        declaration: "comfdex" as const,
+        ...(photoshopSelection && { photoshopSelection }),
+      }
+    : {};
   if (!value?.profiles) return { ...declaration, sdppp, controls };
   if (value.schemaVersion !== 1 || !Array.isArray(value.profiles))
     throw new AppError("WORKFLOW_PROFILE", "工作流的模型分支声明格式不正确。");
@@ -598,6 +615,40 @@ export function prepareBasicWorkflow(
   toolId: string,
   catalog?: NodeCatalog,
 ): WorkflowDocument {
+  if (toolId === "outfit") {
+    const { workflow, descriptor } = document;
+    const controls = descriptor.controls ?? declaredWorkflowControls(workflow);
+    const images = Object.entries(workflow)
+      .filter(([, node]) => node.class_type === "LoadImage")
+      .map(([id]) => id);
+    const references = controls.filter(
+      ({ nodeId, field }) => field === "image" && images.includes(nodeId),
+    );
+    const unlisted = images.filter(
+      (id) => !references.some(({ nodeId }) => nodeId === id),
+    );
+    const person =
+      descriptor.photoshopSelection?.inputNode ??
+      images.find((id) => workflow[id]._meta?.title === "#人物原图选区") ??
+      (unlisted.length === 1 ? unlisted[0] : undefined);
+    if (!person || !references.some(({ nodeId }) => nodeId !== person))
+      throw new AppError(
+        "OUTFIT_INPUT",
+        "换衣工作流需要人物原图和服装参考图两个入口。",
+      );
+    return {
+      workflow,
+      descriptor: {
+        ...descriptor,
+        controls: [
+          { nodeId: person, field: "image", label: "人物原图" },
+          ...controls.filter(
+            ({ nodeId, field }) => nodeId !== person || field !== "image",
+          ),
+        ],
+      },
+    };
+  }
   if (toolId !== "cutout") return document;
   const workflow = { ...document.workflow };
   const controls =
@@ -646,6 +697,20 @@ export function prepareBasicWorkflow(
       ),
     },
   };
+}
+
+export function hasMissingOutfitReference(
+  workflow: ApiWorkflow,
+  controls: WorkflowControl[],
+): boolean {
+  const [, ...referenceControls] = controls;
+  return referenceControls.some(({ nodeId, field }) => {
+    const node = workflow[nodeId];
+    return (
+      node?.class_type === "LoadImage" && field === "image" &&
+      !String(node.inputs.image ?? "").trim()
+    );
+  });
 }
 
 export function selectWorkflowProfile(

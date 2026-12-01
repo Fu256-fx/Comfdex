@@ -14,10 +14,14 @@ import { createUuid } from "../core/id";
 import { captureBounds, defaultImageInput } from "../core/image-input";
 import { decodePng, prepareResult } from "../core/image-result";
 import { outpaintMask } from "../core/outpaint-mask";
-import { restoreWorkflowOutputSize } from "../core/workflow-output-size";
+import {
+  restoreWorkflowOutputSize,
+  upgradeRelightGraphTo16Bit,
+} from "../core/workflow-output-size";
 import {
   bindCapturedInput,
   declaredWorkflowControls,
+  hasMissingOutfitReference,
   parseWorkflowDocument,
   prepareBasicWorkflow,
   selectWorkflowProfile,
@@ -48,6 +52,7 @@ export class BasicJobs {
   private croppedOutput = false;
   private outputNode?: string;
   private losslessWorkflow = false;
+  private preserveSceneColor = false;
   private workflowCanvas?: unknown;
   private outpaintCalibration?: {
     rawNode: string;
@@ -91,6 +96,7 @@ export class BasicJobs {
       ];
   }
   private async colorWriteOptions(): Promise<ResultWriteOptions> {
+    if (this.preserveSceneColor) return { naturalColor: false };
     const value = await this.naturalColorEnabled();
     return typeof value === "boolean" ? { naturalColor: value } : value;
   }
@@ -149,8 +155,11 @@ export class BasicJobs {
     this.croppedOutput = false;
     this.outputRegion = undefined;
     this.outputNode = undefined;
-    this.losslessWorkflow =
-      request.toolId === "workflow" && request.losslessWorkflow === true;
+    const preparedWorkflow = ["workflow", "relight"].includes(request.toolId);
+    this.losslessWorkflow = preparedWorkflow && request.losslessWorkflow === true;
+    this.preserveSceneColor =
+      preparedWorkflow &&
+      (request.workflowSelectionRequired === true || request.workflowPreserveColor === true);
     this.workflowCanvas = undefined;
     this.outpaintCalibration = undefined;
     this.batch = undefined;
@@ -266,6 +275,7 @@ export class BasicJobs {
     this.client = client;
     if (request.toolId === "workflow") return this.runCustom(request, client);
     const tool = tools.find((tool) => tool.id === request.toolId)!;
+    if (tool.id === "relight") return this.runCustom(request, client, tool.name);
     if (!request.workflowText) {
       const files = await client.listWorkflows();
       if (!files.some((file) => file.path === request.path))
@@ -318,6 +328,8 @@ export class BasicJobs {
       );
     }
     const active = selectWorkflowProfile(graph, profile);
+    if (tool.id === "outfit" && hasMissingOutfitReference(active, controls))
+      throw new AppError("OUTFIT_REFERENCE", "请先选择服装参考图。");
     const selectionOutpaint =
       request.toolId === "outpaint"
         ? Object.entries(active).find(
@@ -560,7 +572,7 @@ export class BasicJobs {
         node.inputs.filename_prefix = `Comfdex/${tool.id}`;
     await this.submit(graph, catalog, client, tool.name);
   }
-  private async runCustom(request: BasicJobRequest, client: ComfyClient) {
+  private async runCustom(request: BasicJobRequest, client: ComfyClient, label = "自定义编辑") {
     if (typeof request.workflowText !== "string" || request.values.length)
       throw new AppError(
         "TASK_WORKFLOW",
@@ -653,10 +665,15 @@ export class BasicJobs {
         image: new Uint8Array(),
       };
     } else {
-      captured = await readInput(this.photoshop, this.sessionId, {
-        ...defaultImageInput(),
-        range: request.fullReference ? "document" : "selection",
-      });
+      captured = await readInput(
+        this.photoshop,
+        this.sessionId,
+        {
+          ...defaultImageInput(),
+          range: request.fullReference ? "document" : "selection",
+        },
+        request.workflowSelectionRequired,
+      );
     }
     this.captured = captured;
     this.target =
@@ -691,13 +708,17 @@ export class BasicJobs {
         primary,
         this.outputNode,
         catalog,
+        request.workflowPreserveAlpha === true,
+        request.toolId === "relight",
       );
+    if (request.toolId === "relight" && request.preserve16Bit)
+      graph = upgradeRelightGraphTo16Bit(graph, primary, this.outputNode, catalog);
     // Custom graphs keep their processing nodes and additional references.
     // Only explicit PS inputs and the owned output filename are replaced.
     if (!this.losslessWorkflow)
       graph[this.outputNode!].inputs.filename_prefix = "Comfdex/workflow";
     await this.checkpoint();
-    await this.submit(graph, catalog, client, "自定义编辑");
+    await this.submit(graph, catalog, client, label);
   }
   private async submit(
     graph: ApiWorkflow,
@@ -840,7 +861,11 @@ export class BasicJobs {
       const bytes = await client.download(output);
       await this.checkpoint();
       await this.cache?.write(bytes, `comfdex-${this.job!.id}-result.png`);
-      const decoded = decodePng(bytes);
+      const region = this.outputRegion;
+      const decoded = decodePng(
+        bytes,
+        region ? { width: region.width, height: region.height } : undefined,
+      );
       this.result = this.alignResult(decoded);
       // Once pixels are ready, retries only write the saved result and never resubmit generation.
       this.retryAction = () => this.write(label);

@@ -1,9 +1,13 @@
-# Only development scripts and tests belong in the repository.
+# Keep development scripts, tests and release documentation in Git.
 辅助工具（可删除）/*
 !辅助工具（可删除）/*.mjs
 !辅助工具（可删除）/package.json
 !辅助工具（可删除）/package-lock.json
 !辅助工具（可删除）/tsconfig.json
+!辅助工具（可删除）/发布文档/
+辅助工具（可删除）/发布文档/*
+!辅助工具（可删除）/发布文档/publishing.md
+!辅助工具（可删除）/发布文档/release-notes.md
 !辅助工具（可删除）/测试/
 辅助工具（可删除）/测试/*
 !辅助工具（可删除）/测试/*.ts

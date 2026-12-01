@@ -14,13 +14,24 @@ const paths: Record<string, React.ReactNode> = {
   ),
   send: <path d="M12 19V5m-6 6 6-6 6 6" />,
   chevron: <path d="m6 9 6 6 6-6" />,
+  next: <path d="m9 6 6 6-6 6" />,
+  palette: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor" />
+    </>
+  ),
+  workflow: (
+    <>
+      <rect x="3" y="3" width="6" height="6" rx="1" />
+      <rect x="15" y="15" width="6" height="6" rx="1" />
+      <path d="M9 6h6a3 3 0 0 1 3 3v6M6 9v6a3 3 0 0 0 3 3h6" />
+    </>
+  ),
   settings: (
     <>
-      <path
-        d="m9 3 1-1h4l1 1 .5 2 2 .8 2-.5 2.8 2.8-.5 2 .8 2L24 13v4l-2 1-.8 2 .5 2-2.8 2.8-2-.5-2 .8L14 28h-4l-1-2-2-.8-2 .5-2.8-2.8.5-2-.8-2L0 17v-4l2-1 .8-2-.5-2L5 5.2l2 .5 2-.8Z"
-        transform="translate(3 0) scale(.75)"
-      />
       <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
     </>
   ),
   arrow: (
@@ -60,6 +71,13 @@ const paths: Record<string, React.ReactNode> = {
       <path d="m13 7 4 4M4 4h5M4 4v5M20 15v5h-5" />
     </>
   ),
+  relight: (
+    <>
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2" />
+    </>
+  ),
+  outfit: <path d="m8 4-5 3-1 5 4 2 1-2v8h10v-8l1 2 4-2-1-5-5-3a4 4 0 0 1-8 0Z" />,
   layers: (
     <>
       <path d="m12 3 10 6-10 6L2 9Z" />
@@ -133,16 +151,39 @@ const paths: Record<string, React.ReactNode> = {
       <path d="m8 8 13 13M8 16 21 3" />
     </>
   ),
+  maximize: (
+    <>
+      <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
+    </>
+  ),
+  minimize: (
+    <>
+      <path d="M4 14h6v6M20 10h-6V4M10 14l-7 7M14 10l7-7" />
+    </>
+  ),
+  sidebar: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M15 4v16" />
+    </>
+  ),
 };
 export function Icon({
   name,
   size = 20,
+  spin = false,
+  className,
   style,
 }: {
   name: string;
   size?: number;
+  spin?: boolean;
+  className?: string;
   style?: CSSProperties;
 }) {
+  const classes = [spin ? "icon-spin" : "", className ?? ""]
+    .filter(Boolean)
+    .join(" ");
   return (
     <svg
       width={size}
@@ -150,10 +191,11 @@ export function Icon({
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth="1.45"
+      strokeWidth="1.6"
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
+      className={classes || undefined}
       style={style}
     >
       {paths[name] ?? paths.spark}

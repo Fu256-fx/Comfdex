@@ -87,25 +87,6 @@ const manifest = JSON.parse(
 // authorized against saved HTTPS service configurations by the host at runtime.
 manifest.requiredPermissions.network.domains = "all";
 manifest.requiredPermissions.launchProcess.extensions = [".exe"];
-manifest.icons = [
-  {
-    width: 48,
-    height: 48,
-    path: "icons/comfdex-48.png",
-    scale: [1],
-    theme: ["darkest", "dark", "medium", "light", "lightest"],
-    species: ["pluginList"],
-  },
-];
-manifest.entrypoints[0].icons = [
-  {
-    width: 23,
-    height: 23,
-    path: "icons/comfdex-23.png",
-    scale: [1],
-    theme: ["darkest", "dark", "medium", "light", "lightest"],
-  },
-];
 await writeFile(
   path.join(plugin, "manifest.json"),
   JSON.stringify(manifest, null, 2) + "\n",

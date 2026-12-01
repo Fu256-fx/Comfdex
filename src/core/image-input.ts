@@ -107,7 +107,50 @@ export function placePixels(
   return result;
 }
 
-function crc32(bytes: Uint8Array): number {
+export function placePixels16(
+  data: PixelData,
+  width: number,
+  height: number,
+  components: number,
+  source: Bounds,
+  target: Bounds,
+): Uint16Array {
+  const result = new Uint16Array(target.width * target.height * 4);
+  if (
+    data.length !== width * height * components ||
+    ![1, 2, 3, 4].includes(components)
+  )
+    throw new AppError("PS_PIXELS", "Photoshop 返回的像素格式不完整。");
+  const isU16 = data instanceof Uint16Array;
+  const isF32 = data instanceof Float32Array;
+  const sample16 = (value: number) =>
+    isU16
+      ? value
+      : isF32
+        ? Math.round(Math.max(0, Math.min(65535, value * 65535)))
+        : value * 257;
+  for (let y = 0; y < height; y++) {
+    const targetY = source.y - target.y + y;
+    if (targetY < 0 || targetY >= target.height) continue;
+    for (let x = 0; x < width; x++) {
+      const targetX = source.x - target.x + x;
+      if (targetX < 0 || targetX >= target.width) continue;
+      const from = (y * width + x) * components;
+      const to = (targetY * target.width + targetX) * 4;
+      const opacity =
+        components === 4 || components === 2
+          ? sample16(data[from + components - 1])
+          : 65535;
+      result[to] = sample16(data[from]);
+      result[to + 1] = sample16(data[from + (components >= 3 ? 1 : 0)]);
+      result[to + 2] = sample16(data[from + (components >= 3 ? 2 : 0)]);
+      result[to + 3] = opacity;
+    }
+  }
+  return result;
+}
+
+const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let index = 0; index < table.length; index++) {
     let entry = index;
@@ -115,8 +158,13 @@ function crc32(bytes: Uint8Array): number {
       entry = (entry >>> 1) ^ (entry & 1 ? 0xedb88320 : 0);
     table[index] = entry;
   }
+  return table;
+})();
+
+function crc32(bytes: Uint8Array): number {
   let crc = 0xffffffff;
-  for (const byte of bytes) crc = (crc >>> 8) ^ table[(crc ^ byte) & 255];
+  for (let i = 0; i < bytes.length; i++)
+    crc = (crc >>> 8) ^ CRC32_TABLE[(crc ^ bytes[i]) & 255];
   return (crc ^ 0xffffffff) >>> 0;
 }
 function chunk(type: string, data: Uint8Array): Uint8Array {
@@ -159,6 +207,88 @@ export function encodePng(
     new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
     chunk("IHDR", header),
     chunk("IDAT", zlibSync(rows, { level: 3 })),
+    chunk("IEND", new Uint8Array()),
+  ];
+  const result = new Uint8Array(
+    blocks.reduce((size, block) => size + block.length, 0),
+  );
+  let offset = 0;
+  for (const block of blocks) {
+    result.set(block, offset);
+    offset += block.length;
+  }
+  return result;
+}
+
+export function encodePng16(
+  pixels: Uint16Array,
+  width: number,
+  height: number,
+  components: 1 | 4,
+): Uint8Array {
+  if (
+    !Number.isSafeInteger(width) ||
+    !Number.isSafeInteger(height) ||
+    width < 1 ||
+    height < 1 ||
+    pixels.length !== width * height * components
+  )
+    throw new AppError("PNG_INPUT", "图片尺寸与像素数据不一致。");
+  let opaqueRgb = false;
+  if (components === 4) {
+    opaqueRgb = true;
+    for (let i = 3; i < pixels.length; i += 4) {
+      if (pixels[i] !== 65535) {
+        opaqueRgb = false;
+        break;
+      }
+    }
+  }
+  const outChannels = opaqueRgb ? 3 : components;
+  const bpp = outChannels * 2;
+  const stride = width * bpp;
+  const rows = new Uint8Array((stride + 1) * height);
+  const rawRow = new Uint8Array(stride);
+  for (let y = 0; y < height; y++) {
+    const srcRow = y * width * components;
+    if (opaqueRgb) {
+      for (let x = 0; x < width; x++) {
+        const s = srcRow + x * 4;
+        const d = x * 6;
+        const r = pixels[s];
+        const g = pixels[s + 1];
+        const b = pixels[s + 2];
+        rawRow[d] = r >>> 8;
+        rawRow[d + 1] = r & 255;
+        rawRow[d + 2] = g >>> 8;
+        rawRow[d + 3] = g & 255;
+        rawRow[d + 4] = b >>> 8;
+        rawRow[d + 5] = b & 255;
+      }
+    } else {
+      const count = width * components;
+      for (let k = 0; k < count; k++) {
+        const v = pixels[srcRow + k];
+        rawRow[k * 2] = v >>> 8;
+        rawRow[k * 2 + 1] = v & 255;
+      }
+    }
+    const rStart = y * (stride + 1);
+    rows[rStart] = 1; // Sub filter significantly shrinks 16-bit photo IDAT size and speeds up deflate
+    for (let i = 0; i < bpp; i++) rows[rStart + 1 + i] = rawRow[i];
+    for (let i = bpp; i < stride; i++)
+      rows[rStart + 1 + i] = (rawRow[i] - rawRow[i - bpp]) & 255;
+  }
+  const header = new Uint8Array(13);
+  const view = new DataView(header.buffer);
+  view.setUint32(0, width);
+  view.setUint32(4, height);
+  header[8] = 16;
+  header[9] = opaqueRgb ? 2 : components === 4 ? 6 : 0;
+  const blocks = [
+    new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk("IHDR", header),
+    chunk("IDAT", zlibSync(rows, { level: 1 })),
     chunk("IEND", new Uint8Array()),
   ];
   const result = new Uint8Array(

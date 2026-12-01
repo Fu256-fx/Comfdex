@@ -29,7 +29,7 @@ export function NaturalColorPreferences({
     label: string,
   ) => (
     <Field label={label}>
-      <div className="settings-color-range">
+      <div className="settings-range">
         <input
           aria-label={label}
           type="range"
@@ -45,7 +45,7 @@ export function NaturalColorPreferences({
             }))
           }
         />
-        <output>{draft[key]}%</output>
+        <output className="settings-range-value">{draft[key]}%</output>
       </div>
     </Field>
   );
@@ -70,9 +70,6 @@ export function NaturalColorPreferences({
         />
         启用自然校色
       </label>
-      <p className="settings-caption">
-        与编辑页开关同步。成功时会在返回图层上方创建剪贴调整层，不弹出曲线对话框。
-      </p>
       <Field label="校色方式">
         <select
           aria-label="校色方式"
@@ -91,13 +88,7 @@ export function NaturalColorPreferences({
       </Field>
       {percent("colorStrength", "色彩强度")}
       {percent("toneStrength", "明暗强度")}
-      <p className="settings-caption">
-        0% 不创建对应调整层，100% 使用完整匹配强度。
-      </p>
       {percent("atmosphere", "保留生成氛围")}
-      <p className="settings-caption">
-        越高越保留生成图色调，接缝仍优先保证衔接。
-      </p>
       <label className="checkbox-row">
         <input
           type="checkbox"
@@ -113,9 +104,6 @@ export function NaturalColorPreferences({
         />
         完成后选中校色层
       </label>
-      <p className="settings-caption">
-        便于在 Photoshop 属性面板继续调整。参数保存后用于下一次回传。
-      </p>
       <div className="settings-color-actions">
         <button
           className="text-button"

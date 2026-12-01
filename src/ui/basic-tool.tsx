@@ -7,6 +7,7 @@ import {
   updateWorkflowInput,
   parseWorkflowDocument,
   declaredWorkflowControls,
+  hasMissingOutfitReference,
   prepareBasicWorkflow,
 } from "../core/workflow-document";
 import {
@@ -26,6 +27,17 @@ import type { Tool } from "./catalog";
 import { Icon } from "./icons";
 import { WorkflowControls } from "./workflow-controls";
 import { Field } from "./fields";
+import { readRelightGraph, RelightStudio } from "./relight-studio";
+
+function parseToolWorkflow(text: string, toolId: string, catalog?: NodeCatalog) {
+  const document = prepareBasicWorkflow(
+    parseWorkflowDocument(text, catalog),
+    toolId,
+    catalog,
+  );
+  if (toolId === "relight") readRelightGraph(document);
+  return document;
+}
 
 export function BasicToolDetail({
   tool,
@@ -72,6 +84,11 @@ export function BasicToolDetail({
   const startId = useRef("");
   const request = useRef(0);
   const file = binding ? undefined : resolveToolWorkflow(tool, serverWorkflows);
+  const relight = tool.id === "relight";
+  const busy = !!job && !["completed", "failed", "cancelled"].includes(job.status);
+  const needsReference =
+    tool.id === "outfit" && !!document &&
+    hasMissingOutfitReference(document.workflow, document.descriptor.controls ?? []);
   useEffect(() => {
     const current = ++request.current;
     setDocument(undefined);
@@ -87,11 +104,7 @@ export function BasicToolDetail({
         : readServerWorkflow(serverUrl, file!.path)
     )
       .then((text) => {
-        const parsed = prepareBasicWorkflow(
-          parseWorkflowDocument(text, catalog),
-          tool.id,
-          catalog,
-        );
+        const parsed = parseToolWorkflow(text, tool.id, catalog);
         if (request.current !== current) return;
         setDocument(parsed);
         setProfileId((previous) =>
@@ -119,11 +132,7 @@ export function BasicToolDetail({
     tool.id,
   ]);
   async function bindWorkflow(name: string, text: string) {
-    prepareBasicWorkflow(
-      parseWorkflowDocument(text, catalog),
-      tool.id,
-      catalog,
-    );
+    parseToolWorkflow(text, tool.id, catalog);
     await onBind({ name, text });
     setRevision((value) => value + 1);
     setChoosing(false);
@@ -161,13 +170,10 @@ export function BasicToolDetail({
       </button>
       <div className="detail-heading">
         <div className="tool-icon large">
-          <Icon name={tool.icon} size={28} />
+          <Icon name={tool.icon} size={22} />
         </div>
-        <div>
-          <div className="eyebrow">{tool.english}</div>
-          <h1>{tool.name}</h1>
-        </div>
-        <span className="pending-badge">
+        <h1>{tool.name}</h1>
+        <span className={`pending-badge ${document ? "is-matched" : ""}`}>
           {document ? "已匹配" : loading ? "匹配中" : "待匹配"}
         </span>
       </div>
@@ -188,11 +194,11 @@ export function BasicToolDetail({
           aria-expanded={choosing}
           onClick={() => setChoosing((value) => !value)}
         >
-          <Icon name="refresh" size={14} />
+          <Icon name="refresh" size={14} spin={bindingBusy || loading} />
         </button>
       </div>
       {choosing && (
-        <div className="form-panel">
+        <div className="form-panel panel-reveal">
           <div className="panel-heading">
             <h2>选择工作流</h2>
             <button
@@ -287,32 +293,18 @@ export function BasicToolDetail({
             }}
           />
           <p className="field-note">
-            选择会保存到当前工具。支持带 # 或 SDPPP 参数声明的工作流与 API
-            JSON。 画布按保存时启用的分支导入，切换功能后请在 ComfyUI
-            保存并重新读取。
+            支持 # / SDPPP 声明工作流与 API JSON
           </p>
         </div>
       )}
       {error && (
-        <div className="error-banner" role="alert">
+        <div className="error-banner inline" role="alert">
           {error}
         </div>
       )}
-      {document && (
-        <div className="form-panel">
-          <p className="field-note">
-            {["remove", "outpaint"].includes(tool.id)
-              ? "运行时自动读取全画布与当前选区，生成结果仅包含选区，并以新图层回到原位置。"
-              : "点击运行时自动读取当前选区，处理后回到原位置的新图层。当前无选区时使用整幅画布。"}
-          </p>
-          {job?.toolId === tool.id && job.noSelection && (
-            <p className="field-note">
-              {["remove", "outpaint"].includes(tool.id)
-                ? "当前无选区，请先圈选待处理区域。"
-                : "当前无选区，本次使用整幅画布。"}
-            </p>
-          )}
-          {["remove", "outpaint"].includes(tool.id) && (
+      {document && !relight && (
+        <div className="form-panel panel-reveal">
+          {["remove", "outpaint"].includes(tool.id) ? (
             <label className="checkbox-row">
               <input
                 type="checkbox"
@@ -320,10 +312,9 @@ export function BasicToolDetail({
                 checked
                 disabled
               />
-              全图参考（自动）
+              全图参考（自动 · 仅回写选区）
             </label>
-          )}
-          {tool.id !== "remove" && tool.id !== "outpaint" && (
+          ) : (
             <label className="checkbox-row">
               <input
                 aria-label="全图参考"
@@ -334,26 +325,16 @@ export function BasicToolDetail({
               全图参考
             </label>
           )}
-          {tool.id !== "remove" && tool.id !== "outpaint" && (
-            <p className="field-note">
-              {fullReference
-                ? "使用整图提供上下文，仅回写原选区。"
-                : "直接截取当前选区进行处理。"}
-            </p>
-          )}
-          {tool.id === "remove" && (
-            <p className="field-note">
-              已自动启用全图上下文参考。圈选要移除的内容，后端仅输出选区内容并原位回写。
-            </p>
-          )}
-          {tool.id === "outpaint" && (
-            <p className="field-note">
-              已自动启用全图上下文参考。圈选待补区域，可包含部分原图；后端仅输出选区内容并原位回写。
+          {job?.toolId === tool.id && job.noSelection && (
+            <p className="field-note" style={{ marginTop: 6 }}>
+              {["remove", "outpaint"].includes(tool.id)
+                ? "当前无选区，请先圈选待处理区域。"
+                : "当前无选区，本次使用整幅画布。"}
             </p>
           )}
         </div>
       )}
-      {document && (
+      {document && !relight && (
         <WorkflowControls
           simple
           workflow={document.workflow}
@@ -383,66 +364,74 @@ export function BasicToolDetail({
           }
         />
       )}
-      {returnOptions}
+      {!relight && returnOptions}
       <div className="run-area">
         <div className="inline-status">
           <span className="status-dot" />
           {job?.toolId === tool.id
             ? job.message
-            : document
-              ? "已准备好，运行时读取最新选区"
-              : "等待工作流匹配"}
+            : needsReference
+              ? "请先选择服装参考图"
+              : document
+                ? "就绪"
+                : "待匹配工作流"}
         </div>
-        <button
-          className="primary-button full"
-          disabled={
-            starting ||
-            bindingBusy ||
-            loading ||
-            !document ||
-            !isPhotoshopHost() ||
-            (!!job &&
-              !["completed", "failed", "cancelled"].includes(job.status))
-          }
-          onClick={async () => {
-            if (starting || !document || (!file && !binding)) return;
-            setStarting(true);
-            setError("");
-            // Retain the token after a bridge timeout so a retry cannot submit the same click twice.
-            startId.current ||= createUuid();
-            try {
-              const controls =
-                document.descriptor.controls ??
-                declaredWorkflowControls(document.workflow);
-              onJob(
-                await requestHost<BasicJob>("job.start", {
-                  requestId: startId.current,
-                  url: serverUrl,
-                  path: binding?.name ?? file!.path,
-                  workflowText: binding?.text,
-                  toolId: tool.id,
-                  profileId,
-                  fullReference,
-                  repairGrid,
-                  values: controls.map((control) => ({
-                    nodeId: control.nodeId,
-                    field: control.field,
-                    value:
-                      document.workflow[control.nodeId].inputs[control.field],
-                  })),
-                }),
-              );
-              startId.current = "";
-            } catch (failure) {
-              setError(readableError(failure));
-            } finally {
-              setStarting(false);
+        {relight ? (
+          <RelightStudio
+            key={serverUrl}
+            workflow={document}
+            serverUrl={serverUrl}
+            disabled={loading || bindingBusy}
+            busy={busy}
+            onJob={onJob}
+          />
+        ) : (
+          <button
+            className="primary-button full"
+            disabled={
+              starting || bindingBusy || loading || !document ||
+              needsReference || !isPhotoshopHost() || busy
             }
-          }}
-        >
-          <Icon name="spark" size={17} />
-          {starting ? "正在启动…" : "运行"}
-        </button>
+            onClick={async () => {
+              if (starting || !document || (!file && !binding)) return;
+              setStarting(true);
+              setError("");
+              // Retain the token after a bridge timeout so a retry cannot submit the same click twice.
+              startId.current ||= createUuid();
+              try {
+                const controls =
+                  document.descriptor.controls ??
+                  declaredWorkflowControls(document.workflow);
+                onJob(
+                  await requestHost<BasicJob>("job.start", {
+                    requestId: startId.current,
+                    url: serverUrl,
+                    path: binding?.name ?? file!.path,
+                    workflowText: binding?.text,
+                    toolId: tool.id,
+                    profileId,
+                    fullReference,
+                    repairGrid,
+                    values: controls.map((control) => ({
+                      nodeId: control.nodeId,
+                      field: control.field,
+                      value:
+                        document.workflow[control.nodeId].inputs[control.field],
+                    })),
+                  }),
+                );
+                startId.current = "";
+              } catch (failure) {
+                setError(readableError(failure));
+              } finally {
+                setStarting(false);
+              }
+            }}
+          >
+            <Icon name="spark" size={17} />
+            {starting ? "正在启动…" : "运行"}
+          </button>
+        )}
       </div>
     </>
   );

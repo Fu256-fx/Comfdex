@@ -37,4 +37,4 @@ jobs:
         run: |
           $taskAssets = Get-ChildItem -LiteralPath '辅助工具（可删除）/交付归档' -File | Where-Object { $_.Name -match '-PLUGINS\.zip(\.sha256)?$' } | ForEach-Object { $_.FullName }
           if ($taskAssets.Count -ne 2) { throw 'Expected exactly one installation archive and its SHA256 checksum.' }
-          gh release create $env:COMFDEX_RELEASE_TAG @taskAssets --title "Comfdex $env:COMFDEX_RELEASE_TAG" --notes-file docs/release-notes.md --verify-tag --latest
+          gh release create $env:COMFDEX_RELEASE_TAG @taskAssets --title "Comfdex $env:COMFDEX_RELEASE_TAG" --notes-file '辅助工具（可删除）/发布文档/release-notes.md' --verify-tag --latest

@@ -9,6 +9,15 @@ import {
   DEFAULT_NATURAL_COLOR_SETTINGS,
   normalizeNaturalColorSettings,
 } from "./natural-color";
+
+const DEFAULT_COMPLETION_SOUND_VOLUME = 100;
+
+export function normalizeCompletionSoundVolume(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.min(100, Math.max(0, Math.round(value)))
+    : DEFAULT_COMPLETION_SOUND_VOLUME;
+}
+
 export const DEFAULT_CONFIG: AppConfig = {
   schemaVersion: 1,
   comfyUrl: "http://localhost:8188",
@@ -18,6 +27,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   grsImageCatalogVersion: 1,
   repairGrid: true,
   completionSound: true,
+  completionSoundVolume: DEFAULT_COMPLETION_SOUND_VOLUME,
   naturalColor: true,
   naturalColorSettings: { ...DEFAULT_NATURAL_COLOR_SETTINGS },
 };
@@ -113,6 +123,9 @@ export function restoreState(value: unknown): StoredState {
       grsImageCatalogVersion: 1,
       repairGrid: true,
       completionSound: data.config.completionSound !== false,
+      completionSoundVolume: normalizeCompletionSoundVolume(
+        data.config.completionSoundVolume,
+      ),
       naturalColor: data.config.naturalColor !== false,
       naturalColorSettings: normalizeNaturalColorSettings(
         data.config.naturalColorSettings,
@@ -192,7 +205,7 @@ export function restoreState(value: unknown): StoredState {
   }
   for (const [id, binding] of Object.entries(data.basicWorkflows ?? {})) {
     if (
-      !["cutout", "outpaint", "remove", "upscale", "image-edit"].includes(id) ||
+      !["cutout", "outpaint", "remove", "upscale", "image-edit", "relight", "outfit"].includes(id) ||
       typeof binding?.name !== "string" ||
       typeof binding.text !== "string"
     )

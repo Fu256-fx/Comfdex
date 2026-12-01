@@ -35,23 +35,37 @@ async function tab(label, heading) {
 }
 try {
   await page.goto(origin);
-  await page.getByRole("heading", { name: "基础编辑.", exact: true }).waitFor();
+  await page.getByRole("heading", { name: "基础编辑", exact: true }).waitFor();
   assert.deepEqual(await page.getByRole("tab").allTextContents(), [
-    "01基础编辑",
-    "02自定义工作流",
-    "03提示词生成器",
-    "04云端生图",
+    "基础编辑",
+    "自定义工作流",
+    "提示词生成器",
+    "云端生图",
   ]);
   assert.equal(await page.getByRole("tab", { name: /AI 编辑/ }).count(), 0);
-  assert.equal(await page.locator(".tool-card").count(), 5);
-  checks.push(
-    "Four sections in the confirmed order and five basic tools including image editing",
+  assert.equal(await page.locator(".tool-card").count(), 7);
+  assert.deepEqual(
+    await page.locator(".tool-grid > li").evaluateAll((rows) => rows.map((row) => {
+      const style = getComputedStyle(row);
+      return [style.animationName, Math.round(parseFloat(style.animationDelay) * 1000)];
+    })),
+    Array.from({ length: 7 }, (_, index) => ["list-item-in", 28 * index]),
   );
-  for (const [width, height, cardMinHeight, headingSize] of [
-    [320, 400, "193px", "17px"],
-    [420, 720, "193px", "17px"],
-    [480, 780, "193px", "17px"],
-    [960, 900, "226px", "20px"],
+  await page.getByRole("button", { name: /二次打光.*待匹配/ }).click();
+  assert.equal(await page.getByRole("button", { name: "打开打光预览" }).isDisabled(), true);
+  await page.getByRole("button", { name: "返回基础编辑" }).click();
+  assert.equal(await page.getByRole("button", { name: /一键换衣.*待匹配/ }).count(), 1);
+  await tab("自定义工作流", "自定义工作流");
+  assert.equal(await page.locator(".workflow-actions button").getByText("二次打光", { exact: true }).count(), 0);
+  await tab("基础编辑", "基础编辑");
+  checks.push(
+    "Seven basic tools share the same staggered entry, with relight listed in Basic Editing",
+  );
+  for (const [width, height] of [
+    [320, 400],
+    [420, 720],
+    [480, 780],
+    [960, 900],
   ]) {
     await page.setViewportSize({ width, height });
     assert.equal(
@@ -69,9 +83,14 @@ try {
           ).length,
       );
     assert.equal(overflows, 0, `no overflow at ${width}`);
-    const card = page.locator(".tool-card").first();
-    assert.equal(await card.evaluate((element) => getComputedStyle(element).minHeight), cardMinHeight);
-    assert.equal(await card.locator("h2").evaluate((element) => getComputedStyle(element).fontSize), headingSize);
+    const toolBounds = await page.locator(".tool-card").evaluateAll((tools) =>
+      tools.map((tool) => tool.getBoundingClientRect().toJSON()),
+    );
+    const contentBottom = await page.locator(".main-scroll").evaluate(
+      (element) => element.getBoundingClientRect().bottom,
+    );
+    assert.ok(toolBounds.every(({ height }) => height >= 44 && height <= 90));
+    if (height >= 720) assert.ok(toolBounds.at(-1).bottom <= contentBottom);
     await page.screenshot({
       path: path.join(
         output,
@@ -80,7 +99,7 @@ try {
       animations: "disabled",
     });
   }
-  checks.push("Minimum, docked, floating and wide layouts preserve original card sizing without horizontal overflow");
+  checks.push("Compact tool rows fit docked, floating and wide panels, with no horizontal overflow at 320px");
   const signature = page.locator(".comfdex-signature");
   assert.equal(
     await signature.evaluate((el) => getComputedStyle(el).opacity),
@@ -99,14 +118,14 @@ try {
       "0.28",
   );
   checks.push("Signature opacity .28 → 1 on hover → .28 on leave");
-  await page.getByRole("button", { name: /智能抠图.*连接后匹配/ }).click();
+  await page.getByRole("button", { name: /智能抠图.*待匹配/ }).click();
   await page.getByRole("heading", { name: "智能抠图", exact: true }).waitFor();
   assert.equal(
     await page.getByRole("button", { name: "运行" }).isDisabled(),
     true,
   );
   await page.getByRole("button", { name: "返回基础编辑" }).click();
-  await page.getByRole("heading", { name: "基础编辑.", exact: true }).waitFor();
+  await page.getByRole("heading", { name: "基础编辑", exact: true }).waitFor();
   checks.push(
     "Tool detail opens in same panel; unconnected generation disabled",
   );
@@ -129,8 +148,7 @@ try {
   assert.equal(await main.evaluate((element) => element.scrollTop), previousScroll);
   assert.equal(await lastTool.evaluate((element) => document.activeElement === element), true);
   checks.push("Tool details start at the top and return to the prior scroll and focus");
-  await tab("提示词生成器", "提示词生成器.");
-  await page.getByText("把修图想法，变成可复用的提示词。", { exact: true }).waitFor();
+  await tab("提示词生成器", "提示词生成器");
   await page.getByRole("button", { name: "SKILL", exact: true }).click();
   assert.equal(await page.locator(".chat-skill-card").count(), 9);
   await page.getByRole("button", { name: "冻结人物", exact: true }).click();
@@ -171,10 +189,21 @@ try {
   });
   await page.getByRole("alert").filter({ hasText: "模板 JSON 格式有误" }).waitFor();
   await page.getByRole("button", { name: "关闭侧栏", exact: true }).click();
+  const toastBounds = await page.locator(".toast").boundingBox();
+  const scrollBounds = await main.boundingBox();
+  assert.ok(scrollBounds.y + scrollBounds.height <= toastBounds.y);
   await page.screenshot({ path: path.join(output, "提示词_320x400.png"), animations: "disabled" });
-  checks.push("Short prompt page shows subtitle, fixed editor actions, focus return, ZIP import, deduplication and errors");
+  checks.push("Short prompt page preserves editor actions, focus return, ZIP import and deduplication without notices covering the editor");
   await page.setViewportSize({ width: 960, height: 900 });
-  await tab("自定义工作流", "自定义工作流.");
+  await tab("自定义工作流", "自定义工作流");
+  const [fileChooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    page.getByRole("button", { name: "导入工作流", exact: true }).click(),
+  ]);
+  assert.equal(
+    await fileChooser.element().getAttribute("aria-label"),
+    "导入 ComfyUI 工作流或 API JSON",
+  );
   await page.getByLabel("导入 ComfyUI 工作流或 API JSON").setInputFiles({
     name: "invalid.json",
     mimeType: "application/json",
@@ -195,8 +224,8 @@ try {
     buffer: Buffer.from(JSON.stringify(workflow)),
   });
   await page.getByLabel("预设名称").fill("测试预设");
-  await tab("云端生图", "云端生图.");
-  await tab("自定义工作流", "自定义工作流.");
+  await tab("云端生图", "云端生图");
+  await tab("自定义工作流", "自定义工作流");
   assert.equal(await page.getByLabel("预设名称").inputValue(), "测试预设");
   await page.getByRole("button", { name: "保存本地预设", exact: true }).click();
   await page.getByRole("button", { name: /测试预设.*点击编辑与运行/ }).waitFor();
@@ -242,7 +271,7 @@ try {
     animations: "disabled",
   });
   await page.getByRole("button", { name: "关闭设置", exact: true }).click();
-  await tab("云端生图", "云端生图.");
+  await tab("云端生图", "云端生图");
   assert.equal(
     await page
       .getByRole("option", { name: "测试服务", exact: true })
@@ -252,7 +281,7 @@ try {
   await page.getByLabel("云端服务", { exact: true }).selectOption(stored.apiServices.find((service) => service.name === "测试服务").id);
   assert.equal(await page.getByLabel("云端图像模型", { exact: true }).inputValue(), "test-model");
   assert.equal(await page.getByLabel("云端画面比例", { exact: true }).inputValue(), "auto");
-  await tab("提示词生成器", "提示词生成器.");
+  await tab("提示词生成器", "提示词生成器");
   assert.equal(
     await page
       .getByRole("option", { name: "测试服务 / test-model", exact: true })
@@ -263,9 +292,9 @@ try {
     "Same configured service/model used by LLM and image section; no credentials in localStorage",
   );
   await page.reload();
-  await tab("自定义工作流", "自定义工作流.");
+  await tab("自定义工作流", "自定义工作流");
   await page.getByRole("button", { name: /测试预设.*点击编辑与运行/ }).waitFor();
-  await tab("提示词生成器", "提示词生成器.");
+  await tab("提示词生成器", "提示词生成器");
   await page.getByRole("button", { name: "SKILL", exact: true }).click();
   await page.getByRole("button", { name: /UI 测试模板 自定义/ }).waitFor();
   await page.getByRole("button", { name: /自己的调色模板 自定义/ }).waitFor();
@@ -273,7 +302,7 @@ try {
   checks.push("Preset, custom SKILL and service configuration survive reload");
   await page.getByRole("tab", { name: /提示词生成器/ }).focus();
   await page.keyboard.press("ArrowRight");
-  await page.getByRole("heading", { name: "云端生图.", exact: true }).waitFor();
+  await page.getByRole("heading", { name: "云端生图", exact: true }).waitFor();
   assert.equal(
     await page
       .getByRole("tab", { name: /云端生图/ })
@@ -309,15 +338,31 @@ try {
         messages: [],
       }],
     };
-    const job = { id: "test-job", status: "running", progress: 50, message: "本地工作流正在采样。".repeat(10) };
+    window.simulatedJob = null;
     window.uxpHost = {
-      postMessage({ id, channel, op }) {
+      postMessage({ id, channel, op, payload }) {
+        if (op === "comfy.open") window.simulatedComfyUrl = payload.url;
+        if (op === "job.interrupt" || op === "job.retry") {
+          if (payload.id !== window.simulatedJob?.id) throw new Error("Unexpected job ID");
+          window.simulatedJob = {
+            ...window.simulatedJob,
+            ...(op === "job.interrupt"
+              ? { status: "cancelled", message: "已打断测试任务" }
+              : { status: "completed", progress: 100, message: "已回写测试图层" }),
+          };
+        }
         const results = {
+          "bridge.ping": { ok: true },
+          "comfy.ping": { ok: true },
+          "comfy.nodes": { nodeCount: 1, nodes: {} },
+          "comfy.workflows": [{ path: "Qwen一键抠图.json", size: 104, modified: 1 }],
           "reference.capture": reference,
           "reference.pick": [reference],
           "chat.image": { dataUrl: previewDataUrl },
           "chat.load": chat,
-          "job.get": window.simulatedJob ? job : null,
+          "job.get": window.simulatedJob,
+          "job.interrupt": window.simulatedJob,
+          "job.retry": window.simulatedJob,
         };
         queueMicrotask(() => window.dispatchEvent(new MessageEvent("message", {
           data: { id, channel, direction: "response", ok: true, result: results[op] ?? null },
@@ -326,6 +371,19 @@ try {
     };
   });
   await native.goto(origin);
+  await native.getByRole("button", { name: "未连接", exact: true }).click();
+  const connectionDialog = native.getByRole("dialog");
+  assert.equal(
+    await connectionDialog.getByRole("tab", { name: "ComfyUI", exact: true }).getAttribute("aria-selected"),
+    "true",
+  );
+  await connectionDialog.getByRole("button", { name: "连接 ComfyUI", exact: true }).click();
+  await connectionDialog.getByRole("status").filter({ hasText: "已读取 1 种节点" }).waitFor();
+  await connectionDialog.getByRole("button", { name: "关闭设置", exact: true }).click();
+  await native.getByRole("button", { name: /智能抠图.*已匹配/ }).waitFor();
+  await native.getByRole("button", { name: "打开 ComfyUI", exact: true }).click();
+  assert.equal(await native.evaluate(() => window.simulatedComfyUrl), "http://localhost:8188");
+  checks.push("The connection shortcut, ComfyUI launch and workflow matching work through the existing bridge");
   await native.getByRole("tab", { name: /云端生图/ }).click();
   await native.getByRole("button", { name: "上传参考图" }).click();
   await native.locator(".cloud-reference-card").waitFor();
@@ -342,7 +400,9 @@ try {
   assert.equal(await native.getByLabel("使用 PS 当前选区").isChecked(), false);
   assert.equal(await aspect.inputValue(), chosenAspect);
   checks.push("Cloud references, ratio, selection mode and prompt survive a real tab switch");
-  await native.evaluate(() => { window.simulatedJob = true; });
+  await native.evaluate(() => {
+    window.simulatedJob = { id: "test-job", status: "running", progress: 50, message: "本地工作流正在采样。".repeat(10) };
+  });
   await native.getByRole("tab", { name: /提示词生成器/ }).click();
   await native.getByRole("progressbar", { name: "生成进度" }).waitFor();
   await native.locator(".chat-attachment").last().waitFor();
@@ -354,6 +414,14 @@ try {
     return element.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
   }), true);
   checks.push("Minimum-height chat keeps send reachable with four images, a SKILL and a running task");
+  await native.getByRole("button", { name: "打断", exact: true }).click();
+  await native.getByRole("status").filter({ hasText: "已打断测试任务" }).waitFor();
+  await native.evaluate(() => {
+    window.simulatedJob = { id: "retry-job", status: "write-pending", progress: 95, message: "等待回写测试图层" };
+  });
+  await native.getByRole("button", { name: "重试获取 / 回写", exact: true }).click();
+  await native.getByRole("status").filter({ hasText: "已回写测试图层" }).waitFor();
+  checks.push("Task interruption and retry writeback remain actionable with the narrow-panel footer");
   await native.close();
 
   const chatPage = await context.newPage();
@@ -483,13 +551,16 @@ try {
   const headerStyle = () =>
     chatPage
       .locator(".page-content:not([hidden]) .section-heading")
-      .evaluate((el) => ({
-        fontSize: getComputedStyle(el.querySelector("h1")).fontSize,
-        left: el.getBoundingClientRect().left,
-      }));
+      .evaluate(async (el) => {
+        await Promise.all(el.closest(".page-content").getAnimations().map((animation) => animation.finished));
+        return {
+          fontSize: getComputedStyle(el.querySelector("h1")).fontSize,
+          left: el.getBoundingClientRect().left,
+        };
+      });
   const workflowHeading = await headerStyle();
   await chatPage.getByRole("tab", { name: /提示词生成器/ }).click();
-  await chatPage.getByText("03 / WORDS INTO VISION", { exact: true }).waitFor();
+  await chatPage.getByRole("heading", { name: "提示词生成器", exact: true }).waitFor();
   assert.deepEqual(await headerStyle(), workflowHeading);
   await chatPage.getByText("SKILL 未记录", { exact: true }).waitFor();
   const input = chatPage.getByLabel("对话输入");

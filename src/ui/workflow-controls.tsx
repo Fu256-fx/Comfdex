@@ -156,7 +156,7 @@ export function ImageInputPicker({
           {busy ? "正在读取…" : `将当前选区用作${control.label}`}
         </button>
         {preview && (
-          <div className="image-reference-preview">
+          <div className="image-reference-preview panel-reveal">
             <img src={preview} alt={`${control.label}预览`} />
             <button
               className="text-button"
@@ -316,7 +316,7 @@ export function ImageInputPicker({
         )}
       {control.hint && <p className="field-note">{control.hint}</p>}
       {preview && (
-        <div className="image-reference-preview">
+        <div className="image-reference-preview panel-reveal">
           <img src={preview} alt={`${control.label}预览`} />
         </div>
       )}
@@ -417,7 +417,7 @@ export function WorkflowControls({
   );
   return (
     <div
-      className="form-panel profile-controls"
+      className="form-panel profile-controls panel-reveal"
       data-profile={profile?.id ?? "declared"}
     >
       <div className="panel-heading">
@@ -476,7 +476,7 @@ export function WorkflowControls({
       )}
       {!controls.length && (
         <p className="small-muted">
-          在 ComfyUI 中给需要前台显示的节点标题加上 #，保存后重新读取。
+          在 ComfyUI 给节点标题加 # 即可显示在此处
         </p>
       )}
       {controls.map((control) => {

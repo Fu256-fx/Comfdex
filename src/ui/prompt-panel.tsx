@@ -543,8 +543,7 @@ export function PromptPanel({
         original,
       );
       await promptChatStore.flush();
-      if (result.noSelection)
-        notify("当前没有选区，已加入整幅画布。附图长边最多 1536 像素。");
+      if (result.noSelection) notify("无选区，已加入整幅画布");
       composer.current?.focus();
     } catch (failure) {
       setError(readableError(failure));
@@ -921,7 +920,7 @@ export function PromptPanel({
           ))}
         {conversation.messages.length > context.length && (
           <p className="chat-context-note">
-            本轮使用最近 {context.length} 条消息作为上下文，完整记录保留在本机。
+            已带入最近 {context.length} 条上下文
           </p>
         )}
         <div ref={messagesEnd} />
@@ -1025,7 +1024,7 @@ export function PromptPanel({
             }
             onClick={() => void capture()}
           >
-            <Icon name={capturing ? "refresh" : "focus"} size={18} />
+            <Icon name={capturing ? "refresh" : "focus"} size={18} spin={capturing} />
           </button>
           <button
             className={`chat-skill-button ${drawer === "skills" ? "is-active" : ""}`}
@@ -1109,25 +1108,22 @@ export function PromptPanel({
           )}
         </div>
       </div>
-      <div className="chat-footnote">
-        {!models.length || state.config.localOnly ? (
-          <button onClick={openSettings}>
-            {!models.length
-              ? "在设置中添加 LLM 模型"
-              : "在设置中测试连接以启用对话"}
-            <Icon name="arrow" size={11} />
-          </button>
-        ) : hasImages && !vision ? (
-          <span className="chat-vision-note">
-            当前对话有附图，请切换到带“看图”能力的模型。
-          </span>
-        ) : (
-          <span>
-            发送将把本轮上下文{hasImages ? "及附图" : ""}交给{" "}
-            {selected?.service.name ?? "所选服务"}。对话随缓存一起清理。
-          </span>
-        )}
-      </div>
+      {(!models.length || state.config.localOnly || (hasImages && !vision)) && (
+        <div className="chat-footnote">
+          {!models.length || state.config.localOnly ? (
+            <button onClick={openSettings}>
+              {!models.length
+                ? "在设置中添加 LLM 模型"
+                : "在设置中启用云端对话"}
+              <Icon name="arrow" size={11} />
+            </button>
+          ) : (
+            <span className="chat-vision-note">
+              当前对话有附图，请切换到带“看图”能力的模型。
+            </span>
+          )}
+        </div>
+      )}
 
       {drawer && (
         <aside
@@ -1218,9 +1214,6 @@ export function PromptPanel({
                     </div>
                   ))}
               </div>
-              <p className="chat-library-note">
-                记录和附图存放在设置中的缓存文件夹。
-              </p>
             </>
           ) : (
             <>
@@ -1361,7 +1354,7 @@ export function PromptPanel({
                 )}
               </div>
               <p className="chat-library-note">
-                拖入 SKILL.md、文本、文件夹或 ZIP 即可导入。SKILL 不随缓存清理。
+                支持拖入 SKILL.md、文件夹或 ZIP
               </p>
             </>
           )}
@@ -1453,9 +1446,6 @@ export function PromptPanel({
                   }
                 />
               </label>
-              <p className="chat-library-note">
-                使用后作为助手指令；也可以从 SKILL 库直接填入输入框。
-              </p>
               {skillError && (
                 <p className="chat-error" role="alert">
                   {skillError}

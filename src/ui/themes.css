@@ -1,242 +1,253 @@
-/* PS Blue uses the original per-component colors as fallbacks. */
 :root[data-theme="codex"] {
-  --cd-bg: #131615;
-  --cd-surface: #1b201e;
-  --cd-surface-hover: #252e29;
-  --cd-border: #34443b;
-  --cd-text: #eef4f0;
-  --cd-text-secondary: #a6b4ac;
+  --cd-bg: #101312;
+  --cd-nav-bg: #141816;
+  --cd-footer-bg: #121614;
+  --cd-surface: #171d1a;
+  --cd-surface-hover: #1f2823;
+  --cd-panel-bg: #161c19;
+  --cd-control-bg: #0f1311;
+  --cd-dialog-bg: #161c19;
+  --cd-elevated-bg: #202a25;
+  --cd-secondary-bg: #1c2520;
+  --cd-secondary-hover: #25322b;
+  --cd-border: rgba(196, 232, 212, 0.11);
+  --cd-border-strong: rgba(139, 213, 177, 0.3);
+  --cd-divider: rgba(196, 232, 212, 0.07);
+  --cd-text: #edf4f0;
+  --cd-text-secondary: #9aaba1;
+  --cd-muted: #8a9c91;
+  --cd-faint: #687a70;
+  --cd-signature: #e2ede6;
   --cd-blue: #8bd5b1;
-  --cd-blue-deep: #365c47;
-  --cd-control-bg: #111713;
-  --cd-nav-bg: #171c19;
-  --cd-footer-bg: #151b17;
-  --cd-panel-bg: #191f1c;
-  --cd-dialog-bg: #1d2520;
-  --cd-featured-bg: #203129;
-  --cd-card-hover: #27392e;
-  --cd-card-active: #2d4335;
-  --cd-secondary-bg: #222d26;
-  --cd-secondary-hover: #2b3c31;
-  --cd-elevated-bg: #26332a;
-  --cd-primary-fill: #8bd5b1;
-  --cd-primary-ink: #10251b;
-  --cd-primary-border: #9cddbd;
-  --cd-primary-hover: #a6e5c7;
-  --cd-primary-active: #7cc39d;
-  --cd-selection-bg: #365c47;
-  --cd-border-strong: #4b6654;
-  --cd-divider: #29372e;
-  --cd-accent-soft: #c0e8d0;
-  --cd-accent-border: #679b80;
-  --cd-muted: #8e9e94;
-  --cd-faint: #6e8174;
-  --cd-signature: #e6eee8;
+  --cd-blue-deep: #2e5642;
+  --cd-accent-soft: #bfe8d3;
+  --cd-accent-border: rgba(139, 213, 177, 0.44);
   --cd-accent-rgb: 139, 213, 177;
-  --cd-panel-tint-rgb: 29, 58, 44;
+  --cd-panel-tint-rgb: 24, 52, 39;
+  --cd-primary-fill: #8bd5b1;
+  --cd-primary-ink: #0d2117;
+  --cd-primary-border: #a3e0c2;
+  --cd-primary-hover: #a2e2c3;
+  --cd-primary-active: #76c19b;
+  --cd-selection-bg: #2e5642;
   --cd-brand-primary: #8bd5b1;
   --cd-brand-secondary: #c0e8d0;
   --cd-brand-detail: #a8bbb0;
 }
+
 :root[data-theme="claude"] {
-  --cd-bg: #1b1917;
-  --cd-surface: #25221f;
-  --cd-surface-hover: #322b26;
-  --cd-border: #463b33;
-  --cd-text: #f1ece5;
-  --cd-text-secondary: #b8ada1;
-  --cd-blue: #df9373;
-  --cd-blue-deep: #744b38;
-  --cd-control-bg: #1b1815;
-  --cd-nav-bg: #211e1b;
-  --cd-footer-bg: #201c19;
-  --cd-panel-bg: #24201d;
-  --cd-dialog-bg: #2b251f;
-  --cd-featured-bg: #35271f;
-  --cd-card-hover: #3b2e24;
-  --cd-card-active: #47342a;
-  --cd-secondary-bg: #302720;
-  --cd-secondary-hover: #3d2f25;
-  --cd-elevated-bg: #352d25;
-  --cd-primary-fill: #d59070;
-  --cd-primary-ink: #28170f;
-  --cd-primary-border: #e1a387;
-  --cd-primary-hover: #e9ad8d;
-  --cd-primary-active: #bf7e61;
-  --cd-selection-bg: #744b38;
-  --cd-border-strong: #775b47;
-  --cd-divider: #3c332c;
-  --cd-accent-soft: #edc0a4;
-  --cd-accent-border: #a67055;
-  --cd-muted: #a59688;
-  --cd-faint: #827163;
+  --cd-bg: #161412;
+  --cd-nav-bg: #1b1815;
+  --cd-footer-bg: #181513;
+  --cd-surface: #201c19;
+  --cd-surface-hover: #2b2520;
+  --cd-panel-bg: #1f1b18;
+  --cd-control-bg: #141210;
+  --cd-dialog-bg: #211d19;
+  --cd-elevated-bg: #2c251f;
+  --cd-secondary-bg: #27211c;
+  --cd-secondary-hover: #332a23;
+  --cd-border: rgba(240, 220, 200, 0.11);
+  --cd-border-strong: rgba(223, 147, 115, 0.32);
+  --cd-divider: rgba(240, 220, 200, 0.07);
+  --cd-text: #f3ede6;
+  --cd-text-secondary: #b4a79a;
+  --cd-muted: #a19285;
+  --cd-faint: #7d6f62;
   --cd-signature: #f0e4d4;
+  --cd-blue: #df9373;
+  --cd-blue-deep: #6e4533;
+  --cd-accent-soft: #f0c2a8;
+  --cd-accent-border: rgba(223, 147, 115, 0.46);
   --cd-accent-rgb: 223, 147, 115;
-  --cd-panel-tint-rgb: 70, 44, 34;
+  --cd-panel-tint-rgb: 62, 38, 28;
+  --cd-primary-fill: #df9373;
+  --cd-primary-ink: #24130b;
+  --cd-primary-border: #eab095;
+  --cd-primary-hover: #eba688;
+  --cd-primary-active: #c87e5f;
+  --cd-selection-bg: #6e4533;
   --cd-brand-primary: #d97757;
   --cd-brand-secondary: #edb89b;
   --cd-brand-detail: #c7b69e;
 }
+
 :root[data-theme="harness"] {
-  --cd-bg: #161616;
-  --cd-surface: #212121;
-  --cd-surface-hover: #2a2a2a;
-  --cd-border: #3b3b3b;
-  --cd-text: #eeeeee;
-  --cd-text-secondary: #a8a8aa;
+  --cd-bg: #131314;
+  --cd-nav-bg: #171719;
+  --cd-footer-bg: #151517;
+  --cd-surface: #1c1c1e;
+  --cd-surface-hover: #252528;
+  --cd-panel-bg: #1b1b1d;
+  --cd-control-bg: #111112;
+  --cd-dialog-bg: #1c1c1f;
+  --cd-elevated-bg: #27272a;
+  --cd-secondary-bg: #232326;
+  --cd-secondary-hover: #2e2e32;
+  --cd-border: rgba(255, 255, 255, 0.1);
+  --cd-border-strong: rgba(200, 202, 210, 0.28);
+  --cd-divider: rgba(255, 255, 255, 0.07);
+  --cd-text: #ededf0;
+  --cd-text-secondary: #a1a1a8;
+  --cd-muted: #8e8e95;
+  --cd-faint: #6c6c73;
+  --cd-signature: #e8e8eb;
   --cd-blue: #b9bcc4;
-  --cd-blue-deep: #4c4d52;
-  --cd-control-bg: #171717;
-  --cd-nav-bg: #1b1b1b;
-  --cd-footer-bg: #1a1a1a;
-  --cd-panel-bg: #1e1e1e;
-  --cd-dialog-bg: #242424;
-  --cd-featured-bg: #292929;
-  --cd-card-hover: #303030;
-  --cd-card-active: #383838;
-  --cd-secondary-bg: #292929;
-  --cd-secondary-hover: #353535;
-  --cd-elevated-bg: #2d2d2d;
-  --cd-primary-fill: #c1c3c7;
-  --cd-primary-ink: #1a1a1b;
-  --cd-primary-border: #d4d5d9;
-  --cd-primary-hover: #dedfe2;
-  --cd-primary-active: #a9abb0;
-  --cd-selection-bg: #4c4d52;
-  --cd-border-strong: #606064;
-  --cd-divider: #303032;
-  --cd-accent-soft: #d1d3d8;
-  --cd-accent-border: #81848a;
-  --cd-muted: #929295;
-  --cd-faint: #727276;
-  --cd-signature: #e8e8e8;
+  --cd-blue-deep: #48494e;
+  --cd-accent-soft: #d8dae0;
+  --cd-accent-border: rgba(185, 188, 196, 0.42);
   --cd-accent-rgb: 185, 188, 196;
-  --cd-panel-tint-rgb: 46, 46, 48;
+  --cd-panel-tint-rgb: 42, 42, 46;
+  --cd-primary-fill: #c6c8ce;
+  --cd-primary-ink: #141416;
+  --cd-primary-border: #dadce0;
+  --cd-primary-hover: #d8dade;
+  --cd-primary-active: #adafb6;
+  --cd-selection-bg: #48494e;
   --cd-brand-primary: #b9bcc4;
   --cd-brand-secondary: #e0e0e3;
   --cd-brand-detail: #929297;
 }
+
 .brand-logo-button {
   display: flex;
-  padding: 0;
-  border-radius: 4px;
+  padding: 2px;
+  margin: -2px;
+  border-radius: var(--cd-radius-sm);
   flex-shrink: 0;
+  transition: transform var(--cd-motion-base) var(--cd-ease-spring);
 }
+
+.brand-logo-button:hover {
+  transform: scale(1.07);
+}
+
+.brand-logo-button:active {
+  transform: scale(0.92);
+}
+
 .brand-primary {
   fill: var(--cd-brand-primary, #6c9fff);
 }
+
 .brand-secondary {
   fill: var(--cd-brand-secondary, #90b7ff);
 }
+
 .brand-detail {
   fill: var(--cd-brand-detail, #e6bb5a);
 }
+
 .theme-toolbar {
-  flex-shrink: 0;
-  background: var(--cd-nav-bg, #181e26);
-  border-bottom: 1px solid var(--cd-divider, #29313c);
-  padding: 8px 24px;
+  position: relative;
 }
+
+.theme-toggle[aria-expanded="true"] {
+  background: var(--cd-surface-hover);
+  color: var(--cd-blue);
+}
+
 .theme-switcher {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  max-width: 900px;
-  margin: 0 auto;
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 6px);
+  right: 0;
+  display: grid;
+  gap: 2px;
+  min-width: 176px;
+  padding: 4px;
+  border: 1px solid var(--cd-border-strong);
+  border-radius: var(--cd-radius-md);
+  background: var(--cd-elevated-bg);
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.48);
+  transform-origin: top right;
+  animation: popover-in 200ms var(--cd-ease-snappy) backwards;
 }
-.theme-caption {
-  margin-right: auto;
-  padding-right: 12px;
-  font-size: 8px;
-  letter-spacing: 1.4px;
-  color: var(--cd-faint, #7c8ba1);
+
+.theme-switcher[hidden] {
+  display: none;
 }
+
 .theme-choice {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto 1fr 14px;
   align-items: center;
-  justify-content: center;
-  gap: 7px;
-  padding: 6px 11px;
+  gap: 8px;
+  min-height: 30px;
+  padding: 4px 8px;
   border: 1px solid transparent;
-  border-radius: 5px;
+  border-radius: var(--cd-radius-sm);
   color: var(--cd-text-secondary);
-  font-size: 10px;
-  line-height: 1.3;
+  font-size: var(--cd-text-sm);
   white-space: nowrap;
-  min-width: 0;
+  text-align: left;
 }
+
 .theme-choice:hover {
-  background: rgba(var(--cd-accent-rgb, 121, 167, 255), 0.05);
+  background: var(--cd-surface-hover);
+  color: var(--cd-text);
 }
+
+.theme-choice:active {
+  transform: scale(0.97);
+}
+
+@keyframes popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.93);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 .theme-choice[aria-pressed="true"] {
   color: var(--cd-text);
-  border-color: var(--cd-border-strong, #405b80);
-  background: rgba(var(--cd-accent-rgb, 121, 167, 255), 0.09);
+  border-color: var(--cd-border-strong);
+  background: rgba(var(--cd-accent-rgb), 0.1);
 }
+
+.theme-choice > svg {
+  color: var(--cd-blue);
+}
+
 .theme-swatch {
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
-  flex-shrink: 0;
 }
+
 .theme-choice[data-theme="codex"] .theme-swatch {
   background: #8bd5b1;
 }
+
 .theme-choice[data-theme="claude"] .theme-swatch {
   background: #df9373;
 }
+
 .theme-choice[data-theme="harness"] .theme-swatch {
   background: #b9bcc4;
 }
+
 .theme-choice[data-theme="ps-blue"] .theme-swatch {
   background: #79a7ff;
 }
+
 .app-shell,
 .app-header,
 .primary-nav,
-.theme-toolbar,
 .app-footer,
 .form-panel,
 .tool-card,
-.settings-dialog,
-.shared-model-picker,
+.natural-color-control,
+.panel-dialog,
 input,
 select,
 textarea {
   transition:
-    background-color 220ms ease,
-    border-color 220ms ease,
+    background-color 240ms ease,
+    border-color 240ms ease,
     color 180ms ease;
-}
-.tool-card {
-  transition:
-    background-color 220ms ease,
-    border-color 220ms ease,
-    color 180ms ease,
-    box-shadow 180ms ease,
-    transform 180ms ease;
-}
-@media (max-width: 559px) {
-  .theme-toolbar {
-    padding: 8px 18px;
-  }
-  .theme-caption {
-    display: none;
-  }
-  .theme-choice {
-    flex: 1;
-    padding: 6px 5px;
-    font-size: 9px;
-  }
-}
-@media (max-width: 359px) {
-  .theme-toolbar {
-    padding: 7px 12px;
-  }
-  .theme-switcher {
-    gap: 3px;
-  }
-  .theme-choice {
-    gap: 5px;
-  }
 }

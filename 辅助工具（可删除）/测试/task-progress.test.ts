@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { JobProgress } from "../../src/services/job-progress";
 import { ComfyClient } from "../../src/services/comfy-client";
-import { restoreState, defaultState } from "../../src/core/config";
+import { restoreState, defaultState, patchState } from "../../src/core/config";
 
 test("region stage progress is monotonic and internal VAE bars cannot finish sampling early", () => {
   const progress = new JobProgress({
@@ -109,4 +109,28 @@ test("grid repair stays enabled in the background and the saved sound preference
   initial.config.completionSound = false;
   assert.equal(restoreState(initial).config.repairGrid, true);
   assert.equal(restoreState(initial).config.completionSound, false);
+});
+
+test("completion volume defaults to full for existing settings and preserves zero", () => {
+  const existing = defaultState();
+  delete existing.config.completionSoundVolume;
+  assert.equal(restoreState(existing).config.completionSoundVolume, 100);
+
+  const quiet = patchState(existing, { config: { completionSoundVolume: 27 } });
+  assert.equal(restoreState(quiet).config.completionSoundVolume, 27);
+  const muted = patchState(quiet, { config: { completionSoundVolume: 0 } });
+  assert.equal(restoreState(muted).config.completionSoundVolume, 0);
+
+  for (const [input, expected] of [
+    [-5, 0],
+    [25.6, 26],
+    [150, 100],
+    [NaN, 100],
+  ]) {
+    assert.equal(
+      patchState(existing, { config: { completionSoundVolume: input } }).config
+        .completionSoundVolume,
+      expected,
+    );
+  }
 });

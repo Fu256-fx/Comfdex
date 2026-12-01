@@ -517,11 +517,7 @@ export function SdpppPanel({
           >
             {busy ? "正在处理…" : "运行工作流"}
           </button>
-          <p className="field-note">
-            最终输出宽高跟随主图入口，PS
-            回传按取图时的位置对齐。读取选区就输出选区尺寸；需要整幅画布尺寸，请将主图的「图像范围」选为「整个画布范围」并重新读取。由
-            SDPPP 节点直接回传的流程沿用节点设置。
-          </p>
+          <p className="field-note">输出尺寸与回传位置跟随主图入口</p>
           <Field label="预设名称">
             <input
               aria-label="SDPPP 预设名称"

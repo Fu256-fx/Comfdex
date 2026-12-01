@@ -1,5 +1,11 @@
 import { AppError } from "../core/errors";
-import { captureBounds, encodePng, placePixels } from "../core/image-input";
+import {
+  captureBounds,
+  encodePng,
+  encodePng16,
+  placePixels,
+  placePixels16,
+} from "../core/image-input";
 import { createUuid } from "../core/id";
 import { thumbnail } from "../core/image-reference";
 import type {
@@ -41,12 +47,16 @@ export interface PixelCapture {
   document: DocumentRef;
   region: Bounds;
   image: Uint8Array;
+  image16?: Uint16Array;
+  bitDepth?: 8 | 16 | 32;
   mask?: Uint8Array;
 }
 export async function readInput(
   photoshop: any,
   sessionId: string,
   options: ImageInputOptions,
+  requireSelection = false,
+  preserve16Bit = false,
 ): Promise<PixelCapture> {
   if (
     !["selection", "document", "layer"].includes(options?.kind) ||
@@ -59,6 +69,8 @@ export async function readInput(
       throw new AppError("PS_DOCUMENT", "请先打开 Photoshop 文档。");
     const document = photoshop.app.activeDocument;
     const snapshot = inspectDocument(document, sessionId);
+    if (requireSelection && !snapshot.selection)
+      throw new AppError("PS_SELECTION", "请先在 Photoshop 框选要处理的区域。");
     if (options.kind === "layer" && !snapshot.layerIds.length)
       throw new AppError("PS_LAYER", "请先选择图层。");
     const region = captureBounds(snapshot, options);
@@ -93,18 +105,67 @@ export async function readInput(
         image?.dispose();
       }
     }
-    const image = await read(
+    async function readMain(result: any): Promise<{
+      image: Uint8Array;
+      image16?: Uint16Array;
+      bitDepth: 8 | 16 | 32;
+    }> {
+      const image = result.imageData;
+      try {
+        if (!image)
+          throw new AppError("PS_PIXELS", "所选来源没有可读取的像素。");
+        const data = await image.getData({ chunky: true, fullRange: true });
+        const srcBounds = bounds(result.sourceBounds) ?? region;
+        const bitDepth: 8 | 16 | 32 =
+          data instanceof Uint16Array
+            ? 16
+            : data instanceof Float32Array
+              ? 32
+              : 8;
+        if (preserve16Bit && bitDepth > 8) {
+          return {
+            image: new Uint8Array(),
+            image16: placePixels16(
+              data,
+              image.width,
+              image.height,
+              image.components,
+              srcBounds,
+              region,
+            ),
+            bitDepth,
+          };
+        }
+        return {
+          image: placePixels(
+            data,
+            image.width,
+            image.height,
+            image.components,
+            srcBounds,
+            region,
+            false,
+            false,
+          ),
+          bitDepth,
+        };
+      } finally {
+        image?.dispose();
+      }
+    }
+    const main = await readMain(
       await photoshop.imaging.getPixels({
         ...common,
         ...(options.kind === "layer" ? { layerID: snapshot.layerIds[0] } : {}),
         colorSpace: "RGB",
         colorProfile: "sRGB IEC61966-2.1",
         // PS 26.x can reject 16 -> 8 conversion (notably ACR documents).
-        // Read native depth and let placePixels normalize the transfer data.
+        // Read native depth and let placePixels/placePixels16 normalize the transfer data.
         componentSize: -1,
         applyAlpha: false,
       }),
     );
+    const { image, image16, bitDepth } = main;
     let mask: Uint8Array | undefined;
     if (options.mask === "selection") {
       mask = snapshot.selection
@@ -143,7 +204,7 @@ export async function readInput(
         );
       }
     }
-    return { document: snapshot, region, image, mask };
+    return { document: snapshot, region, image, image16, bitDepth, mask };
   };
   // Keep the original exception when UXP replaces a modal callback rejection.
   let captureError: unknown;
@@ -174,7 +235,19 @@ export async function uploadCapture(
     return client.uploadImage(bytes, name);
   }
   const image = await upload(
-    encodePng(captured.image, captured.region.width, captured.region.height, 4),
+    captured.image16
+      ? encodePng16(
+          captured.image16,
+          captured.region.width,
+          captured.region.height,
+          4,
+        )
+      : encodePng(
+          captured.image,
+          captured.region.width,
+          captured.region.height,
+          4,
+        ),
     `comfdex-${id}.png`,
   );
   const mask = captured.mask
@@ -194,6 +267,7 @@ export async function uploadCapture(
     bounds: captured.region,
     document: captured.document,
     noSelection: !captured.document.selection,
+    ...(captured.bitDepth ? { bitDepth: captured.bitDepth } : {}),
   };
 }
 export async function captureInput(
@@ -203,13 +277,20 @@ export async function captureInput(
   client: ComfyClient,
   cache?: ImageCache,
   maskChannel?: string,
+  captureOptions?: { preserve16Bit?: boolean; skipPreview?: boolean },
 ): Promise<CapturedInput> {
   if (
     maskChannel !== undefined &&
     !["red", "green", "blue", "alpha"].includes(maskChannel)
   )
     throw new AppError("PS_MASK", "遮罩通道不正确。");
-  const captured = await readInput(photoshop, sessionId, options);
+  const captured = await readInput(
+    photoshop,
+    sessionId,
+    options,
+    false,
+    captureOptions?.preserve16Bit === true && !maskChannel,
+  );
   if (maskChannel) {
     const mask =
       captured.mask ??
@@ -245,10 +326,13 @@ export async function captureInput(
       ),
     };
   }
-  const previewDataUrl = thumbnail(
-    captured.image,
-    captured.region.width,
-    captured.region.height,
-  );
+  const previewDataUrl =
+    captureOptions?.skipPreview || !captured.image.length
+      ? undefined
+      : thumbnail(
+          captured.image,
+          captured.region.width,
+          captured.region.height,
+        );
   return { ...(await uploadCapture(captured, client, cache)), previewDataUrl };
 }

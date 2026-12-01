@@ -76,25 +76,38 @@ try {
       );
   });
   await page.goto(origin);
-  await page.getByRole("heading", { name: "基础编辑.", exact: true }).waitFor();
+  await page.getByRole("heading", { name: "基础编辑", exact: true }).waitFor();
   await page.waitForFunction(
     () => document.documentElement.dataset.theme === "ps-blue",
   );
+  const themeToggle = page.getByRole("button", { name: "界面主题", exact: true });
+  const themeChoice = (label) =>
+    page.getByRole("button", { name: `切换至 ${label} 主题`, exact: true });
+  async function selectTheme(label) {
+    await themeToggle.click();
+    await themeChoice(label).click();
+    assert.equal(await themeToggle.getAttribute("aria-expanded"), "false");
+  }
+  await themeToggle.focus();
+  await page.keyboard.press("Enter");
   assert.equal(
     await page
-      .getByRole("group", { name: "界面主题" })
+      .getByRole("group", { name: "选择界面主题" })
       .getByRole("button")
       .count(),
     4,
   );
+  await page.keyboard.press("Tab");
+  assert.equal(await themeChoice("Codex 墨黑").evaluate((el) => el === document.activeElement), true);
+  await page.keyboard.press("Escape");
+  assert.equal(await themeToggle.evaluate((el) => el === document.activeElement), true);
+  assert.equal(await themeToggle.getAttribute("aria-expanded"), "false");
   assert.equal(await page.getByRole("tab").count(), 4);
   checks.push(
-    "Old configuration defaults to PS Blue; four one-click choices keep exactly four sections",
+    "Old configuration defaults to PS Blue; the theme chooser is keyboard accessible",
   );
   for (const theme of variants) {
-    await page
-      .getByRole("button", { name: `切换至 ${theme.label} 主题`, exact: true })
-      .click();
+    await selectTheme(theme.label);
     await page.waitForFunction(
       (id) => document.documentElement.dataset.theme === id,
       theme.id,
@@ -104,15 +117,6 @@ try {
         JSON.parse(localStorage.getItem("comfdex.preview.v1")).config.theme ===
         id,
       theme.id,
-    );
-    assert.equal(
-      await page
-        .getByRole("button", {
-          name: `切换至 ${theme.label} 主题`,
-          exact: true,
-        })
-        .getAttribute("aria-pressed"),
-      "true",
     );
     await page.reload();
     await page.waitForFunction(
@@ -144,6 +148,7 @@ try {
     palettes.push({ theme: theme.id, ...palette });
     for (const width of [320, 400]) {
       await page.setViewportSize({ width, height: 400 });
+      await themeToggle.click();
       const overflow = await page
         .locator(
           ".app-header,.theme-toolbar,.theme-switcher,.tool-card,.app-footer",
@@ -154,15 +159,10 @@ try {
           ),
         );
       assert.equal(overflow, false, `${theme.id} ${width}px layout`);
-      assert.equal(
-        await page
-          .getByRole("button", {
-            name: `切换至 ${theme.label} 主题`,
-            exact: true,
-          })
-          .isVisible(),
-        true,
-      );
+      assert.equal(await themeChoice(theme.label).getAttribute("aria-pressed"), "true");
+      const bounds = await page.getByRole("group", { name: "选择界面主题" }).boundingBox();
+      assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width);
+      await themeToggle.click();
     }
     await page.setViewportSize({ width: 960, height: 980 });
     await page.getByRole("button", { name: "设置", exact: true }).click();
@@ -181,9 +181,7 @@ try {
   checks.push(
     "Four distinct full palettes, including card surfaces and accents; signature opacity unchanged",
   );
-  await page
-    .getByRole("button", { name: "切换至 Claude 暖炭 主题", exact: true })
-    .click();
+  await selectTheme("Claude 暖炭");
   await page.waitForFunction(
     () => document.documentElement.dataset.theme === "claude",
   );
@@ -206,9 +204,7 @@ try {
     animations: "disabled",
   });
   await page.getByRole("button", { name: "关闭提示", exact: true }).click();
-  await page
-    .getByRole("button", { name: "切换至 PS 蓝 主题", exact: true })
-    .click();
+  await selectTheme("PS 蓝");
   await page.waitForFunction(
     () => document.documentElement.dataset.theme === "ps-blue",
   );

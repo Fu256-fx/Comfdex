@@ -6,9 +6,13 @@ export interface RgbaImage {
   width: number;
   height: number;
   pixels: Uint8Array;
+  pixels16?: Uint16Array;
 }
 
-export function decodePng(bytes: Uint8Array): RgbaImage {
+export function decodePng(
+  bytes: Uint8Array,
+  expectedSize?: Pick<Bounds, "width" | "height">,
+): RgbaImage {
   const invalid = () =>
     new AppError("PNG_OUTPUT", "输出需要有效的非交错 PNG 图片。");
   if (
@@ -38,7 +42,10 @@ export function decodePng(bytes: Uint8Array): RgbaImage {
       if (
         !width ||
         !height ||
-        width * height > 40_000_000 ||
+        (width * height > 40_000_000 &&
+          (width !== expectedSize?.width ||
+            height !== expectedSize.height ||
+            width * height > 100_000_000)) ||
         data[10] ||
         data[11] ||
         data[12]
@@ -83,6 +90,7 @@ export function decodePng(bytes: Uint8Array): RgbaImage {
   }
   if (raw.length !== (stride + 1) * height) throw invalid();
   const pixels = new Uint8Array(width * height * 4);
+  const pixels16 = depth === 16 ? new Uint16Array(width * height * 4) : undefined;
   const previous = new Uint8Array(stride);
   const row = new Uint8Array(stride);
   const maxSample = 2 ** depth - 1;
@@ -132,9 +140,6 @@ export function decodePng(bytes: Uint8Array): RgbaImage {
         const r = sample(index),
           g = channels >= 3 ? sample(index + 1) : r,
           b = channels >= 3 ? sample(index + 2) : r;
-        pixels[to] = Math.round((r * 255) / maxSample);
-        pixels[to + 1] = Math.round((g * 255) / maxSample);
-        pixels[to + 2] = Math.round((b * 255) / maxSample);
         const clear =
           color === 0
             ? r === transparent(0)
@@ -142,17 +147,27 @@ export function decodePng(bytes: Uint8Array): RgbaImage {
               r === transparent(0) &&
               g === transparent(1) &&
               b === transparent(2);
-        pixels[to + 3] =
+        const aRaw =
           channels === 2 || channels === 4
-            ? Math.round((sample(index + channels - 1) * 255) / maxSample)
+            ? sample(index + channels - 1)
             : clear
               ? 0
-              : 255;
+              : maxSample;
+        if (pixels16) {
+          pixels16[to] = r;
+          pixels16[to + 1] = g;
+          pixels16[to + 2] = b;
+          pixels16[to + 3] = aRaw;
+        }
+        pixels[to] = Math.round((r * 255) / maxSample);
+        pixels[to + 1] = Math.round((g * 255) / maxSample);
+        pixels[to + 2] = Math.round((b * 255) / maxSample);
+        pixels[to + 3] = Math.round((aRaw * 255) / maxSample);
       }
     }
     previous.set(row);
   }
-  return { width, height, pixels };
+  return pixels16 ? { width, height, pixels, pixels16 } : { width, height, pixels };
 }
 
 // Sample directly into the destination crop, keeping alpha premultiplied during interpolation.
@@ -163,9 +178,57 @@ export function prepareResult(
   mask?: Uint8Array,
 ): RgbaImage {
   const pixels = new Uint8Array(target.width * target.height * 4);
+  const src16 = image.pixels16;
+  const pixels16 = src16
+    ? new Uint16Array(target.width * target.height * 4)
+    : undefined;
+  const left = target.x - capture.x;
+  const top = target.y - capture.y;
+  if (
+    image.width === capture.width &&
+    image.height === capture.height &&
+    Number.isInteger(left) &&
+    Number.isInteger(top) &&
+    left >= 0 &&
+    top >= 0 &&
+    left + target.width <= image.width &&
+    top + target.height <= image.height
+  ) {
+    for (let y = 0; y < target.height; y++) {
+      const start = (top + y) * image.width + left;
+      for (let x = 0; x < target.width; x++) {
+        const from = (start + x) * 4;
+        const to = (y * target.width + x) * 4;
+        const selection = mask ? mask[start + x] : 255;
+        if (pixels16 && src16) {
+          const alpha16 = src16[from + 3];
+          if (selection && alpha16) {
+            pixels16[to] = src16[from];
+            pixels16[to + 1] = src16[from + 1];
+            pixels16[to + 2] = src16[from + 2];
+            pixels16[to + 3] =
+              selection === 255
+                ? alpha16
+                : Math.round((alpha16 * selection) / 255);
+          }
+        }
+        const alpha = image.pixels[from + 3];
+        if (selection && alpha) {
+          pixels[to] = image.pixels[from];
+          pixels[to + 1] = image.pixels[from + 1];
+          pixels[to + 2] = image.pixels[from + 2];
+          pixels[to + 3] = Math.round((alpha * selection) / 255);
+        }
+      }
+    }
+    return pixels16
+      ? { width: target.width, height: target.height, pixels, pixels16 }
+      : { width: target.width, height: target.height, pixels };
+  }
   const indices = new Int32Array(4);
   const weights = new Float64Array(4);
   const rgb = new Float64Array(3);
+  const rgb16 = new Float64Array(3);
   for (let y = 0; y < target.height; y++) {
     const my = target.y - capture.y + y;
     const sy = Math.max(
@@ -201,6 +264,18 @@ export function prepareResult(
       weights[2] = (1 - fx) * fy;
       weights[3] = fx * fy;
       const to = (y * target.width + x) * 4;
+      if (pixels16 && src16) {
+        let alpha16 = 0;
+        rgb16.fill(0);
+        for (let i = 0; i < 4; i++) {
+          const a = src16[indices[i] + 3] * weights[i];
+          alpha16 += a;
+          for (let c = 0; c < 3; c++) rgb16[c] += src16[indices[i] + c] * a;
+        }
+        for (let c = 0; c < 3; c++)
+          pixels16[to + c] = alpha16 ? Math.round(rgb16[c] / alpha16) : 0;
+        pixels16[to + 3] = Math.round(alpha16 * opacity);
+      }
       let alpha = 0;
       rgb.fill(0);
       for (let i = 0; i < 4; i++) {
@@ -213,5 +288,7 @@ export function prepareResult(
       pixels[to + 3] = Math.round(alpha * opacity);
     }
   }
-  return { width: target.width, height: target.height, pixels };
+  return pixels16
+    ? { width: target.width, height: target.height, pixels, pixels16 }
+    : { width: target.width, height: target.height, pixels };
 }

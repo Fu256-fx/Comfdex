@@ -60,7 +60,7 @@ npm.cmd run package:plugins
 
 ## 发布
 
-版本信息集中在 `src/release.json`。通过版本脚本同步版本，再推送 `v0.0.28` 这样的标签，GitHub Actions 会验证、打包并发布安装包与 SHA256 校验文件。详细步骤见 [发布指南](docs/publishing.md)。
+版本信息集中在 `src/release.json`。通过版本脚本同步版本，再推送 `v0.0.28` 这样的标签，GitHub Actions 会验证、打包并发布安装包与 SHA256 校验文件。详细步骤见 [发布指南](辅助工具（可删除）/发布文档/publishing.md)。
 
 ## 许可与致谢
 

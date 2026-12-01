@@ -48,6 +48,7 @@ export interface CapturedInput {
   bounds: Bounds;
   document: DocumentRef;
   noSelection: boolean;
+  bitDepth?: 8 | 16 | 32;
 }
 export interface ReferenceImage {
   name: string;
@@ -68,8 +69,12 @@ export interface BasicJobRequest {
   repairGrid?: boolean;
   workflowInputNodes?: string[];
   workflowOutputNode?: string;
+  workflowSelectionRequired?: boolean;
+  workflowPreserveColor?: boolean;
+  workflowPreserveAlpha?: boolean;
   workflowPrimaryInputNode?: string;
   losslessWorkflow?: boolean;
+  preserve16Bit?: boolean;
   workflowCanvasText?: string;
   values: { nodeId: string; field: string; value: string | number | boolean }[];
 }
@@ -191,6 +196,7 @@ export interface WorkflowDescriptor {
   profiles?: WorkflowProfile[];
   sdppp?: boolean;
   controls?: WorkflowControl[];
+  photoshopSelection?: { inputNode: string; outputNode: string };
 }
 export interface WorkflowDocument {
   workflow: ApiWorkflow;
@@ -217,6 +223,7 @@ export interface AppConfig {
   grsImageCatalogVersion?: number;
   repairGrid?: boolean;
   completionSound?: boolean;
+  completionSoundVolume?: number;
   naturalColor?: boolean;
   naturalColorSettings?: import("./core/natural-color").NaturalColorSettings;
   cloudModelKey?: string;
