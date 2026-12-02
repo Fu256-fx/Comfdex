@@ -247,6 +247,45 @@ test("cold health checks retry one transport failure and never retry permission 
   );
   assert.equal(calls, 1);
 });
+test("generated images may exceed the 100 MiB reference-image limit", async () => {
+  const body = new ArrayBuffer(100 * 1024 * 1024 + 1);
+  const client = new ComfyClient("http://localhost:8189", "large-output", async () => {
+    const response = new Response(null);
+    response.arrayBuffer = async () => body;
+    return response;
+  });
+  const image = await client.download({
+    filename: "result.png",
+    subfolder: "",
+    type: "output",
+    nodeId: "7",
+  });
+  assert.equal(image.buffer, body);
+  await assert.rejects(client.inputImage("reference.png"), {
+    code: "OUTPUT_SIZE",
+    message: /参考图超过 100 MiB/,
+  });
+});
+test("known oversized generated images are refused before reading the response body", async () => {
+  let readBody = false;
+  const client = new ComfyClient("http://localhost:8189", "oversized-output", async () => {
+    const response = new Response(null, {
+      headers: { "content-length": String(512 * 1024 * 1024 + 1) },
+    });
+    response.arrayBuffer = async () => {
+      readBody = true;
+      return new ArrayBuffer(0);
+    };
+    return response;
+  });
+  await assert.rejects(client.download({
+    filename: "result.png",
+    subfolder: "",
+    type: "output",
+    nodeId: "7",
+  }), { code: "OUTPUT_SIZE", message: /ComfyUI 成图超过 512 MiB/ });
+  assert.equal(readBody, false);
+});
 test("UXP manifest denial is actionable and distinct from a network failure", async () => {
   const cause = {
     name: "f",

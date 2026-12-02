@@ -10,6 +10,11 @@ import type {
 } from "../types";
 type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 type SocketFactory = (url: string) => WebSocket;
+const MIB = 1024 * 1024;
+const INPUT_IMAGE_LIMIT_MIB = 100;
+const OUTPUT_IMAGE_LIMIT_MIB = 512;
+const OUTPUT_DOWNLOAD_TIMEOUT_MS = 60_000;
+
 export class ComfyClient {
   readonly baseUrl: string;
   private owned = new Set<string>();
@@ -24,7 +29,7 @@ export class ComfyClient {
   private async request(
     path: string,
     init: RequestInit = {},
-    binary = false,
+    binary: false | "input" | "output" = false,
     timeoutMs = 12000,
   ): Promise<any> {
     const controller =
@@ -49,9 +54,22 @@ export class ComfyClient {
           throw error;
         }
         if (binary) {
+          const output = binary === "output";
+          const limitMiB = output
+            ? OUTPUT_IMAGE_LIMIT_MIB
+            : INPUT_IMAGE_LIMIT_MIB;
+          const checkSize = (size: number) => {
+            if (size > limitMiB * MIB) {
+              controller?.abort();
+              throw new AppError(
+                "OUTPUT_SIZE",
+                `${output ? "ComfyUI 成图" : "参考图"}超过 ${limitMiB} MiB 下载上限。`,
+              );
+            }
+          };
+          checkSize(Number(response.headers?.get("content-length")));
           const bytes = new Uint8Array(await response.arrayBuffer());
-          if (bytes.length > 100 * 1024 * 1024)
-            throw new AppError("OUTPUT_SIZE", "输出超过首版 100 MB 限制。");
+          checkSize(bytes.byteLength);
           return bytes;
         }
         const text = await response.text();
@@ -431,7 +449,7 @@ export class ComfyClient {
     return this.request(
       `/view?filename=${encodeURIComponent(filename)}&subfolder=${encodeURIComponent(parts.join("/"))}&type=input`,
       {},
-      true,
+      "input",
     );
   }
   async download(asset: GeneratedAsset): Promise<Uint8Array> {
@@ -442,7 +460,12 @@ export class ComfyClient {
     )
       throw new AppError("ASSET_INVALID", "输出图片路径不合法。");
     const query = `filename=${encodeURIComponent(asset.filename)}&subfolder=${encodeURIComponent(asset.subfolder)}&type=${asset.type}`;
-    return this.request(`/view?${query}`, {}, true);
+    return this.request(
+      `/view?${query}`,
+      {},
+      "output",
+      OUTPUT_DOWNLOAD_TIMEOUT_MS,
+    );
   }
   private assertOwned(id: string): void {
     if (!this.owned.has(id))

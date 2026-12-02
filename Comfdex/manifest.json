@@ -2,7 +2,7 @@
   "manifestVersion": 5,
   "id": "dev.wenzi.comfdex",
   "name": "Comfdex",
-  "version": "1.0.11",
+  "version": "1.0.12",
   "main": "index.html",
   "host": {
     "app": "PS",

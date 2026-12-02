@@ -3450,6 +3450,10 @@ function restoreState(value) {
 }
 
 // ../src/services/comfy-client.ts
+var MIB = 1024 * 1024;
+var INPUT_IMAGE_LIMIT_MIB = 100;
+var OUTPUT_IMAGE_LIMIT_MIB = 512;
+var OUTPUT_DOWNLOAD_TIMEOUT_MS = 6e4;
 var ComfyClient = class {
   constructor(url, clientId, fetcher = (url2, init) => fetch(url2, init), socketFactory = (url2) => new WebSocket(url2)) {
     this.clientId = clientId;
@@ -3479,9 +3483,20 @@ var ComfyClient = class {
           throw error;
         }
         if (binary2) {
+          const output = binary2 === "output";
+          const limitMiB = output ? OUTPUT_IMAGE_LIMIT_MIB : INPUT_IMAGE_LIMIT_MIB;
+          const checkSize = (size) => {
+            if (size > limitMiB * MIB) {
+              controller?.abort();
+              throw new AppError(
+                "OUTPUT_SIZE",
+                `${output ? "ComfyUI \u6210\u56FE" : "\u53C2\u8003\u56FE"}\u8D85\u8FC7 ${limitMiB} MiB \u4E0B\u8F7D\u4E0A\u9650\u3002`
+              );
+            }
+          };
+          checkSize(Number(response.headers?.get("content-length")));
           const bytes = new Uint8Array(await response.arrayBuffer());
-          if (bytes.length > 100 * 1024 * 1024)
-            throw new AppError("OUTPUT_SIZE", "\u8F93\u51FA\u8D85\u8FC7\u9996\u7248 100 MB \u9650\u5236\u3002");
+          checkSize(bytes.byteLength);
           return bytes;
         }
         const text = await response.text();
@@ -3799,14 +3814,19 @@ false\r
     return this.request(
       `/view?filename=${encodeURIComponent(filename2)}&subfolder=${encodeURIComponent(parts.join("/"))}&type=input`,
       {},
-      true
+      "input"
     );
   }
   async download(asset) {
     if (!safePath(asset.filename, false) || !safePath(asset.subfolder, true) || !["output", "temp"].includes(asset.type))
       throw new AppError("ASSET_INVALID", "\u8F93\u51FA\u56FE\u7247\u8DEF\u5F84\u4E0D\u5408\u6CD5\u3002");
     const query = `filename=${encodeURIComponent(asset.filename)}&subfolder=${encodeURIComponent(asset.subfolder)}&type=${asset.type}`;
-    return this.request(`/view?${query}`, {}, true);
+    return this.request(
+      `/view?${query}`,
+      {},
+      "output",
+      OUTPUT_DOWNLOAD_TIMEOUT_MS
+    );
   }
   assertOwned(id) {
     if (!this.owned.has(id))
@@ -8667,7 +8687,7 @@ async function readSkillFiles(files) {
 
 // ../src/release.json
 var release_default = {
-  version: "1.0.11",
+  version: "1.0.12",
   repository: "Fu256-fx/Comfdex"
 };
 
