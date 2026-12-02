@@ -82,27 +82,73 @@ namespace ComfdexInstaller {
     public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
   }
 
+  [ComImport]
+  [Guid("00021401-0000-0000-C000-000000000046")]
+  internal class ShellLinkCoClass { }
+
+  [ComImport]
+  [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  [Guid("000214F9-0000-0000-C000-000000000046")]
+  internal interface IShellLinkW {
+    void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile, int cchMaxPath, IntPtr pfd, uint fFlags);
+    void GetIDList(out IntPtr ppidl);
+    void SetIDList(IntPtr pidl);
+    void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszName, int cchMaxName);
+    void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+    void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszDir, int cchMaxPath);
+    void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);
+    void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszArgs, int cchMaxPath);
+    void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);
+    void GetHotkey(out short pwHotkey);
+    void SetHotkey(short wHotkey);
+    void GetShowCmd(out int piShowCmd);
+    void SetShowCmd(int iShowCmd);
+    void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszIconPath, int cchIconPath, out int piIcon);
+    void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
+    void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, uint dwReserved);
+    void Resolve(IntPtr hwnd, uint fFlags);
+    void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
+  }
+
+  [ComImport]
+  [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  [Guid("0000010b-0000-0000-C000-000000000046")]
+  internal interface IPersistFile {
+    void GetClassID(out Guid pClassID);
+    [PreserveSig] int IsDirty();
+    void Load([In, MarshalAs(UnmanagedType.LPWStr)] string pszFileName, uint dwMode);
+    void Save([In, MarshalAs(UnmanagedType.LPWStr)] string pszFileName, [In, MarshalAs(UnmanagedType.Bool)] bool fRemember);
+    void SaveCompleted([In, MarshalAs(UnmanagedType.LPWStr)] string pszFileName);
+    void GetCurFile([MarshalAs(UnmanagedType.LPWStr)] out string ppszFileName);
+  }
+
   internal static class ShortcutWriter {
     internal static void Create(string lnkPath, string targetPath, string workingDir, string arguments, string description) {
-      object shell = null;
-      object shortcut = null;
-      try {
+      Action work = delegate() {
         Directory.CreateDirectory(Path.GetDirectoryName(lnkPath));
-        Type shellType = Type.GetTypeFromProgID("WScript.Shell");
-        if (shellType == null) throw new IOException("无法调用 Windows 快捷方式组件。");
-        shell = Activator.CreateInstance(shellType);
-        shortcut = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
-        Type st = shortcut.GetType();
-        st.InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { targetPath });
-        st.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, shortcut, new object[] { workingDir });
-        st.InvokeMember("Arguments", BindingFlags.SetProperty, null, shortcut, new object[] { arguments ?? "" });
-        if (!String.IsNullOrEmpty(description))
-          st.InvokeMember("Description", BindingFlags.SetProperty, null, shortcut, new object[] { description });
-        st.InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
-      } finally {
-        if (shortcut != null && Marshal.IsComObject(shortcut)) Marshal.FinalReleaseComObject(shortcut);
-        if (shell != null && Marshal.IsComObject(shell)) Marshal.FinalReleaseComObject(shell);
+        var link = (IShellLinkW)new ShellLinkCoClass();
+        try {
+          link.SetPath(Path.GetFullPath(targetPath));
+          link.SetWorkingDirectory(Path.GetFullPath(workingDir));
+          link.SetArguments(arguments ?? "");
+          if (!String.IsNullOrEmpty(description)) link.SetDescription(description);
+          ((IPersistFile)link).Save(Path.GetFullPath(lnkPath), true);
+        } finally {
+          Marshal.FinalReleaseComObject(link);
+        }
+      };
+      if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA) {
+        work();
+        return;
       }
+      Exception caught = null;
+      var thread = new Thread(delegate() {
+        try { work(); } catch (Exception ex) { caught = ex; }
+      });
+      thread.SetApartmentState(ApartmentState.STA);
+      thread.Start();
+      thread.Join();
+      if (caught != null) throw new IOException(caught.Message, caught);
     }
   }
 

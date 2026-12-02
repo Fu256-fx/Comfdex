@@ -61,62 +61,152 @@ namespace ComfdexUpdate {
     public NeedElevationException() : base("安装目录需要管理员权限，请点击「授权安装」后继续。") {}
   }
 
+  [ComImport]
+  [Guid("00021401-0000-0000-C000-000000000046")]
+  internal class ShellLinkCoClass { }
+
+  [ComImport]
+  [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  [Guid("000214F9-0000-0000-C000-000000000046")]
+  internal interface IShellLinkW {
+    void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile, int cchMaxPath, IntPtr pfd, uint fFlags);
+    void GetIDList(out IntPtr ppidl);
+    void SetIDList(IntPtr pidl);
+    void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszName, int cchMaxName);
+    void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+    void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszDir, int cchMaxPath);
+    void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);
+    void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszArgs, int cchMaxPath);
+    void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);
+    void GetHotkey(out short pwHotkey);
+    void SetHotkey(short wHotkey);
+    void GetShowCmd(out int piShowCmd);
+    void SetShowCmd(int iShowCmd);
+    void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszIconPath, int cchIconPath, out int piIcon);
+    void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
+    void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, uint dwReserved);
+    void Resolve(IntPtr hwnd, uint fFlags);
+    void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
+  }
+
+  [ComImport]
+  [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  [Guid("0000010b-0000-0000-C000-000000000046")]
+  internal interface IPersistFile {
+    void GetClassID(out Guid pClassID);
+    [PreserveSig] int IsDirty();
+    void Load([In, MarshalAs(UnmanagedType.LPWStr)] string pszFileName, uint dwMode);
+    void Save([In, MarshalAs(UnmanagedType.LPWStr)] string pszFileName, [In, MarshalAs(UnmanagedType.Bool)] bool fRemember);
+    void SaveCompleted([In, MarshalAs(UnmanagedType.LPWStr)] string pszFileName);
+    void GetCurFile([MarshalAs(UnmanagedType.LPWStr)] out string ppszFileName);
+  }
+
   internal static class ShortcutHelper {
-    private static object CreateShell() {
-      Type shellType = Type.GetTypeFromProgID("WScript.Shell");
-      if (shellType == null) return null;
-      return Activator.CreateInstance(shellType);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetLongPathName(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+
+    internal static string CanonicalPath(string path) {
+      if (String.IsNullOrWhiteSpace(path)) return "";
+      string full = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar);
+      var sb = new StringBuilder(1024);
+      uint len = GetLongPathName(full, sb, (uint)sb.Capacity);
+      if (len > 0 && len < sb.Capacity) return sb.ToString().TrimEnd(Path.DirectorySeparatorChar);
+      if (len >= sb.Capacity) {
+        sb = new StringBuilder((int)len + 1);
+        len = GetLongPathName(full, sb, (uint)sb.Capacity);
+        if (len > 0 && len < sb.Capacity) return sb.ToString().TrimEnd(Path.DirectorySeparatorChar);
+      }
+      // If the leaf doesn't exist yet, resolve the longest existing ancestor.
+      var stack = new Stack<string>();
+      string cursor = full;
+      while (!String.IsNullOrEmpty(cursor) && !Directory.Exists(cursor) && !File.Exists(cursor)) {
+        string leaf = Path.GetFileName(cursor);
+        string parent = Path.GetDirectoryName(cursor);
+        if (String.IsNullOrEmpty(parent) || parent == cursor) break;
+        stack.Push(leaf);
+        cursor = parent;
+      }
+      if (!String.IsNullOrEmpty(cursor)) {
+        sb = new StringBuilder(1024);
+        len = GetLongPathName(cursor, sb, (uint)sb.Capacity);
+        if (len > 0 && len < sb.Capacity) cursor = sb.ToString().TrimEnd(Path.DirectorySeparatorChar);
+        while (stack.Count > 0) cursor = Path.Combine(cursor, stack.Pop());
+        return cursor.TrimEnd(Path.DirectorySeparatorChar);
+      }
+      return full;
     }
 
-    private static string GetString(object comObject, string property) {
-      object value = comObject.GetType().InvokeMember(property, BindingFlags.GetProperty, null, comObject, null);
-      return value as string ?? "";
-    }
-
-    private static void SetString(object comObject, string property, string value) {
-      comObject.GetType().InvokeMember(property, BindingFlags.SetProperty, null, comObject, new object[] { value ?? "" });
+    private static T RunSta<T>(Func<T> action) {
+      if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA) return action();
+      T result = default(T);
+      Exception caught = null;
+      var thread = new Thread(delegate() {
+        try { result = action(); }
+        catch (Exception ex) { caught = ex; }
+      });
+      thread.SetApartmentState(ApartmentState.STA);
+      thread.Start();
+      thread.Join();
+      if (caught != null) throw new IOException(caught.Message, caught);
+      return result;
     }
 
     internal static ShortcutSnapshot Read(string lnkPath) {
-      object shell = null;
-      object shortcut = null;
       try {
-        shell = CreateShell();
-        if (shell == null) return null;
-        shortcut = shell.GetType().InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
-        if (shortcut == null) return null;
-        return new ShortcutSnapshot {
-          Path = Path.GetFullPath(lnkPath),
-          TargetPath = GetString(shortcut, "TargetPath"),
-          WorkingDirectory = GetString(shortcut, "WorkingDirectory"),
-          Arguments = GetString(shortcut, "Arguments"),
-          IconLocation = GetString(shortcut, "IconLocation"),
-        };
+        return RunSta(delegate() {
+          var link = (IShellLinkW)new ShellLinkCoClass();
+          try {
+            ((IPersistFile)link).Load(Path.GetFullPath(lnkPath), 0);
+            var target = new StringBuilder(1024);
+            var workDir = new StringBuilder(1024);
+            var args = new StringBuilder(4096);
+            var iconPath = new StringBuilder(1024);
+            int iconIndex = 0;
+            link.GetPath(target, target.Capacity, IntPtr.Zero, 0);
+            link.GetWorkingDirectory(workDir, workDir.Capacity);
+            link.GetArguments(args, args.Capacity);
+            link.GetIconLocation(iconPath, iconPath.Capacity, out iconIndex);
+            string iconLoc = iconPath.Length > 0 ? (iconPath.ToString() + "," + iconIndex) : ("," + iconIndex);
+            return new ShortcutSnapshot {
+              Path = CanonicalPath(lnkPath),
+              TargetPath = target.ToString(),
+              WorkingDirectory = workDir.ToString(),
+              Arguments = args.ToString(),
+              IconLocation = iconLoc,
+            };
+          } finally {
+            Marshal.FinalReleaseComObject(link);
+          }
+        });
       } catch {
         return null;
-      } finally {
-        if (shortcut != null && Marshal.IsComObject(shortcut)) Marshal.FinalReleaseComObject(shortcut);
-        if (shell != null && Marshal.IsComObject(shell)) Marshal.FinalReleaseComObject(shell);
       }
     }
 
     internal static void Write(string lnkPath, string targetPath, string workingDirectory, string arguments, string iconLocation) {
-      object shell = null;
-      object shortcut = null;
-      try {
-        shell = CreateShell();
-        if (shell == null) throw new IOException("无法访问 Windows 快捷方式组件。");
-        shortcut = shell.GetType().InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
-        if (shortcut == null) throw new IOException("无法打开快捷方式：" + lnkPath);
-        SetString(shortcut, "TargetPath", targetPath);
-        SetString(shortcut, "WorkingDirectory", workingDirectory);
-        SetString(shortcut, "Arguments", arguments);
-        if (iconLocation != null) SetString(shortcut, "IconLocation", iconLocation);
-        shortcut.GetType().InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
-      } finally {
-        if (shortcut != null && Marshal.IsComObject(shortcut)) Marshal.FinalReleaseComObject(shortcut);
-        if (shell != null && Marshal.IsComObject(shell)) Marshal.FinalReleaseComObject(shell);
-      }
+      RunSta(delegate() {
+        var link = (IShellLinkW)new ShellLinkCoClass();
+        try {
+          string fullLnk = Path.GetFullPath(lnkPath);
+          if (File.Exists(fullLnk)) {
+            try { ((IPersistFile)link).Load(fullLnk, 0); } catch { }
+          }
+          link.SetPath(CanonicalPath(targetPath));
+          link.SetWorkingDirectory(CanonicalPath(workingDirectory));
+          link.SetArguments(arguments ?? "");
+          if (iconLocation != null) {
+            int comma = iconLocation.LastIndexOf(',');
+            string iconPath = comma >= 0 ? iconLocation.Substring(0, comma) : iconLocation;
+            int iconIndex = 0;
+            if (comma >= 0) int.TryParse(iconLocation.Substring(comma + 1), out iconIndex);
+            link.SetIconLocation(iconPath, iconIndex);
+          }
+          ((IPersistFile)link).Save(fullLnk, true);
+          return true;
+        } finally {
+          Marshal.FinalReleaseComObject(link);
+        }
+      });
     }
 
     internal static string ExtractUserDataDir(string arguments) {
@@ -131,7 +221,7 @@ namespace ComfdexUpdate {
     internal static List<ShortcutSnapshot> FindMatching(IEnumerable<string> roots, string targetExe) {
       var results = new List<ShortcutSnapshot>();
       var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-      string expected = Path.GetFullPath(targetExe);
+      string expected = CanonicalPath(targetExe);
       foreach (string root in roots) {
         if (String.IsNullOrWhiteSpace(root) || !Directory.Exists(root)) continue;
         var candidates = new List<string>();
@@ -142,12 +232,12 @@ namespace ComfdexUpdate {
           }
         } catch { continue; }
         foreach (string lnk in candidates) {
-          string full = Path.GetFullPath(lnk);
+          string full = CanonicalPath(lnk);
           if (!seen.Add(full)) continue;
           ShortcutSnapshot snap = Read(full);
           if (snap == null || String.IsNullOrWhiteSpace(snap.TargetPath)) continue;
           try {
-            if (String.Equals(Path.GetFullPath(snap.TargetPath), expected, StringComparison.OrdinalIgnoreCase))
+            if (String.Equals(CanonicalPath(snap.TargetPath), expected, StringComparison.OrdinalIgnoreCase))
               results.Add(snap);
           } catch { }
         }

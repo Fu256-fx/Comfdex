@@ -79,6 +79,7 @@ namespace ComfdexUpdate {
       return engine;
     }
 
+    [STAThread]
     private static void Main(string[] args) {
       Console.WriteLine("Starting Windows unified updater checks.");
       string root = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ComfdexUpdater-tests-" + Guid.NewGuid().ToString("N"));
@@ -220,8 +221,9 @@ namespace ComfdexUpdate {
         Check(UpdateEngine.DesktopVersion(vDesktopNew, true) == "1.0.11", "Versioned dual update new desktop version mismatch");
         Check(Directory.Exists(vDesktopOld), "Previous versioned desktop directory should stay intact as backup");
         ShortcutSnapshot updatedSnap = ShortcutHelper.Read(vShortcut);
-        Check(String.Equals(Path.GetFullPath(updatedSnap.TargetPath), Path.GetFullPath(Path.Combine(vDesktopNew, "Comfdex Desktop.exe")), StringComparison.OrdinalIgnoreCase), "Shortcut TargetPath not updated to 1.0.11");
-        Check(String.Equals(Path.GetFullPath(updatedSnap.WorkingDirectory), Path.GetFullPath(vDesktopNew), StringComparison.OrdinalIgnoreCase), "Shortcut WorkingDirectory not updated to 1.0.11");
+        Check(updatedSnap != null, "Updated shortcut could not be read");
+        Check(String.Equals(ShortcutHelper.CanonicalPath(updatedSnap.TargetPath), ShortcutHelper.CanonicalPath(Path.Combine(vDesktopNew, "Comfdex Desktop.exe")), StringComparison.OrdinalIgnoreCase), "Shortcut TargetPath not updated to 1.0.11");
+        Check(String.Equals(ShortcutHelper.CanonicalPath(updatedSnap.WorkingDirectory), ShortcutHelper.CanonicalPath(vDesktopNew), StringComparison.OrdinalIgnoreCase), "Shortcut WorkingDirectory not updated to 1.0.11");
         Check(updatedSnap.Arguments == expectedArgs, "Shortcut --user-data-dir arguments were altered: " + updatedSnap.Arguments);
         Check(File.ReadAllText(Path.Combine(vUserData, "credentials", "grsai")) == "protected-bytes", "Versioned desktop credentials modified");
         Check(File.ReadAllText(Path.Combine(vUserData, "comfdex-state-v1.json")) == "{\"theme\":\"claude\"}", "Versioned desktop state modified");
@@ -266,7 +268,8 @@ namespace ComfdexUpdate {
         UpdateEngine.SameTree(rbDesktopOrigHashes, rbDesktopOld); passed++;
         Check(!Directory.Exists(rbDesktopNew), "Failed new versioned desktop dir was not quarantined/removed");
         ShortcutSnapshot rbSnap = ShortcutHelper.Read(rbShortcut);
-        Check(String.Equals(Path.GetFullPath(rbSnap.TargetPath), Path.GetFullPath(Path.Combine(rbDesktopOld, "Comfdex Desktop.exe")), StringComparison.OrdinalIgnoreCase), "Shortcut TargetPath was not rolled back");
+        Check(rbSnap != null, "Rolled-back shortcut could not be read");
+        Check(String.Equals(ShortcutHelper.CanonicalPath(rbSnap.TargetPath), ShortcutHelper.CanonicalPath(Path.Combine(rbDesktopOld, "Comfdex Desktop.exe")), StringComparison.OrdinalIgnoreCase), "Shortcut TargetPath was not rolled back");
         Check(rbSnap.Arguments == rbArgs, "Shortcut Arguments were not preserved on rollback");
         foreach (string failed in Directory.GetDirectories(Path.GetDirectoryName(rbPlugin), ".comfdex-failed-*"))
           Check(!File.Exists(Path.Combine(failed, "manifest.json")), "Failed plugin dir must not leave active manifest.json");

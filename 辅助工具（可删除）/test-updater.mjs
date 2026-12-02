@@ -1,11 +1,13 @@
 import { compileUpdater } from "./build-updater.mjs";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const tempDir = mkdtempSync(path.join(os.tmpdir(), "comfdex-updater-test-"));
+const tempDir = realpathSync.native(
+  mkdtempSync(path.join(os.tmpdir(), "comfdex-updater-test-")),
+);
 const output = path.join(tempDir, "UpdaterTests.exe");
 try {
   compileUpdater(
