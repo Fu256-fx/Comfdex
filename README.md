@@ -39,6 +39,14 @@ Adobe 会在首次启动更新程序时显示授权提示；受保护的安装�
 
 不同工作流仍受其节点、模型、显存与 Photoshop 宿主版本限制。浏览器预览不能替代 Photoshop 原生验收。
 
+### SDPPP 工作流
+
+同一工作流包含 Comfdex 和 SDPPP 声明时，优先使用 Comfdex 声明。只有 SDPPP 声明的工作流走 SDPPP 兼容环境。
+
+Windows Photoshop 插件使用随包提供的工作流环境读取原始 SDPPP 画布。连接已经装有 SDPPP 和工作流所需节点的 ComfyUI 后，在 Comfdex 导入原 JSON 或打开服务器工作流。首次启动时，按 Photoshop 提示允许打开 Comfdex 配套程序。工作流环境使用 Windows 的 Microsoft Edge WebView2 运行时。
+
+其他 Photoshop 平台仍通过 ComfyUI 侧的 [`comfyui-extension/`](comfyui-extension/) 加载 SDPPP 工作流。
+
 ## 数据保存
 
 配置、预设和 Key 保存在用户本机。Key 使用 UXP SecureStorage，不回显到面板或写入源码。模型请求中的图片和提示词会发送到用户配置的服务。更新检查只读取 GitHub 的公开发布信息。

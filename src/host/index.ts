@@ -15,6 +15,7 @@ import {
 import type { HostInfo, StoredState } from "../types";
 import { captureInput, inspectDocument } from "./images";
 import { SdpppPhotoshop } from "./sdppp";
+import { SdpppClientRuntimes } from "./sdppp-runtime";
 import { BasicJobs } from "./basic-jobs";
 import { ImageCache } from "./image-cache";
 import { CloudJobs, type CloudStartResult } from "./cloud-jobs";
@@ -38,6 +39,12 @@ import { AutoUpdater } from "./auto-update";
 import { platform } from "./platform";
 const { entrypoints, storage, shell, photoshop } = platform;
 const autoUpdater = new AutoUpdater(storage, shell, platform.updater);
+const sdpppRuntimes = new SdpppClientRuntimes(
+  storage,
+  shell,
+  (op, payload) => dispatch(op, payload, () => {}),
+  (url, message) => view?.postMessage({ channel: "comfdex:sdppp:host", url, message }, "*"),
+);
 const sdppp = new SdpppPhotoshop(
   photoshop,
   async () => ({
@@ -172,6 +179,8 @@ const allowed = new Set([
   "comfy.nodes",
   "comfy.workflows",
   "comfy.workflow.read",
+  "comfy.runtime.open",
+  "comfy.runtime.call",
   "comfy.runtime.authorize",
   "bridge.ping",
   "comfy.open",
@@ -942,6 +951,17 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
     }
     case "comfy.workflows":
       return new ComfyClient(payload?.url, sessionId).listWorkflows();
+    case "comfy.runtime.open":
+      return !platform.inspect && sdpppRuntimes.open(payload?.url);
+    case "comfy.runtime.call":
+      if (!["hello", "connect", "load", "snapshot", "set", "prepare", "result", "committed", "rejected"].includes(payload?.action))
+        throw new AppError("SDPPP_RUNTIME", "无效的 SDPPP 工作流操作。");
+      return sdpppRuntimes.call(
+        payload.url,
+        payload.action,
+        payload.data,
+        Math.max(1000, Math.min(60000, Number(payload.timeout) || 12000)),
+      );
     case "comfy.runtime.authorize": {
       const url = normalizeComfyUrl(payload?.url);
       const started = Date.now();
@@ -1161,6 +1181,7 @@ entrypoints?.setup({
         window.removeEventListener("message", onMessage);
         for (const request of chatRequests.values()) request.abort();
         chatRequests.clear();
+        sdpppRuntimes.close();
         if (relightModal) {
           try {
             relightModal.dialog?.close();

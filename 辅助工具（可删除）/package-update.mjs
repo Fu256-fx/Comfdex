@@ -39,6 +39,8 @@ for (const rel of [
   "webview/app.css",
   "updater/ComfdexUpdater.exe",
   "updater/ComfdexUpdater.exe.config",
+  "runtime/ComfdexSdpppRuntime.exe",
+  "runtime/runtime.js",
   "LICENSE",
 ])
   await access(path.join(pluginRoot, rel));
@@ -78,7 +80,7 @@ try {
 
   for (const name of ["manifest.json", "index.html", "host.js", "LICENSE", "THIRD_PARTY_NOTICES.md"])
     await cp(path.join(pluginRoot, name), path.join(pluginStage, name));
-  for (const name of ["icons", "licenses", "webview", "updater"])
+  for (const name of ["icons", "licenses", "webview", "updater", "runtime"])
     await cp(path.join(pluginRoot, name), path.join(pluginStage, name), { recursive: true });
 
   await cp(desktopUnpacked, desktopStage, { recursive: true });

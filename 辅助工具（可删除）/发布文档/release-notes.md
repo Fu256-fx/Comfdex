@@ -1,3 +1,12 @@
+## Comfdex 1.0.14
+
+- Windows Photoshop 插件内置 SDPPP 工作流环境，可原样读取有 SDPPP 声明的 ComfyUI 画布。已在 SDPPP 1.9.21 和 2.0.0 上验证，ComfyUI 侧只需已有的 SDPPP 和工作流节点。
+- 同时包含两种声明时，优先使用 Comfdex 声明。首次使用 SDPPP 工作流时，Photoshop 会提示打开配套程序。
+
+## Comfdex 1.0.13
+
+- 读取 SDPPP 工作流时，授权接口返回 HTTP 404 或 405 会提示在当前连接的 ComfyUI 安装或更新 `comfdex_workflows` 扩展，并在重启后重新读取。其他 ComfyUI 的 405 报错会显示请求方法和路径。
+
 ## Comfdex 1.0.12
 
 - 将本地 ComfyUI 成图下载上限从 100 MiB 提高到 512 MiB，修复大尺寸 16 位 PNG 生成后卡在 Photoshop 回写前的问题。

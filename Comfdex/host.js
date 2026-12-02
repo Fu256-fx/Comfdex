@@ -3476,7 +3476,7 @@ var ComfyClient = class {
         if (!response.ok) {
           const error = new AppError(
             "COMFY_HTTP",
-            `ComfyUI \u8BF7\u6C42\u5931\u8D25\uFF08HTTP ${response.status}\uFF09\uFF0C\u8BF7\u68C0\u67E5\u670D\u52A1\u548C\u5DE5\u4F5C\u6D41\u3002`,
+            response.status === 405 ? `ComfyUI \u63A5\u53E3\u4E0D\u63A5\u53D7\u6B64\u8BF7\u6C42\uFF08HTTP 405\uFF0C${init.method ?? "GET"} ${path.split("?")[0]}\uFF09\u3002` : `ComfyUI \u8BF7\u6C42\u5931\u8D25\uFF08HTTP ${response.status}\uFF09\uFF0C\u8BF7\u68C0\u67E5\u670D\u52A1\u548C\u5DE5\u4F5C\u6D41\u3002`,
             true
           );
           error.cause = { status: response.status };
@@ -3572,10 +3572,11 @@ var ComfyClient = class {
         body: JSON.stringify({ token })
       });
     } catch (error) {
-      if (error?.cause?.status === 404)
+      const status = error instanceof AppError && error.code === "COMFY_HTTP" ? error.cause?.status : void 0;
+      if (status === 404 || status === 405)
         throw new AppError(
           "RUNTIME_EXTENSION",
-          "ComfyUI \u517C\u5BB9\u6269\u5C55\u9700\u8981\u66F4\u65B0\u5E76\u91CD\u542F\u540E\u53F0\uFF0C\u518D\u91CD\u65B0\u8BFB\u53D6\u5DE5\u4F5C\u6D41\u3002"
+          `SDPPP \u73AF\u5883\u6388\u6743\u5931\u8D25\uFF08HTTP ${status}\uFF0CPOST /comfdex/runtime/authorize\uFF09\u3002\u8BF7\u5728\u5F53\u524D\u8FDE\u63A5\u7684 ComfyUI \u4E2D\u5B89\u88C5\u6216\u66F4\u65B0 comfdex_workflows \u6269\u5C55\uFF0C\u91CD\u542F ComfyUI \u540E\u91CD\u65B0\u8BFB\u53D6\u5DE5\u4F5C\u6D41\u3002`
         );
       throw error;
     }
@@ -3761,12 +3762,12 @@ false\r
   async getOutputs(promptId) {
     const outputs = await this.getWorkflowResult(promptId);
     if (!outputs) return [];
-    const assets = [];
+    const assets2 = [];
     for (const [nodeId, output] of Object.entries(outputs)) {
       for (const item of output.images ?? []) {
         const asset = item;
         if (typeof asset.filename === "string" && /\.(png|webp|jpe?g)$/i.test(asset.filename) && safePath(asset.filename, false) && typeof asset.subfolder === "string" && safePath(asset.subfolder, true) && (asset.type === "output" || asset.type === "temp"))
-          assets.push({
+          assets2.push({
             filename: asset.filename,
             subfolder: asset.subfolder,
             type: asset.type,
@@ -3774,9 +3775,9 @@ false\r
           });
       }
     }
-    if (!assets.length)
+    if (!assets2.length)
       throw new AppError("OUTPUT_EMPTY", "\u4EFB\u52A1\u5DF2\u5B8C\u6210\uFF0C\u4F46\u6CA1\u6709\u53EF\u7528\u7684\u56FE\u7247\u8F93\u51FA\u3002");
-    return assets;
+    return assets2;
   }
   async interrupt(promptId) {
     this.assertOwned(promptId);
@@ -5355,6 +5356,255 @@ var SdpppPhotoshop = class {
   }
 };
 
+// ../src/core/sdppp-runtime.ts
+var SDPPP_RUNTIME_CHANNEL = "comfdex:sdppp:v1";
+function hasComfdexDeclaration(value) {
+  const descriptor = value?.extra?.comfdex;
+  return !!descriptor && typeof descriptor === "object" && ("controls" in descriptor || "profiles" in descriptor);
+}
+
+// ../src/host/sdppp-runtime.ts
+var helper = "ComfdexSdpppRuntime.exe";
+var assets = [
+  helper,
+  "Microsoft.Web.WebView2.Core.dll",
+  "Microsoft.Web.WebView2.WinForms.dll",
+  "WebView2Loader.dll",
+  "runtime.js"
+];
+var pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+var ClientSession = class {
+  constructor(url, invoke, notice) {
+    this.url = url;
+    this.invoke = invoke;
+    this.notice = notice;
+    __publicField(this, "token", createUuid());
+    __publicField(this, "sequence", 0);
+    __publicField(this, "closed", false);
+    __publicField(this, "writing", Promise.resolve());
+    __publicField(this, "timer");
+    __publicField(this, "leased", 0);
+    __publicField(this, "directory");
+    __publicField(this, "messages");
+    __publicField(this, "lease");
+    __publicField(this, "pending", /* @__PURE__ */ new Map());
+  }
+  async start(storage3, shell3, plugin) {
+    const temp = await storage3.localFileSystem.getTemporaryFolder();
+    this.directory = await temp.createFolder(`comfdex-sdppp-${this.token}`);
+    this.messages = await this.directory.createFolder("messages");
+    const binaries = { format: storage3.formats.binary };
+    for (const name of assets) {
+      const source = await plugin.getEntry(`runtime/${name}`);
+      const target = await this.directory.createFile(name);
+      await target.write(await source.read(binaries), binaries);
+    }
+    const origin = new URL(this.url);
+    origin.hostname = "127.0.0.1";
+    const request = await this.directory.createFile("request.json");
+    await request.write(
+      JSON.stringify({ origin: origin.origin, token: this.token })
+    );
+    this.lease = await this.directory.createFile("lease");
+    await this.renew();
+    if (this.closed) throw new AppError("SDPPP_RUNTIME", "\u5DE5\u4F5C\u6D41\u73AF\u5883\u5DF2\u5173\u95ED\u3002");
+    const executable = await this.directory.getEntry(helper);
+    const failure = await shell3.openPath(
+      executable.nativePath,
+      "\u542F\u52A8 Comfdex \u81EA\u5E26\u7684 SDPPP \u5DE5\u4F5C\u6D41\u73AF\u5883\uFF0C\u8BFB\u53D6\u5F53\u524D\u8FDE\u63A5\u7684\u672C\u673A ComfyUI\u3002"
+    );
+    if (failure)
+      throw new AppError(
+        "SDPPP_RUNTIME_LAUNCH",
+        "Comfdex \u5DE5\u4F5C\u6D41\u73AF\u5883\u672A\u542F\u52A8\uFF0C\u8BF7\u5141\u8BB8 Photoshop \u6253\u5F00\u914D\u5957\u7A0B\u5E8F\u3002"
+      );
+    const deadline = Date.now() + 35e3;
+    while (!this.closed && Date.now() < deadline) {
+      const statusFile = (await this.directory.getEntries()).find(
+        (entry) => entry.name === "status.json"
+      );
+      if (statusFile) {
+        const text = await statusFile.read();
+        const status = text ? JSON.parse(text) : void 0;
+        if (status?.phase === "ready") {
+          this.schedulePoll();
+          return;
+        }
+        if (status?.phase === "failed")
+          throw new AppError(
+            "SDPPP_RUNTIME_START",
+            `Comfdex \u5DE5\u4F5C\u6D41\u73AF\u5883\u65E0\u6CD5\u6253\u5F00\u672C\u673A ComfyUI\u3002\u8BF7\u786E\u8BA4 WebView2 \u8FD0\u884C\u65F6\u53CA ComfyUI \u5DF2\u542F\u52A8\u3002${status.detail ? ` ${String(status.detail).slice(0, 140)}` : ""}`
+          );
+      }
+      if (Date.now() - this.leased > 4e3) await this.renew();
+      await pause(120);
+    }
+    throw new AppError(
+      "SDPPP_RUNTIME_START",
+      "Comfdex \u5DE5\u4F5C\u6D41\u73AF\u5883\u542F\u52A8\u8D85\u65F6\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u3002"
+    );
+  }
+  async renew() {
+    this.leased = Date.now();
+    await this.lease.write(String(this.leased));
+  }
+  send(message) {
+    const operation = this.writing.then(async () => {
+      if (this.closed)
+        throw new AppError("SDPPP_RUNTIME", "\u5DE5\u4F5C\u6D41\u73AF\u5883\u5DF2\u5173\u95ED\u3002");
+      const name = `in-${String(++this.sequence).padStart(12, "0")}`;
+      const file = await this.messages.createFile(`${name}.json`);
+      await file.write(
+        JSON.stringify({
+          channel: SDPPP_RUNTIME_CHANNEL,
+          token: this.token,
+          ...message
+        })
+      );
+      const marker = await this.messages.createFile(`${name}.ready`);
+      await marker.write("ready");
+    });
+    this.writing = operation.catch(() => {
+    });
+    return operation;
+  }
+  schedulePoll() {
+    if (!this.closed) this.timer = setTimeout(() => void this.poll(), 90);
+  }
+  async poll() {
+    try {
+      if (Date.now() - this.leased > 4e3) await this.renew();
+      const entries = (await this.messages.getEntries()).filter((entry) => /^out-\d{12}\.json$/.test(entry.name)).sort((a, b) => a.name.localeCompare(b.name));
+      for (const file of entries) {
+        const data = JSON.parse(await file.read());
+        await file.delete();
+        if (this.closed || data?.channel !== SDPPP_RUNTIME_CHANNEL || data.token !== this.token)
+          continue;
+        if (typeof data.errorNotice === "string") {
+          this.notice(data.errorNotice);
+          continue;
+        }
+        if (typeof data.id !== "string") continue;
+        if (data.nativeRequest && (data.op === "sdppp.inspect" || data.op === "sdppp.call")) {
+          void this.replyNative(data.op, data.id, data.payload);
+          continue;
+        }
+        const pending = this.pending.get(data.id);
+        if (!pending) continue;
+        clearTimeout(pending.timer);
+        this.pending.delete(data.id);
+        if (data.ok) pending.resolve(data.result);
+        else
+          pending.reject(
+            new AppError("SDPPP_RUNTIME", readableError(data.error))
+          );
+      }
+    } catch (error) {
+      if (!this.closed)
+        this.notice(`\u5DE5\u4F5C\u6D41\u73AF\u5883\u901A\u4FE1\u5931\u8D25\u3002${readableError(error)}`);
+    } finally {
+      this.schedulePoll();
+    }
+  }
+  async replyNative(op, id, payload) {
+    try {
+      const result = await this.invoke(op, payload);
+      await this.send({ id, nativeResult: true, ok: true, result });
+    } catch (error) {
+      await this.send({
+        id,
+        nativeResult: true,
+        ok: false,
+        error: readableError(error)
+      }).catch(() => {
+      });
+    }
+  }
+  call(action, payload, timeout) {
+    const id = createUuid();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(
+          new AppError(
+            "SDPPP_RUNTIME_TIMEOUT",
+            "Comfdex \u5DE5\u4F5C\u6D41\u73AF\u5883\u54CD\u5E94\u8D85\u65F6\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u3002"
+          )
+        );
+      }, timeout);
+      this.pending.set(id, { resolve, reject, timer });
+      void this.send({ id, action, payload }).catch((error) => {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error);
+      });
+    });
+  }
+  close() {
+    this.closed = true;
+    clearTimeout(this.timer);
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new AppError("SDPPP_RUNTIME", "\u5DE5\u4F5C\u6D41\u73AF\u5883\u5DF2\u5173\u95ED\u3002"));
+    }
+    this.pending.clear();
+    if (this.directory)
+      void this.directory.createFile("stop", { overwrite: true }).then((file) => file.write("stop")).catch(() => {
+      });
+  }
+};
+var SdpppClientRuntimes = class {
+  constructor(storage3, shell3, invoke, notice) {
+    this.storage = storage3;
+    this.shell = shell3;
+    this.invoke = invoke;
+    this.notice = notice;
+    __publicField(this, "sessions", /* @__PURE__ */ new Map());
+  }
+  async open(target) {
+    const url = normalizeComfyUrl(target);
+    const plugin = await this.storage.localFileSystem.getPluginFolder();
+    if (!/^[a-z]:\\/i.test(plugin.nativePath)) return false;
+    let entry = this.sessions.get(url);
+    if (!entry) {
+      const session = new ClientSession(
+        url,
+        this.invoke,
+        (message) => this.notice(url, message)
+      );
+      const started = session.start(this.storage, this.shell, plugin).catch((error) => {
+        session.close();
+        if (this.sessions.get(url)?.session === session)
+          this.sessions.delete(url);
+        throw error;
+      });
+      entry = { session, started };
+      this.sessions.set(url, entry);
+    }
+    await entry.started;
+    return true;
+  }
+  async call(target, action, payload, timeout) {
+    const url = normalizeComfyUrl(target);
+    const entry = this.sessions.get(url);
+    if (!entry) throw new AppError("SDPPP_RUNTIME", "\u8BF7\u5148\u6253\u5F00\u5DE5\u4F5C\u6D41\u73AF\u5883\u3002");
+    await entry.started;
+    try {
+      return await entry.session.call(action, payload, timeout);
+    } catch (error) {
+      if (action !== "hello" && error instanceof AppError && error.code === "SDPPP_RUNTIME_TIMEOUT") {
+        entry.session.close();
+        if (this.sessions.get(url) === entry) this.sessions.delete(url);
+      }
+      throw error;
+    }
+  }
+  close() {
+    for (const { session } of this.sessions.values()) session.close();
+    this.sessions.clear();
+  }
+};
+
 // ../src/core/outpaint-mask.ts
 function outpaintMask(pixels, width, height, selection) {
   const count = width * height;
@@ -5551,12 +5801,6 @@ function upgradeRelightGraphTo16Bit(workflow, primary, output, catalog) {
       }
     }
   };
-}
-
-// ../src/core/sdppp-runtime.ts
-function hasComfdexDeclaration(value) {
-  const descriptor = value?.extra?.comfdex;
-  return !!descriptor && typeof descriptor === "object" && ("controls" in descriptor || "profiles" in descriptor);
 }
 
 // ../src/core/workflow-document.ts
@@ -8430,10 +8674,10 @@ async function prepareRelightPreview(client, image, bitDepth, preloadedCatalog) 
   const { promptId } = await client.submit(graph, catalog);
   const deadline = Date.now() + 12e4;
   while (Date.now() < deadline) {
-    const assets = await client.getOutputs(promptId);
-    if (assets.length) {
+    const assets2 = await client.getOutputs(promptId);
+    if (assets2.length) {
       async function loadPass(pass) {
-        const asset = assets.find(
+        const asset = assets2.find(
           (item) => item.nodeId === pass && item.type === "temp"
         );
         if (!asset)
@@ -8687,7 +8931,7 @@ async function readSkillFiles(files) {
 
 // ../src/release.json
 var release_default = {
-  version: "1.0.12",
+  version: "1.0.14",
   repository: "Fu256-fx/Comfdex"
 };
 
@@ -8720,9 +8964,9 @@ function repositoryUrl(repository = UPDATE_REPOSITORY) {
     throw new AppError("UPDATE_REPOSITORY", "\u66F4\u65B0\u4ED3\u5E93\u914D\u7F6E\u65E0\u6548\u3002");
   return `https://github.com/${repository}`;
 }
-function verifiedAsset(assets, base, tag, assetName) {
+function verifiedAsset(assets2, base, tag, assetName) {
   const expectedDownload = `${base}/releases/download/${tag}/${assetName}`;
-  const downloadable = assets.some((entry) => {
+  const downloadable = assets2.some((entry) => {
     if (!entry || typeof entry !== "object") return false;
     const asset = entry;
     return asset.name === assetName && asset.state === "uploaded" && typeof asset.size === "number" && asset.size > 0 && asset.browser_download_url === expectedDownload;
@@ -8743,21 +8987,21 @@ function parseUpdateRelease(value, repository = UPDATE_REPOSITORY, currentVersio
     throw new AppError("UPDATE_RELEASE", "GitHub \u672A\u8FD4\u56DE\u53EF\u7528\u7684\u6B63\u5F0F\u7248\u672C\u3002");
   const latestVersion = stableVersion(data.tag_name);
   const tag = encodeURIComponent(data.tag_name);
-  const assets = Array.isArray(data.assets) ? data.assets : [];
+  const assets2 = Array.isArray(data.assets) ? data.assets : [];
   const pluginAsset = verifiedAsset(
-    assets,
+    assets2,
     base,
     tag,
     `Comfdex-${latestVersion}-PLUGINS.zip`
   );
   const bundleAsset = verifiedAsset(
-    assets,
+    assets2,
     base,
     tag,
     `Comfdex-${latestVersion}-Windows-Update.zip`
   );
   const desktopAsset = verifiedAsset(
-    assets,
+    assets2,
     base,
     tag,
     `Comfdex-Desktop-${latestVersion}-Windows-x64.exe`
@@ -8933,9 +9177,9 @@ var AutoUpdater = class {
             "UPDATE_PLATFORM",
             "\u81EA\u52A8\u66F4\u65B0\u4EC5\u652F\u6301\u5DF2\u6253\u5305\u7684 Windows \u684C\u9762\u7248\u3002"
           );
-        const helper = await this.updaterPlatform.readHelper();
-        executableBytes = helper.executable;
-        configText = helper.config;
+        const helper2 = await this.updaterPlatform.readHelper();
+        executableBytes = helper2.executable;
+        configText = helper2.config;
         requestPayload = {
           protocol: 2,
           initiator: "desktop",
@@ -8954,11 +9198,11 @@ var AutoUpdater = class {
             "UPDATE_PLATFORM",
             "\u81EA\u52A8\u5B89\u88C5\u76EE\u524D\u652F\u6301 Windows \u7248 Photoshop\u3002"
           );
-        const helper = await plugin.getEntry("updater/ComfdexUpdater.exe");
+        const helper2 = await plugin.getEntry("updater/ComfdexUpdater.exe");
         const helperConfig = await plugin.getEntry(
           "updater/ComfdexUpdater.exe.config"
         );
-        executableBytes = await helper.read({
+        executableBytes = await helper2.read({
           format: this.storage.formats.binary
         });
         configText = await helperConfig.read();
@@ -9040,6 +9284,13 @@ var platform = {
 // ../src/host/index.ts
 var { entrypoints: entrypoints2, storage: storage2, shell: shell2, photoshop } = platform;
 var autoUpdater = new AutoUpdater(storage2, shell2, platform.updater);
+var sdpppRuntimes = new SdpppClientRuntimes(
+  storage2,
+  shell2,
+  (op, payload) => dispatch(op, payload, () => {
+  }),
+  (url, message) => view?.postMessage({ channel: "comfdex:sdppp:host", url, message }, "*")
+);
 var sdppp = new SdpppPhotoshop(
   photoshop,
   async () => ({
@@ -9155,6 +9406,8 @@ var allowed = /* @__PURE__ */ new Set([
   "comfy.nodes",
   "comfy.workflows",
   "comfy.workflow.read",
+  "comfy.runtime.open",
+  "comfy.runtime.call",
   "comfy.runtime.authorize",
   "bridge.ping",
   "comfy.open",
@@ -9853,6 +10106,17 @@ async function dispatch(op, payload, progress, signal) {
     }
     case "comfy.workflows":
       return new ComfyClient(payload?.url, sessionId).listWorkflows();
+    case "comfy.runtime.open":
+      return !platform.inspect && sdpppRuntimes.open(payload?.url);
+    case "comfy.runtime.call":
+      if (!["hello", "connect", "load", "snapshot", "set", "prepare", "result", "committed", "rejected"].includes(payload?.action))
+        throw new AppError("SDPPP_RUNTIME", "\u65E0\u6548\u7684 SDPPP \u5DE5\u4F5C\u6D41\u64CD\u4F5C\u3002");
+      return sdpppRuntimes.call(
+        payload.url,
+        payload.action,
+        payload.data,
+        Math.max(1e3, Math.min(6e4, Number(payload.timeout) || 12e3))
+      );
     case "comfy.runtime.authorize": {
       const url = normalizeComfyUrl(payload?.url);
       const started = Date.now();
@@ -10037,6 +10301,7 @@ entrypoints2?.setup({
         window.removeEventListener("message", onMessage);
         for (const request of chatRequests.values()) request.abort();
         chatRequests.clear();
+        sdpppRuntimes.close();
         if (relightModal) {
           try {
             relightModal.dialog?.close();

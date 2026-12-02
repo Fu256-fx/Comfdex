@@ -20,7 +20,7 @@ async function collect(directory, prefix) {
 }
 for (const name of ["manifest.json", "index.html", "host.js", "LICENSE", "THIRD_PARTY_NOTICES.md"])
   files[`Comfdex/${name}`] = new Uint8Array(await readFile(path.join(pluginRoot, name)));
-for (const name of ["icons", "licenses", "webview", "updater"])
+for (const name of ["icons", "licenses", "webview", "updater", "runtime"])
   await collect(path.join(pluginRoot, name), `Comfdex/${name}`);
 
 const text = (name) => Buffer.from(files[`Comfdex/${name}`]).toString("utf8");
@@ -37,6 +37,8 @@ assert.ok(text("host.js").includes(`"${manifest.version}"`));
 assert.ok(text("webview/app.js").includes(manifest.version));
 assert.ok(files["Comfdex/updater/ComfdexUpdater.exe"]?.length > 1024);
 assert.ok(files["Comfdex/updater/ComfdexUpdater.exe.config"]?.length);
+assert.ok(files["Comfdex/runtime/ComfdexSdpppRuntime.exe"]?.length > 1024);
+assert.ok(files["Comfdex/runtime/runtime.js"]?.length);
 
 const instructions = [
   `Comfdex ${manifest.version} — Photoshop PLUGINS 解压安装包`,

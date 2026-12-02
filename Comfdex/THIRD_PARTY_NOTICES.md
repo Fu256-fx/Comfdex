@@ -21,6 +21,8 @@ Comfdex is independently implemented and licensed under GPL-3.0-only. No SDPPP s
 
 React and its bundled dependencies retain their license comments in `webview/app.js`. Complete installed runtime license files are copied into `Comfdex/licenses` by the build tool.
 
+The Windows SDPPP client uses Microsoft WebView2 SDK 1.0.4022.49. Redistribution terms and third-party notices are included in `Comfdex/runtime/WebView2-LICENSE.txt` and `Comfdex/runtime/WebView2-NOTICE.txt`.
+
 React, React DOM, scheduler: Copyright (c) Facebook, Inc. and its affiliates.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:

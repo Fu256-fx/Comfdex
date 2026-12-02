@@ -37,6 +37,8 @@ export type HostOperation =
   | "comfy.nodes"
   | "comfy.workflows"
   | "comfy.workflow.read"
+  | "comfy.runtime.open"
+  | "comfy.runtime.call"
   | "comfy.runtime.authorize"
   | "bridge.ping"
   | "comfy.open"

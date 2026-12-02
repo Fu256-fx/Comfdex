@@ -1,6 +1,6 @@
 import { io } from "socket.io-client";
 import { decodeBase64, encodeBase64 } from "../core/base64";
-import { normalizeComfyUrl } from "../core/config";
+import { AppError } from "../core/errors";
 import { decodePng } from "../core/image-result";
 
 function wire(value: any): any {
@@ -37,10 +37,10 @@ export function connectSdppp(
   ) => Promise<any>,
   onError: (message: string) => void,
 ) {
-  const endpoint = new URL(normalizeComfyUrl(url));
-  // The embedded page may use 127.0.0.1. Keep its origin for Socket.IO,
-  // after the same local-address validation used by other ComfyUI connections.
-  endpoint.hostname = new URL(url).hostname;
+  const endpoint = new URL(url);
+  if (endpoint.protocol !== "http:" || !["127.0.0.1", "localhost"].includes(endpoint.hostname))
+    throw new AppError("SDPPP_RUNTIME", "SDPPP 工作流环境需要连接本机 ComfyUI。");
+  // Use the editor's origin for Socket.IO, including its actual loopback host.
   const socket = io(endpoint.origin, {
     path: "/sd-ppp/",
     transports: ["websocket"],

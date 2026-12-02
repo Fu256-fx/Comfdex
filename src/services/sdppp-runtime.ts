@@ -8,6 +8,7 @@ import type { BasicJob, CapturedInput } from "../types";
 class SdpppRuntime {
   readonly frame = document.createElement("iframe");
   private token = createUuid();
+  private useClient = false;
   revision = 0;
   pendingRequest = "";
   // Uploaded names are unique; retain geometry when the visible panel unmounts.
@@ -29,6 +30,16 @@ class SdpppRuntime {
     this.frame.setAttribute("inert", "");
     window.addEventListener("message", (event) => {
       const data = event.data;
+      if (
+        this.useClient &&
+        !event.source &&
+        data?.channel === "comfdex:sdppp:host" &&
+        data.url === normalizeComfyUrl(url) &&
+        typeof data.message === "string"
+      ) {
+        this.errors.forEach((listener) => listener(data.message));
+        return;
+      }
       if (
         event.origin !== url ||
         event.source !== this.frame.contentWindow ||
@@ -64,7 +75,6 @@ class SdpppRuntime {
         operation.resolve(data.result);
       } else operation.reject(new Error(data.error));
     });
-    document.body.append(this.frame);
   }
   private replyNative(id: string, result: object) {
     this.frame.contentWindow?.postMessage(
@@ -95,6 +105,14 @@ class SdpppRuntime {
     this.token = createUuid();
     const token = this.token;
     if (isPhotoshopHost()) {
+      const useClient = await requestHost<boolean>(
+        "comfy.runtime.open",
+        { url: this.url },
+        45000,
+      );
+      if (token !== this.token) throw new Error("工作流环境已重新加载。");
+      this.useClient = useClient;
+      if (useClient) return;
       const result = await requestHost<{ authorized: boolean }>(
         "comfy.runtime.authorize",
         { url: this.url, token },
@@ -104,9 +122,20 @@ class SdpppRuntime {
         throw new Error("工作流环境授权失败，请重新连接 ComfyUI。");
     }
     if (token !== this.token) throw new Error("工作流环境已重新加载。");
+    if (!this.frame.isConnected) document.body.append(this.frame);
     this.frame.src = `${this.url}/?comfdex_sdppp=${token}&comfdex_reload=${createUuid()}`;
   }
   call(action: string, payload: unknown = {}, timeout = 60000): Promise<any> {
+    if (this.useClient) {
+      return requestHost<any>(
+        "comfy.runtime.call",
+        { url: this.url, action, data: payload, timeout },
+        timeout + 3000,
+      ).then((result) => {
+        if (typeof result?.revision === "number") this.revision = result.revision;
+        return result;
+      });
+    }
     return new Promise((resolve, reject) => {
       const id = createUuid();
       const timer = setTimeout(() => {

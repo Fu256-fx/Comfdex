@@ -31,6 +31,7 @@ const supported = new Set([
   "string",
   "text",
   "customtext",
+  "video",
   "images",
   "masks",
   "IMAGE_PATH",

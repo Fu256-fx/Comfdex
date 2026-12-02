@@ -6,6 +6,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.dirname(here);
 await import("./version.mjs");
 await import("./build-updater.mjs");
+await import("./build-sdppp-runtime.mjs");
 const plugin = path.join(root, "Comfdex");
 await import("./make-icons.mjs");
 await mkdir(path.join(plugin, "licenses"), { recursive: true });

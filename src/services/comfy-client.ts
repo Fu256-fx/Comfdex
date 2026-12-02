@@ -47,7 +47,9 @@ export class ComfyClient {
         if (!response.ok) {
           const error = new AppError(
             "COMFY_HTTP",
-            `ComfyUI 请求失败（HTTP ${response.status}），请检查服务和工作流。`,
+            response.status === 405
+              ? `ComfyUI 接口不接受此请求（HTTP 405，${init.method ?? "GET"} ${path.split("?")[0]}）。`
+              : `ComfyUI 请求失败（HTTP ${response.status}），请检查服务和工作流。`,
             true,
           );
           error.cause = { status: response.status };
@@ -160,13 +162,14 @@ export class ComfyClient {
         body: JSON.stringify({ token }),
       });
     } catch (error) {
-      if (
-        ((error as AppError)?.cause as { status?: number } | undefined)
-          ?.status === 404
-      )
+      const status =
+        error instanceof AppError && error.code === "COMFY_HTTP"
+          ? (error.cause as { status?: number } | undefined)?.status
+          : undefined;
+      if (status === 404 || status === 405)
         throw new AppError(
           "RUNTIME_EXTENSION",
-          "ComfyUI 兼容扩展需要更新并重启后台，再重新读取工作流。",
+          `SDPPP 环境授权失败（HTTP ${status}，POST /comfdex/runtime/authorize）。请在当前连接的 ComfyUI 中安装或更新 comfdex_workflows 扩展，重启 ComfyUI 后重新读取工作流。`,
         );
       throw error;
     }

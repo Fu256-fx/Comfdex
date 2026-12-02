@@ -16,6 +16,7 @@ import { memoryFolder } from "./memory-storage";
 import { parseWorkflow, validateWorkflow } from "../../src/core/workflows";
 import { isSdpppCanvas } from "../../src/core/sdppp-runtime";
 import { ComfyClient } from "../../src/services/comfy-client";
+import { SdpppClientRuntimes } from "../../src/host/sdppp-runtime";
 
 test("only the selected runtime Photoshop image may be deferred while references and dependencies remain required", () => {
   const graph = {
@@ -68,12 +69,138 @@ test("runtime authorization uses the native validated endpoint and reports an ou
   assert.equal(calls[0].url, "http://localhost:8189/comfdex/runtime/authorize");
   assert.equal(calls[0].init.method, "POST");
   assert.deepEqual(JSON.parse(calls[0].init.body), { token });
-  const old = new ComfyClient(
+  for (const status of [404, 405]) {
+    const old = new ComfyClient(
+      "http://localhost:8189",
+      "test",
+      async () => new Response("", { status }),
+    );
+    await assert.rejects(old.authorizeRuntime(token), {
+      code: "RUNTIME_EXTENSION",
+      message: new RegExp(
+        `HTTP ${status}.*POST /comfdex/runtime/authorize.*安装或更新 comfdex_workflows`,
+      ),
+    });
+  }
+
+  const denied = new ComfyClient(
     "http://localhost:8189",
     "test",
-    async () => new Response("", { status: 404 }),
+    async () => new Response("", { status: 403 }),
   );
-  await assert.rejects(old.authorizeRuntime(token), /扩展需要更新并重启后台/);
+  await assert.rejects(denied.authorizeRuntime(token), {
+    code: "COMFY_HTTP",
+    message: /HTTP 403/,
+  });
+});
+
+test("other ComfyUI 405 responses identify the failed request without query parameters", async () => {
+  const client = new ComfyClient(
+    "http://localhost:8189",
+    "test",
+    async () => new Response("", { status: 405 }),
+  );
+  await assert.rejects(client.listWorkflows(), {
+    code: "COMFY_HTTP",
+    message: /HTTP 405，GET \/userdata）/,
+  });
+});
+
+test("the Windows client opens one runtime per backend and relays editor and Photoshop messages", async () => {
+  const plugin = memoryFolder("plugin");
+  const temp = memoryFolder("temp");
+  const runtime = await plugin.createFolder("runtime");
+  for (const name of [
+    "ComfdexSdpppRuntime.exe",
+    "Microsoft.Web.WebView2.Core.dll",
+    "Microsoft.Web.WebView2.WinForms.dll",
+    "WebView2Loader.dll",
+    "runtime.js",
+  ])
+    await (await runtime.createFile(name)).write(new Uint8Array([1]));
+
+  const storage = {
+    formats: { binary: "binary" },
+    localFileSystem: {
+      async getPluginFolder() { return plugin; },
+      async getTemporaryFolder() { return temp; },
+    },
+  };
+  let starts = 0;
+  let folder: any;
+  let mail: any;
+  let token: string;
+  const shell = {
+    async openPath(path: string) {
+      assert.match(path, /ComfdexSdpppRuntime\.exe$/);
+      starts++;
+      [folder] = await temp.getEntries();
+      mail = await folder.getEntry("messages");
+      const request = JSON.parse(await (await folder.getEntry("request.json")).read());
+      assert.equal(request.origin, "http://127.0.0.1:8188");
+      token = request.token;
+      await (await folder.createFile("status.json")).write('{"phase":"ready"}');
+      return "";
+    },
+  };
+  const psCalls: string[] = [];
+  const reports: string[] = [];
+  const sessions = new SdpppClientRuntimes(storage, shell, async (op) => {
+    psCalls.push(op);
+    return { documents: {} };
+  }, (_url, message) => reports.push(message));
+  const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const waitFor = async <T,>(check: () => Promise<T | undefined>): Promise<T> => {
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      const result = await check();
+      if (result) return result;
+      await pause(10);
+    }
+    throw new Error("Timed out waiting for the runtime mailbox");
+  };
+  const readCommand = async (name: string) => {
+    const entries = await mail.getEntries();
+    if (!entries.some((entry: any) => entry.name === `${name}.ready`)) return;
+    return JSON.parse(await (await mail.getEntry(`${name}.json`)).read());
+  };
+  try {
+    assert.deepEqual(await Promise.all([
+      sessions.open("http://127.0.0.1:8188"),
+      sessions.open("http://localhost:8188"),
+    ]), [true, true]);
+    assert.equal(starts, 1);
+    const response = sessions.call("http://localhost:8188", "hello", {}, 2000);
+    const command = await waitFor(() => readCommand("in-000000000001"));
+    assert.equal(command.action, "hello");
+    assert.equal(command.token, token!);
+    await (await mail.createFile("out-000000000001.json")).write(JSON.stringify({
+      id: "native-request",
+      channel: "comfdex:sdppp:v1",
+      token: token!,
+      nativeRequest: true,
+      op: "sdppp.inspect",
+    }));
+    const reply = await waitFor(() => readCommand("in-000000000002"));
+    assert.equal(reply.nativeResult, true);
+    assert.deepEqual(reply.result, { documents: {} });
+    await (await mail.createFile("out-000000000002.json")).write(JSON.stringify({
+      id: command.id,
+      channel: "comfdex:sdppp:v1",
+      token: token!,
+      ok: true,
+      result: { ready: true },
+    }));
+    assert.deepEqual(await response, { ready: true });
+    assert.deepEqual(psCalls, ["sdppp.inspect"]);
+    assert.deepEqual(reports, []);
+  } finally {
+    sessions.close();
+  }
+  assert.equal(await waitFor(async () => {
+    const entries = await folder.getEntries();
+    return entries.find((entry: any) => entry.name === "stop")?.read();
+  }), "stop");
 });
 
 test("Comfdex profile and control declarations keep their own loader despite shared SDPPP markers", () => {
