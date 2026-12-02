@@ -2,7 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
-using System.Security.Principal;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -13,22 +13,26 @@ namespace ComfdexUpdate {
     private readonly Label heading = new Label();
     private readonly Label message = new Label();
     private readonly ProgressBar progress = new ProgressBar();
+    private readonly Button secondaryAction = new Button();
     private readonly Button action = new Button();
     private readonly Button cancel = new Button();
     private readonly CancellationTokenSource cancellation = new CancellationTokenSource();
     private readonly UpdateEngine engine;
     private bool finished, installing, handedOff;
     private string actionKind;
-    [STAThread] private static void Main() {
+
+    [STAThread]
+    private static void Main() {
       Application.EnableVisualStyles();
       Application.SetCompatibleTextRenderingDefault(false);
       string work = AppDomain.CurrentDomain.BaseDirectory;
       UpdateRequest request = null;
       try {
-        request = new JavaScriptSerializer().Deserialize<UpdateRequest>(File.ReadAllText(Path.Combine(work, "request.json")));
+        request = new JavaScriptSerializer().Deserialize<UpdateRequest>(File.ReadAllText(Path.Combine(work, "request.json"), Encoding.UTF8));
         var engine = new UpdateEngine(work, request);
         engine.ValidateRequest();
-        string name = "Local\\ComfdexUpdate-" + UpdateEngine.Hash(System.Text.Encoding.UTF8.GetBytes(request.target.ToLowerInvariant())).Substring(0, 32);
+        string lockKey = (engine.PluginTarget ?? "") + "|" + (engine.DesktopTarget ?? "");
+        string name = "Local\\ComfdexUpdate-" + UpdateEngine.Hash(Encoding.UTF8.GetBytes(lockKey.ToLowerInvariant())).Substring(0, 32);
         using (var mutex = new Mutex(false, name)) {
           bool owns;
           try { owns = mutex.WaitOne(5000); } catch (AbandonedMutexException) { owns = true; }
@@ -39,44 +43,73 @@ namespace ComfdexUpdate {
         try {
           if (request != null && File.Exists(Path.Combine(work, "request.json"))) {
             UpdateEngine.VersionOf(request.version);
-            File.WriteAllText(Path.Combine(work, "status.json"), new JavaScriptSerializer().Serialize(new UpdateStatus { phase = "failed", version = request.version, message = "更新未完成：" + error.Message, percent = 0 }));
+            File.WriteAllText(
+              Path.Combine(work, "status.json"),
+              new JavaScriptSerializer().Serialize(new UpdateStatus {
+                phase = "failed",
+                version = request.version,
+                message = "更新未完成：" + error.Message,
+                percent = 0,
+              }),
+              new UTF8Encoding(false));
           }
         } catch { }
         MessageBox.Show(error.Message, "Comfdex 更新未完成", MessageBoxButtons.OK, MessageBoxIcon.Warning);
       }
     }
+
     private UpdaterWindow(UpdateEngine value, Mutex updateMutex) {
       engine = value;
       Text = "Comfdex 自动更新";
-      ClientSize = new Size(480, 230);
+      ClientSize = new Size(500, 236);
       FormBorderStyle = FormBorderStyle.FixedDialog;
       MaximizeBox = false;
       StartPosition = FormStartPosition.CenterScreen;
       Font = new Font("Microsoft YaHei UI", 9);
       heading.Text = "更新至 Comfdex " + engine.Request.version;
       heading.Font = new Font(Font.FontFamily, 13, FontStyle.Bold);
-      heading.SetBounds(24, 20, 435, 30);
-      message.SetBounds(24, 64, 430, 65);
+      heading.SetBounds(24, 20, 452, 30);
+      message.SetBounds(24, 62, 452, 70);
       message.Text = "正在准备自动更新…";
-      progress.SetBounds(24, 140, 430, 16);
-      action.SetBounds(220, 181, 130, 30);
+      progress.SetBounds(24, 144, 452, 16);
+      secondaryAction.SetBounds(94, 184, 130, 30);
+      secondaryAction.Visible = false;
+      action.SetBounds(234, 184, 138, 30);
       action.Visible = false;
       cancel.Text = "取消更新";
-      cancel.SetBounds(360, 181, 94, 30);
+      cancel.SetBounds(382, 184, 94, 30);
       cancel.Click += delegate { if (finished) Close(); else cancellation.Cancel(); };
+      secondaryAction.Click += delegate {
+        try {
+          Process.Start(new ProcessStartInfo(engine.RestartPhotoshopPath) { UseShellExecute = true });
+        } catch {
+          message.Text = "更新已完成，请从平时的入口打开 Photoshop。";
+        }
+      };
       action.Click += delegate {
         if (actionKind == "elevate") {
           try {
             Process.Start(new ProcessStartInfo(Application.ExecutablePath) { UseShellExecute = true, Verb = "runas", WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory });
-            // Release the target lock before the elevated process initializes.
             handedOff = true; finished = true; Close();
           } catch { message.Text = "管理员授权未完成，可重试或取消。"; }
-        } else if (actionKind == "restart") {
-          try { Process.Start(new ProcessStartInfo(engine.RestartPath) { UseShellExecute = true }); Close(); }
+        } else if (actionKind == "restart-desktop") {
+          try {
+            var info = new ProcessStartInfo(engine.RestartDesktopPath) {
+              UseShellExecute = true,
+              WorkingDirectory = Path.GetDirectoryName(engine.RestartDesktopPath),
+              Arguments = engine.RestartDesktopArguments ?? "",
+            };
+            Process.Start(info);
+            Close();
+          } catch {
+            message.Text = "更新已完成，请使用桌面版快捷方式重新打开 Comfdex。";
+          }
+        } else if (actionKind == "restart-photoshop") {
+          try { Process.Start(new ProcessStartInfo(engine.RestartPhotoshopPath) { UseShellExecute = true }); Close(); }
           catch { message.Text = "更新已完成，请从平时的入口打开 Photoshop。"; }
         }
       };
-      Controls.AddRange(new Control[] { heading, message, progress, action, cancel });
+      Controls.AddRange(new Control[] { heading, message, progress, secondaryAction, action, cancel });
       engine.OnStatus = delegate(UpdateStatus status) {
         if (!IsDisposed) BeginInvoke((Action)delegate {
           installing = status.phase == "installing";
@@ -87,24 +120,38 @@ namespace ComfdexUpdate {
       };
       FormClosing += delegate(object sender, FormClosingEventArgs args) {
         if (installing) { args.Cancel = true; return; }
-        if (finished && actionKind == "elevate" && !handedOff) engine.Report("cancelled", "管理员授权已取消，原插件未改动。", 0);
+        if (finished && actionKind == "elevate" && !handedOff) engine.Report("cancelled", "管理员授权已取消，原有安装未改动。", 0);
         if (!finished) { cancellation.Cancel(); args.Cancel = true; }
       };
       Shown += async delegate { await RunUpdate(); };
     }
+
     private async Task RunUpdate() {
       try {
         await Task.Run(() => engine.Run(cancellation.Token));
         finished = true;
-        if (!String.IsNullOrEmpty(engine.RestartPath) && File.Exists(engine.RestartPath)) { actionKind = "restart"; action.Text = "打开 Photoshop"; action.Visible = true; }
+        bool hasDesktop = !String.IsNullOrEmpty(engine.RestartDesktopPath) && File.Exists(engine.RestartDesktopPath);
+        bool hasPs = !String.IsNullOrEmpty(engine.RestartPhotoshopPath) && File.Exists(engine.RestartPhotoshopPath);
+        if (hasDesktop) {
+          actionKind = "restart-desktop";
+          action.Text = "打开桌面版";
+          action.Visible = true;
+          if (hasPs) {
+            secondaryAction.Text = "打开 Photoshop";
+            secondaryAction.Visible = true;
+          }
+        } else if (hasPs) {
+          actionKind = "restart-photoshop";
+          action.Text = "打开 Photoshop";
+          action.Visible = true;
+        }
       } catch (NeedElevationException error) {
         message.Text = error.Message;
         engine.Report("waiting", error.Message, 0);
         actionKind = "elevate"; action.Text = "授权安装"; action.Visible = true;
-        // No files have been changed. The user can approve the normal Windows UAC prompt.
         finished = true;
       } catch (OperationCanceledException) {
-        engine.Report("cancelled", "更新已取消，原插件未改动。", 0);
+        engine.Report("cancelled", "更新已取消，原有安装未改动。", 0);
         finished = true;
       } catch (Exception error) {
         engine.Report("failed", "更新未完成：" + error.Message, 0);

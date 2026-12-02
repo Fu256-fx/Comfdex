@@ -38,6 +38,7 @@ export function compileUpdater(output, sources, main, kind = "exe") {
       "/nologo",
       "/optimize+",
       "/platform:anycpu",
+      "/codepage:65001",
       `/target:${kind}`,
       `/main:${main}`,
       `/out:${output}`,

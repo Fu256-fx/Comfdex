@@ -36,6 +36,20 @@ async function tab(label, heading) {
 try {
   await page.goto(origin);
   await page.getByRole("heading", { name: "基础编辑", exact: true }).waitFor();
+  assert.equal(await page.getByRole("button", { name: "始终置顶" }).count(), 0);
+  const themes = page.getByRole("button", { name: "界面主题", exact: true });
+  await themes.click();
+  await page.getByRole("button", { name: "切换至 Claude 暖炭 主题", exact: true }).click();
+  const logo = page.getByRole("button", { name: "Comfdex 标志", exact: true });
+  for (let click = 0; click < 3; click++) await logo.click();
+  await page.getByText("You are absolutely right!", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "关闭提示", exact: true }).click();
+  await themes.click();
+  await page.getByRole("button", { name: "切换至 PS 蓝 主题", exact: true }).click();
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  assert.equal(await page.getByLabel("API 地址", { exact: true }).inputValue(), "https://api.deepseek.com/v1");
+  await page.getByRole("button", { name: "关闭设置", exact: true }).click();
+  checks.push("The logo shows the corrected Easter egg and the default DeepSeek profile uses /v1");
   assert.deepEqual(await page.getByRole("tab").allTextContents(), [
     "基础编辑",
     "自定义工作流",
@@ -339,9 +353,20 @@ try {
       }],
     };
     window.simulatedJob = null;
+    window.simulatedReferenceCaptures = 0;
+    window.simulatedCloudWrites = 0;
     window.uxpHost = {
       postMessage({ id, channel, op, payload }) {
         if (op === "comfy.open") window.simulatedComfyUrl = payload.url;
+        if (op === "reference.capture") window.simulatedReferenceCaptures++;
+        if (op === "cloud.start") {
+          window.simulatedCloudSource = payload;
+          window.simulatedJob = {
+            id: "test-cloud", toolId: "cloud", status: "completed",
+            hasImage: true, hasPhotoshopSource: true,
+          };
+        }
+        if (op === "cloud.writeSelection") window.simulatedCloudWrites++;
         if (op === "job.interrupt" || op === "job.retry") {
           if (payload.id !== window.simulatedJob?.id) throw new Error("Unexpected job ID");
           window.simulatedJob = {
@@ -356,6 +381,10 @@ try {
           "comfy.ping": { ok: true },
           "comfy.nodes": { nodeCount: 1, nodes: {} },
           "comfy.workflows": [{ path: "Qwen一键抠图.json", size: 104, modified: 1 }],
+          "state.load": {
+            schemaVersion: 1, config: { comfyUrl: "http://localhost:8188", localOnly: false },
+          },
+          "api.key.status": { configured: true },
           "reference.capture": reference,
           "reference.pick": [reference],
           "chat.image": { dataUrl: previewDataUrl },
@@ -363,6 +392,9 @@ try {
           "job.get": window.simulatedJob,
           "job.interrupt": window.simulatedJob,
           "job.retry": window.simulatedJob,
+          "cloud.start": { ...window.simulatedJob, sourceImage: reference },
+          "cloud.preview": { dataUrl: previewDataUrl },
+          "cloud.writeSelection": { naturalColor: { status: "applied" } },
         };
         queueMicrotask(() => window.dispatchEvent(new MessageEvent("message", {
           data: { id, channel, direction: "response", ok: true, result: results[op] ?? null },
@@ -388,7 +420,7 @@ try {
   await native.getByRole("button", { name: "上传参考图" }).click();
   await native.locator(".cloud-reference-card").waitFor();
   await native.getByLabel("云端提示词").fill("测试云端草稿");
-  await native.getByLabel("使用 PS 当前选区").uncheck();
+  await native.getByLabel("从 Photoshop 取图").uncheck();
   const aspect = native.getByLabel("云端画面比例");
   const chosenAspect = await aspect.locator("option:not([value='auto'])").first().getAttribute("value");
   assert.ok(chosenAspect);
@@ -397,9 +429,18 @@ try {
   await native.getByRole("tab", { name: /云端生图/ }).click();
   assert.equal(await native.locator(".cloud-reference-card").count(), 1);
   assert.equal(await native.getByLabel("云端提示词").inputValue(), "测试云端草稿");
-  assert.equal(await native.getByLabel("使用 PS 当前选区").isChecked(), false);
+  assert.equal(await native.getByLabel("从 Photoshop 取图").isChecked(), false);
   assert.equal(await aspect.inputValue(), chosenAspect);
   checks.push("Cloud references, ratio, selection mode and prompt survive a real tab switch");
+  await native.getByLabel("从 Photoshop 取图").check();
+  await native.getByRole("button", { name: "生成图片", exact: true }).click();
+  assert.equal(await native.evaluate(() => window.simulatedReferenceCaptures), 0);
+  assert.equal(await native.evaluate(() => window.simulatedCloudSource.useSelection), true);
+  await native.getByRole("button", { name: "回贴到 PS 新图层", exact: true }).click();
+  await native.getByText("已回贴到新图层。已完成自然校色。", { exact: true }).waitFor();
+  assert.equal(await native.evaluate(() => window.simulatedCloudWrites), 1);
+  assert.equal(await native.getByRole("button", { name: "已回贴到新图层", exact: true }).isDisabled(), true);
+  checks.push("Generating captures Photoshop once through the job request and exposes a single writeback with color status");
   await native.evaluate(() => {
     window.simulatedJob = { id: "test-job", status: "running", progress: 50, message: "本地工作流正在采样。".repeat(10) };
   });

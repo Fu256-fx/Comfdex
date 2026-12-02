@@ -64,6 +64,8 @@ export async function readInput(
     !["selection", "layer-mask", "layer-alpha", "none"].includes(options?.mask)
   )
     throw new AppError("PS_INPUT", "请选择有效的图片来源、图像范围和遮罩。");
+  if (photoshop.external)
+    return photoshop.external.capture(sessionId, options, requireSelection, preserve16Bit);
   const capture = async (): Promise<PixelCapture> => {
     if (!photoshop.app.documents.length)
       throw new AppError("PS_DOCUMENT", "请先打开 Photoshop 文档。");

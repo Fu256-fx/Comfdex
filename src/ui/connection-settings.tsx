@@ -222,13 +222,16 @@ function ServiceSettings({
   const importInput = useRef<HTMLInputElement>(null);
   const native = isPhotoshopHost();
   const region = miniMaxRegion(draft.baseUrl);
+  const sameEndpoint = (address: string) =>
+    address === draft.baseUrl ||
+    (saved?.protocol === "openai-compatible" &&
+      draft.protocol === "openai-compatible" &&
+      ((!!miniMaxRegion(address) && !!region) ||
+        (isDeepSeekEndpoint(address) && isDeepSeekEndpoint(draft.baseUrl))));
   const sameCredential =
     credential?.id === draft.id &&
     credential.hasKey &&
-    (credential.baseUrl === draft.baseUrl ||
-      (!!miniMaxRegion(credential.baseUrl) &&
-        !!region &&
-        draft.protocol === "openai-compatible"));
+    sameEndpoint(credential.baseUrl);
   const provider =
     draft.protocol === "openai-compatible" && isDeepSeekEndpoint(draft.baseUrl)
       ? "deepseek"
@@ -359,13 +362,7 @@ function ServiceSettings({
         "api.key.status",
         { id: saved.id },
       );
-      availableKey =
-        status.configured &&
-        (saved.baseUrl === draft.baseUrl ||
-          (saved.protocol === "openai-compatible" &&
-            draft.protocol === "openai-compatible" &&
-            !!miniMaxRegion(saved.baseUrl) &&
-            !!region));
+      availableKey = status.configured && sameEndpoint(saved.baseUrl);
       setCredential({
         id: saved.id,
         baseUrl: saved.baseUrl,

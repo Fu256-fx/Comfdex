@@ -298,7 +298,7 @@ function App() {
     logoClicks.current = { count, time: now };
     if (count === 3) {
       logoClicks.current.count = 0;
-      setNotice("your are absolutely right！");
+      setNotice("You are absolutely right!");
     }
   }
   function navigate(next: SectionId, nextTool: Tool | null = null) {

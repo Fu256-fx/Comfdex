@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   checkForUpdate,
+  hasAutoUpdatePackage,
   isNewerVersion,
   parseUpdateRelease,
   PLUGIN_VERSION,
@@ -25,6 +26,18 @@ const release = (tag = `v${nextVersion}`) => ({
       state: "uploaded",
       size: 1234,
       browser_download_url: `https://github.com/${UPDATE_REPOSITORY}/releases/download/${tag}/Comfdex-${tag.slice(1)}-PLUGINS.zip`,
+    },
+    {
+      name: `Comfdex-${tag.slice(1)}-Windows-Update.zip`,
+      state: "uploaded",
+      size: 567890,
+      browser_download_url: `https://github.com/${UPDATE_REPOSITORY}/releases/download/${tag}/Comfdex-${tag.slice(1)}-Windows-Update.zip`,
+    },
+    {
+      name: `Comfdex-Desktop-${tag.slice(1)}-Windows-x64.exe`,
+      state: "uploaded",
+      size: 456789,
+      browser_download_url: `https://github.com/${UPDATE_REPOSITORY}/releases/download/${tag}/Comfdex-Desktop-${tag.slice(1)}-Windows-x64.exe`,
     },
   ],
 });
@@ -50,6 +63,10 @@ test("updates accept only matching installation assets from the official release
   assert.equal(result.updateAvailable, true);
   assert.equal(result.currentVersion, PLUGIN_VERSION);
   assert.equal(result.assetName, `Comfdex-${nextVersion}-PLUGINS.zip`);
+  assert.equal(result.bundleAssetName, `Comfdex-${nextVersion}-Windows-Update.zip`);
+  assert.equal(result.desktopInstallerName, `Comfdex-Desktop-${nextVersion}-Windows-x64.exe`);
+  assert.equal(hasAutoUpdatePackage(result, false), true);
+  assert.equal(hasAutoUpdatePackage(result, true), true);
   for (const url of [
     "javascript:alert(1)",
     "https://evil.invalid/plugin.zip",
@@ -57,10 +74,20 @@ test("updates accept only matching installation assets from the official release
   ]) {
     const data = release();
     data.assets[0].browser_download_url = url;
-    assert.equal(parseUpdateRelease(data).downloadUrl, null);
+    data.assets[1].browser_download_url = url;
+    const parsed = parseUpdateRelease(data);
+    assert.equal(parsed.downloadUrl, null);
+    assert.equal(parsed.bundleDownloadUrl, null);
+    assert.equal(hasAutoUpdatePackage(parsed, true), false);
+    assert.equal(hasAutoUpdatePackage(parsed, false), false);
   }
+  const pluginOnly = { ...release(), assets: [release().assets[0]] };
+  const parsedPluginOnly = parseUpdateRelease(pluginOnly);
+  assert.equal(hasAutoUpdatePackage(parsedPluginOnly, false), true);
+  assert.equal(hasAutoUpdatePackage(parsedPluginOnly, true), false);
   const noAsset = { ...release(), assets: [] };
   assert.equal(parseUpdateRelease(noAsset).downloadUrl, null);
+  assert.equal(parseUpdateRelease(noAsset).bundleDownloadUrl, null);
   assert.equal(
     parseUpdateRelease(noAsset).releaseUrl,
     `https://github.com/${UPDATE_REPOSITORY}/releases/tag/v${nextVersion}`,

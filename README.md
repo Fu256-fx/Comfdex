@@ -2,11 +2,17 @@
 
 面向 Photoshop 的 UXP 插件，将本地 ComfyUI 工作流、提示词对话和云端图像服务放在同一个面板中。
 
+Windows 用户也可以使用独立桌面版。桌面版通过 Photoshop COM 取图和回贴，云端生图也支持本地图片和文件保存。[桌面版使用及构建](desktop/README.md)
+
 ## 下载与更新
 
-在 [Releases](https://github.com/Fu256-fx/Comfdex/releases/latest) 下载 `Comfdex-版本号-PLUGINS.zip`。
+在 [Releases](https://github.com/Fu256-fx/Comfdex/releases/latest) 下载：
 
-0.0.29 及以上版本支持 Windows 自动更新：打开「设置 → 更新」，检查后点击「自动更新」。更新程序自动下载 GitHub 正式安装包、校验 SHA256，等待你保存工作并退出 Photoshop，再备份旧版并自动安装。完成后可在更新窗口重新打开 Photoshop。无需安装 Git、手动解压或复制文件。
+- **新用户推荐（Windows 开箱即用）**：`Comfdex-版本号-Windows-AllInOne.exe` — 一键同时安装 Comfdex 桌面版和 Photoshop 插件，内置简明新手说明书。
+- **单独安装包**：Photoshop 插件 `Comfdex-版本号-PLUGINS.zip`、Windows 桌面版 `Comfdex-Desktop-版本号-Windows-x64.exe`。
+- **双端联合更新包**：`Comfdex-版本号-Windows-Update.zip`（由内置更新器自动下载与校验）。
+
+1.0.11 及以上版本支持 Windows **双端联合自动更新**：无论在 Photoshop 插件还是桌面端打开「设置 → 更新」，检查后点击「自动更新」，更新程序会自动下载同一 GitHub 正式联合更新包、校验 SHA-256，等待你保存工作并退出 Photoshop 与桌面版，再备份旧版并一次性同步更新两个端（保留配置、加密凭据与快捷方式参数，失败自动回退）。无需安装 Git、手动解压或复制文件。
 
 首次安装或从 0.0.28 及更早版本升级时，下载安装包并按包内说明安装一次。通过 UXP Developer Tool 加载的用户，使用新版 `Comfdex/manifest.json`，避免同时加载多个副本。后续由更新程序完成替换，插件配置与 Key 保存在独立数据目录。
 

@@ -10,6 +10,8 @@ import {
 } from "../core/image-reference";
 import type { ImageCache } from "./image-cache";
 import type { ReferenceImage } from "../types";
+import type { CloudSource } from "../core/cloud-source";
+import { referenceFromPixels } from "../core/natural-color";
 
 export class ReferenceImages {
   constructor(
@@ -37,10 +39,26 @@ export class ReferenceImages {
     };
   }
   async capture(photoshop: any, sessionId: string): Promise<ReferenceImage> {
+    return (await this.captureSource(photoshop, sessionId, false)).image;
+  }
+  async captureSource(
+    photoshop: any,
+    sessionId: string,
+    remember = true,
+  ): Promise<{
+    image: ReferenceImage;
+    source?: CloudSource;
+  }> {
     const captured = await readInput(photoshop, sessionId, {
       ...defaultImageInput(),
-      mask: "none",
+      mask: remember ? "selection" : "none",
     });
+    return this.storeCapture(captured, remember);
+  }
+  async storeCapture(
+    captured: import("./images").PixelCapture,
+    remember: boolean,
+  ): Promise<{ image: ReferenceImage; source?: CloudSource }> {
     const preview = thumbnail(
       captured.image,
       captured.region.width,
@@ -57,11 +75,27 @@ export class ReferenceImages {
       preview,
     );
     return {
-      ...image,
-      previewDataUrl: preview,
-      width: captured.region.width,
-      height: captured.region.height,
-      noSelection: !captured.document.selection,
+      image: {
+        ...image,
+        width: captured.region.width,
+        height: captured.region.height,
+        noSelection: !captured.document.selection,
+      },
+      source: remember
+        ? {
+            document: captured.document,
+            bounds: captured.region,
+            mask: captured.document.selection ? captured.mask : undefined,
+            colorReference: referenceFromPixels(
+              {
+                width: captured.region.width,
+                height: captured.region.height,
+                pixels: captured.image,
+              },
+              captured.document.selection ? captured.mask : undefined,
+            ),
+          }
+        : undefined,
     };
   }
   async pick(): Promise<ReferenceImage[]> {

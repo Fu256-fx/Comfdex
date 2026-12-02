@@ -1,6 +1,7 @@
 import type { ApiService } from "./api-center";
 
-export const DEEPSEEK_BASE_URL = "https://api.deepseek.com";
+export const DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1";
+export const LEGACY_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 
 export function isDeepSeekEndpoint(value: string): boolean {
   try {

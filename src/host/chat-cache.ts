@@ -1,8 +1,8 @@
 import { AppError } from "../core/errors";
 import { createUuid } from "../core/id";
 import { decodeBase64, encodeBase64 } from "../core/base64";
-import { encodePng, to8BitPixels } from "../core/image-input";
-import { decodePng } from "../core/image-result";
+import { defaultImageInput, encodePng, to8BitPixels } from "../core/image-input";
+import { decodePng, prepareResult } from "../core/image-result";
 import {
   CHAT_CACHE_FILE,
   CHAT_IMAGE_SIDE,
@@ -11,7 +11,8 @@ import {
   validateChatCache,
 } from "../core/prompt-chat";
 import type { ChatCacheData, ChatImage } from "../core/prompt-chat";
-import { inspectDocument } from "./images";
+import { inspectDocument, readInput } from "./images";
+import type { DocumentRef } from "../types";
 import type { ImageCache } from "./image-cache";
 
 export class ChatCache {
@@ -106,6 +107,21 @@ export class ChatCache {
     sessionId: string,
   ): Promise<{ image: ChatImage; dataUrl: string; noSelection: boolean }> {
     return this.exclusive(async () => {
+      if (photoshop.external) {
+        const { image, document, region } = await readInput(
+          photoshop, sessionId, { ...defaultImageInput(), mask: "none" },
+        );
+        const scale = Math.min(1, CHAT_IMAGE_SIDE / Math.max(region.width, region.height));
+        const size = {
+          x: 0, y: 0,
+          width: Math.max(1, Math.round(region.width * scale)),
+          height: Math.max(1, Math.round(region.height * scale)),
+        };
+        const pixels = scale === 1 ? image : prepareResult({
+          width: region.width, height: region.height, pixels: image,
+        }, size, size).pixels;
+        return this.saveCapture(document, pixels, size.width, size.height);
+      }
       let failure: unknown;
       try {
         return await photoshop.core.executeAsModal(
@@ -157,24 +173,7 @@ export class ChatCache {
                   rgba[i * 4 + 3] =
                     pixels.components === 4 ? data[i * 4 + 3] : 255;
                 }
-                const bytes = encodePng(rgba, pixels.width, pixels.height, 4);
-                const name = `comfdex-chat-${createUuid()}.png`;
-                await this.cache.write(bytes, name);
-                const image = {
-                  name,
-                  label:
-                    `${snapshot.name} · ${snapshot.selection ? "选区" : "整幅画布"}`.slice(
-                      0,
-                      160,
-                    ),
-                  width: pixels.width,
-                  height: pixels.height,
-                };
-                return {
-                  image,
-                  dataUrl: `data:image/png;base64,${encodeBase64(bytes)}`,
-                  noSelection: !snapshot.selection,
-                };
+                return await this.saveCapture(snapshot, rgba, pixels.width, pixels.height);
               } finally {
                 pixels?.dispose();
               }
@@ -189,6 +188,19 @@ export class ChatCache {
         throw failure ?? error;
       }
     });
+  }
+  private async saveCapture(document: DocumentRef, pixels: Uint8Array, width: number, height: number) {
+    const bytes = encodePng(pixels, width, height, 4);
+    const name = `comfdex-chat-${createUuid()}.png`;
+    await this.cache.write(bytes, name);
+    return {
+      image: {
+        name, width, height,
+        label: `${document.name} · ${document.selection ? "选区" : "整幅画布"}`.slice(0, 160),
+      },
+      dataUrl: `data:image/png;base64,${encodeBase64(bytes)}`,
+      noSelection: !document.selection,
+    };
   }
   importImage(value: {
     cacheId?: unknown;

@@ -17,7 +17,7 @@ import { captureInput, inspectDocument } from "./images";
 import { SdpppPhotoshop } from "./sdppp";
 import { BasicJobs } from "./basic-jobs";
 import { ImageCache } from "./image-cache";
-import { CloudJobs } from "./cloud-jobs";
+import { CloudJobs, type CloudStartResult } from "./cloud-jobs";
 import { ChatCache } from "./chat-cache";
 import { ReferenceImages } from "./reference-images";
 import { prepareRelightPreview } from "./relight-preview";
@@ -26,7 +26,8 @@ import { encodeBase64 } from "../core/base64";
 import { configureApi } from "./api-config";
 import {
   decodeStoredCredential,
-  readStoredCredential,
+  readServiceCredential,
+  removeServiceCredential,
 } from "../services/credentials";
 import { parseApiServiceImport } from "../core/api-import";
 import { miniMaxBaseUrl, miniMaxRegion } from "../services/minimax";
@@ -34,10 +35,9 @@ import { readSkillFiles } from "../core/skill-import";
 import { checkForUpdate, PLUGIN_VERSION, repositoryUrl } from "../core/updates";
 import type { UpdateRelease } from "../core/updates";
 import { AutoUpdater } from "./auto-update";
-declare function require(name: string): any;
-const { entrypoints, storage, shell } = require("uxp");
-const photoshop = require("photoshop");
-const autoUpdater = new AutoUpdater(storage, shell);
+import { platform } from "./platform";
+const { entrypoints, storage, shell, photoshop } = platform;
+const autoUpdater = new AutoUpdater(storage, shell, platform.updater);
 const sdppp = new SdpppPhotoshop(
   photoshop,
   async () => ({
@@ -91,8 +91,9 @@ function chatRequestStop() {
 const chatRequests = new Map<string, ReturnType<typeof chatRequestStop>>();
 let cacheChanging = false;
 const jobs = new BasicJobs(photoshop, sessionId, imageCache, colorWriteOptions);
-const cloudJobs = new CloudJobs(photoshop, imageCache, apiAdapter);
+const cloudJobs = new CloudJobs(photoshop, imageCache, apiAdapter, platform.cloudOutput?.(sessionId));
 let currentEngine: "local" | "cloud" = "local";
+let cloudSubmission: { id: string; work: Promise<CloudStartResult> } | undefined;
 const filename = "comfdex-state-v1.json";
 let view: any;
 let writeChain = Promise.resolve();
@@ -196,6 +197,7 @@ const allowed = new Set([
   "cloud.start",
   "cloud.preview",
   "cloud.open",
+  "cloud.save",
   "cloud.writeSelection",
   "cloud.restore",
   "cloud.end",
@@ -286,15 +288,7 @@ async function saveState(payload: unknown): Promise<void> {
           )
         )
           continue;
-        const staleKey = credentialStorageKey(old.id, old.baseUrl);
-        let exists = false;
-        try {
-          await storage.secureStorage.getItem(staleKey);
-          exists = true;
-        } catch {
-          /* Missing cache entries need no cleanup. */
-        }
-        if (exists) await storage.secureStorage.removeItem(staleKey);
+        await removeServiceCredential(storage.secureStorage, old);
       }
     }
     const file = await folder.createFile(filename, { overwrite: true });
@@ -316,10 +310,7 @@ async function apiAdapter(id: string): Promise<ApiDiscoveryAdapter> {
     throw new AppError("LOCAL_ONLY", "仅本地模式已开启，云端 API 请求被禁用。");
   const service = state.apiServices.find((item) => item.id === id);
   if (!service) throw new AppError("API_CONFIG", "请先保存 API 服务配置。");
-  const key = await readStoredCredential(
-    storage.secureStorage,
-    credentialStorageKey(service.id, service.baseUrl),
-  );
+  const key = await readServiceCredential(storage.secureStorage, service);
   if (!key)
     throw new AppError(
       "API_CREDENTIAL",
@@ -337,8 +328,11 @@ function active(job: ReturnType<typeof jobs.get>): boolean {
 async function dispatch(op: string, payload: any, progress: (update: ChatProgress) => void, signal?: ChatStopSignal): Promise<unknown> {
   switch (op) {
     case "sdppp.inspect":
+      if (platform.inspect) return { suites: [], capabilities: [] };
       return sdppp.inspect();
     case "sdppp.call": {
+      if (platform.inspect)
+        throw new AppError("SDPPP_PLATFORM", "此工作流的 SDPPP 回调需要 Photoshop 插件版。");
       if (
         ["sendImages", "sendText", "runPhotoshopActionOnLayer"].includes(
           payload?.action,
@@ -355,7 +349,7 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
       return { ok: true };
     case "hello":
     case "ps.inspect":
-      return inspect();
+      return platform.inspect ? platform.inspect(sessionId) : inspect();
     case "ps.capture": {
       if (cacheChanging)
         throw new AppError(
@@ -488,7 +482,7 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
     case "job.start":
       if (cacheChanging)
         throw new AppError("CACHE_BUSY", "正在清理或更换缓存，请稍后运行。");
-      if (active(cloudJobs.get()))
+      if (cloudSubmission || active(cloudJobs.get()))
         throw new AppError("TASK_BUSY", "请先处理当前云端任务。");
       currentEngine = "local";
       return jobs.start(payload);
@@ -503,28 +497,46 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
         ? cloudJobs.end(payload?.id)
         : jobs.interrupt(payload?.id);
     case "cloud.start": {
+      const id = payload?.requestId;
+      if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(id))
+        throw new AppError("CLOUD_INPUT", "请求标识无效，请重新提交。");
+      const accepted = cloudJobs.accepted(id);
+      if (accepted) return accepted;
+      if (cloudSubmission?.id === id) return cloudSubmission.work;
       if (cacheChanging)
         throw new AppError("CACHE_BUSY", "正在清理或更换缓存，请稍后运行。");
-      if (active(jobs.get()))
-        throw new AppError("TASK_BUSY", "请先处理当前本地任务。");
-      (await apiAdapter(payload?.serviceId)).validateImage(payload);
+      if (cloudSubmission || active(jobs.get()) || active(cloudJobs.get()))
+        throw new AppError("TASK_BUSY", "请先处理当前任务。");
       chatActive++;
-      try {
+      const work = (async () => {
+        (await apiAdapter(payload?.serviceId)).validateImage(payload);
         const names = payload?.referenceImages ?? [];
-        if (!Array.isArray(names) || names.length > 6)
+        if (!Array.isArray(names) || names.length > (payload?.useSelection !== false ? 5 : 6))
           throw new AppError("REFERENCE_COUNT", "本次最多使用 6 张输入图片。");
-        const source =
-          payload?.sourceImage ??
-          (payload?.useSelection !== false
-            ? (await referenceImages.capture(photoshop, sessionId)).name
-            : undefined);
+        const captured = payload?.useSelection !== false
+          ? await referenceImages.captureSource(photoshop, sessionId)
+          : undefined;
         const images = await referenceImages.load([
-          ...(source ? [source] : []),
+          ...(captured ? [captured.image.name] : []),
           ...names,
         ]);
+        const started = cloudJobs.start({
+          requestId: id,
+          serviceId: payload.serviceId,
+          modelId: payload.modelId,
+          prompt: payload.prompt,
+          aspectRatio: payload.aspectRatio,
+          imageSize: payload.imageSize,
+          images,
+        }, captured?.source ?? null, captured?.image);
         currentEngine = "cloud";
-        return cloudJobs.start({ ...payload, images });
+        return started;
+      })();
+      cloudSubmission = { id, work };
+      try {
+        return await work;
       } finally {
+        cloudSubmission = undefined;
         chatActive--;
       }
     }
@@ -545,6 +557,12 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
     }
     case "cloud.open":
       return cloudJobs.open(payload?.id);
+    case "cloud.save":
+      if (platform.saveImage) {
+        const { bytes, mime } = cloudJobs.image(payload?.id);
+        return platform.saveImage(bytes, mime);
+      }
+      throw new AppError("OPERATION_INVALID", "请在 Photoshop 中打开并保存图片。");
     case "cloud.writeSelection": {
       if (cacheChanging || active(jobs.get()) || active(cloudJobs.get()))
         throw new AppError(
@@ -784,17 +802,9 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
         (item) => item.id === payload?.id,
       );
       if (!service) throw new AppError("API_CONFIG", "请先保存服务配置。");
-      const key = credentialStorageKey(service.id, service.baseUrl);
-      try {
-        return {
-          configured: !!(await readStoredCredential(
-            storage.secureStorage,
-            key,
-          )),
-        };
-      } catch {
-        return { configured: false };
-      }
+      return {
+        configured: !!(await readServiceCredential(storage.secureStorage, service)),
+      };
     }
     case "api.key.set": {
       const service = (await loadState()).apiServices.find(
@@ -826,9 +836,7 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
         (item) => item.id === payload?.id,
       );
       if (!service) throw new AppError("API_CONFIG", "请先保存服务配置。");
-      await storage.secureStorage.removeItem(
-        credentialStorageKey(service.id, service.baseUrl),
-      );
+      await removeServiceCredential(storage.secureStorage, service);
       return { removed: true };
     }
     case "api.models":
@@ -972,13 +980,19 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
       return autoUpdater.status();
     case "update.open": {
       const target = payload?.target;
+      const isDesktop = platform.updater?.initiator === "desktop";
+      const downloadCandidate = isDesktop
+        ? (lastUpdate?.bundleDownloadUrl ??
+          lastUpdate?.desktopInstallerUrl ??
+          lastUpdate?.downloadUrl)
+        : (lastUpdate?.downloadUrl ?? lastUpdate?.bundleDownloadUrl);
       const url =
         target === "repository"
           ? repositoryUrl()
           : target === "release"
             ? lastUpdate?.releaseUrl
             : target === "download" && lastUpdate?.updateAvailable
-              ? lastUpdate.downloadUrl
+              ? downloadCandidate
               : undefined;
       if (!url)
         throw new AppError(
@@ -1061,6 +1075,19 @@ async function onMessage(event: any): Promise<void> {
     }
     return;
   }
+  const sender = view;
+  return handleHostMessage(message, (data) => {
+    if (view === sender) sender?.postMessage(data, "*");
+  });
+}
+
+export async function handleHostMessage(
+  message: any,
+  send: (data: Record<string, unknown>) => void,
+): Promise<void> {
+  if (!message || message.channel !== "comfdex:v1" ||
+    typeof message.id !== "string" || !/^cd-[0-9]+-[0-9]+$/.test(message.id))
+    return;
   if (message.direction === "cancel") {
     chatRequests.get(message.id)?.abort();
     return;
@@ -1078,10 +1105,9 @@ async function onMessage(event: any): Promise<void> {
     direction: "response",
     id: message.id,
   };
-  const sender = view;
   const post = (data: Record<string, unknown>) => {
     try {
-      if (view === sender) sender?.postMessage(data, "*");
+      send(data);
     } catch {
       /* A closed panel cannot receive a response. */
     }
@@ -1126,7 +1152,7 @@ function create(): void {
   });
   view.setAttribute("src", "plugin:/webview/index.html");
 }
-entrypoints.setup({
+entrypoints?.setup({
   panels: {
     "comfdex-panel": {
       create,

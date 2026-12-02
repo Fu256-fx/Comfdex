@@ -2610,7 +2610,8 @@ async function readChatStream(response, google, onProgress, maxChars, signal) {
 }
 
 // ../src/services/deepseek.ts
-var DEEPSEEK_BASE_URL = "https://api.deepseek.com";
+var DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1";
+var LEGACY_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 function isDeepSeekEndpoint(value) {
   try {
     const url = new URL(value);
@@ -2696,6 +2697,10 @@ function normalizeApiUrl(value) {
     );
   return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
 }
+function serviceBaseUrl(service) {
+  const baseUrl = normalizeApiUrl(service.baseUrl);
+  return service.protocol === "openai-compatible" && baseUrl === LEGACY_DEEPSEEK_BASE_URL ? DEEPSEEK_BASE_URL : baseUrl;
+}
 function validateApiService(value) {
   const service = value;
   if (!service || !/^[a-zA-Z0-9-]{1,80}$/.test(service.id) || typeof service.name !== "string" || !service.name.trim() || !["openai-compatible", "google-genai", "grsai"].includes(
@@ -2719,7 +2724,7 @@ function validateApiService(value) {
   return {
     id: service.id,
     name: service.name.trim().slice(0, 80),
-    baseUrl: normalizeApiUrl(service.baseUrl),
+    baseUrl: serviceBaseUrl(service),
     protocol: service.protocol,
     models,
     ...typeof service.preferredModelId === "string" && models.some((model) => model.id === service.preferredModelId) ? { preferredModelId: service.preferredModelId } : {}
@@ -2738,7 +2743,7 @@ var ApiDiscoveryAdapter = class {
     this.fetcher = fetcher;
   }
   get baseUrl() {
-    return normalizeApiUrl(this.service.baseUrl);
+    return serviceBaseUrl(this.service);
   }
   async request(path, init = {}, timeoutMs = 12e3, maxResponseChars = 2 * 1024 * 1024, onProgress, signal) {
     if (signal?.aborted) throw new AppError("CHAT_STOPPED", "\u5DF2\u505C\u6B62\u56DE\u590D\u3002");
@@ -3254,11 +3259,32 @@ function normalizeNaturalColorSettings(value) {
     selectAdjustment: raw.selectAdjustment === true
   };
 }
+function colorSample(image, mask) {
+  const scale = Math.min(1, 360 / Math.max(image.width, image.height));
+  const width = Math.max(1, Math.round(image.width * scale));
+  const height = Math.max(1, Math.round(image.height * scale));
+  const data = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    const sy = Math.floor((y + 0.5) * image.height / height);
+    for (let x = 0; x < width; x++) {
+      const sx = Math.floor((x + 0.5) * image.width / width);
+      const pixel = sy * image.width + sx;
+      const from = pixel * 4;
+      const to = (y * width + x) * 4;
+      const opacity = image.pixels[from + 3] * (mask?.[pixel] ?? 255) / 255;
+      data[to + 3] = Math.round(opacity);
+      if (opacity >= 220) data.set(image.pixels.subarray(from, from + 3), to);
+    }
+  }
+  return { data, width, height, components: 4 };
+}
+function referenceFromPixels(image, mask) {
+  return image.width >= 32 && image.height >= 32 ? { sample: colorSample(image, mask) } : { reason: "\u56DE\u4F20\u533A\u57DF\u5BBD\u9AD8\u5C0F\u4E8E 32 \u50CF\u7D20" };
+}
 function naturalColorMessage(result) {
   if (result?.status === "off") return "\u81EA\u7136\u6821\u8272\u5DF2\u5173\u95ED\u3002";
   if (result?.status === "applied") return "\u5DF2\u5B8C\u6210\u81EA\u7136\u6821\u8272\u3002";
-  if (result?.status === "skipped")
-    return `\u672A\u6821\u8272\uFF1A${result.reason}\u3002`;
+  if (result?.status === "skipped") return `\u672A\u6821\u8272\uFF1A${result.reason}\u3002`;
   return "";
 }
 function naturalColorSummary(results = []) {
@@ -4060,6 +4086,8 @@ function inspectDocument(document2, sessionId2) {
 async function readInput(photoshop2, sessionId2, options, requireSelection = false, preserve16Bit = false) {
   if (!["selection", "document", "layer"].includes(options?.kind) || !["auto", "selection", "document", "layer"].includes(options?.range) || !["selection", "layer-mask", "layer-alpha", "none"].includes(options?.mask))
     throw new AppError("PS_INPUT", "\u8BF7\u9009\u62E9\u6709\u6548\u7684\u56FE\u7247\u6765\u6E90\u3001\u56FE\u50CF\u8303\u56F4\u548C\u906E\u7F69\u3002");
+  if (photoshop2.external)
+    return photoshop2.external.capture(sessionId2, options, requireSelection, preserve16Bit);
   const capture = async () => {
     if (!photoshop2.app.documents.length)
       throw new AppError("PS_DOCUMENT", "\u8BF7\u5148\u6253\u5F00 Photoshop \u6587\u6863\u3002");
@@ -6228,6 +6256,8 @@ function canWriteToDocument(expected, current) {
 
 // ../src/host/write-result.ts
 async function writeResult(photoshop2, sessionId2, source, target, image, name, options = {}) {
+  if (photoshop2.external)
+    return photoshop2.external.writeResult(sessionId2, source, target, image, name, options);
   let failure;
   try {
     return await photoshop2.core.executeAsModal(
@@ -6826,7 +6856,7 @@ var BasicJobs = class {
     const source = this.losslessWorkflow ? node?._meta?.comfdex_source : void 0;
     let captured;
     if (source && !inputNodes.length) {
-      const current = this.photoshop.app.documents.length ? inspectDocument(this.photoshop.app.activeDocument, this.sessionId) : void 0;
+      const current = this.photoshop.external ? (await this.photoshop.external.inspect(this.sessionId)).document : this.photoshop.app.documents.length ? inspectDocument(this.photoshop.app.activeDocument, this.sessionId) : void 0;
       const expected = source.document;
       const area = source.bounds;
       if (!current || current.id !== source.documentId || source.image && source.image !== node?.inputs.image || expected && (expected.id !== current.id || expected.sessionId !== current.sessionId || expected.width !== current.width || expected.height !== current.height || expected.name !== current.name) || !area || ![area.x, area.y, area.width, area.height].every(
@@ -7213,8 +7243,8 @@ var settingsName = "comfdex-image-cache.json";
 var folderName = "Comfdex\u56FE\u7247\u7F13\u5B58";
 var imageName = /^comfdex-[0-9a-f-]{36}(?:-(?:mask|cloud|result(?:-[1-9]\d*)?))?\.(?:png|jpg|webp|gif)$/i;
 var ImageCache = class {
-  constructor(storage2) {
-    this.storage = storage2;
+  constructor(storage3) {
+    this.storage = storage3;
   }
   async folder() {
     const data = await this.storage.localFileSystem.getDataFolder();
@@ -7389,7 +7419,7 @@ async function nativeImage(photoshop2, context, cache, bytes, mime, destination)
     }
   }
 }
-async function writeCloudSelection(photoshop2, sessionId2, cache, bytes, mime, naturalColor = false) {
+async function writeCloudSelection(photoshop2, sessionId2, cache, bytes, mime, naturalColor = false, source) {
   let failure;
   try {
     return await photoshop2.core.executeAsModal(
@@ -7398,103 +7428,124 @@ async function writeCloudSelection(photoshop2, sessionId2, cache, bytes, mime, n
           if (!photoshop2.app.documents.length)
             throw new AppError(
               "PS_DOCUMENT",
-              "\u8BF7\u5148\u6253\u5F00\u8981\u63A5\u6536\u56FE\u7247\u7684 Photoshop \u6587\u6863\u5E76\u5EFA\u7ACB\u9009\u533A\u3002"
+              source ? "\u53D6\u56FE\u65F6\u7684\u539F\u6587\u6863\u5DF2\u5173\u95ED\uFF0C\u751F\u6210\u7ED3\u679C\u4ECD\u53EF\u5728 PS \u4E2D\u6253\u5F00\u3002" : "\u8BF7\u5148\u6253\u5F00\u8981\u63A5\u6536\u56FE\u7247\u7684 Photoshop \u6587\u6863\u3002"
             );
-          const destination = photoshop2.app.activeDocument;
-          const snapshot = inspectDocument(destination, sessionId2);
-          if (!snapshot.selection)
+          const previous = photoshop2.app.activeDocument;
+          const destination = source ? Array.from(photoshop2.app.documents).find(
+            (doc) => doc.id === source.document.id
+          ) : previous;
+          if (!destination || source && (source.document.sessionId !== sessionId2 || source.document.width !== Number(destination.width) || source.document.height !== Number(destination.height)))
+            throw new AppError(
+              "PS_DOCUMENT_CHANGED",
+              "\u53D6\u56FE\u65F6\u7684\u539F\u6587\u6863\u5DF2\u5173\u95ED\u6216\u5C3A\u5BF8\u5DF2\u6539\u53D8\uFF0C\u7ED3\u679C\u4ECD\u53EF\u5728 PS \u4E2D\u6253\u5F00\u3002"
+            );
+          const current = inspectDocument(destination, sessionId2);
+          if (source === void 0 && !current.selection)
             throw new AppError(
               "PS_SELECTION",
               "\u8BF7\u5148\u5728 Photoshop \u4E2D\u9009\u4E2D\u8981\u63A5\u6536\u56FE\u7247\u7684\u533A\u57DF\uFF0C\u518D\u70B9\u51FB\u7ED3\u679C\u56FE\u7247\u3002"
             );
-          const target = captureBounds(snapshot, defaultImageInput());
-          const selection = await photoshop2.imaging.getSelection({
-            documentID: snapshot.id,
-            sourceBounds: {
-              left: target.x,
-              top: target.y,
-              right: target.x + target.width,
-              bottom: target.y + target.height
-            }
-          });
-          let mask;
-          try {
-            const pixels = selection.imageData;
-            if (!pixels)
-              throw new AppError(
-                "PS_SELECTION",
-                "\u65E0\u6CD5\u8BFB\u53D6\u5F53\u524D\u9009\u533A\u906E\u7F69\uFF0C\u8BF7\u91CD\u65B0\u5EFA\u7ACB\u9009\u533A\u540E\u518D\u8BD5\u3002"
-              );
-            const b = selection.sourceBounds;
-            const source = b ? {
-              x: Number(b.left),
-              y: Number(b.top),
-              width: Number(b.right) - Number(b.left),
-              height: Number(b.bottom) - Number(b.top)
-            } : target;
-            mask = placePixels(
-              await pixels.getData({ chunky: true, fullRange: true }),
-              pixels.width,
-              pixels.height,
-              pixels.components,
-              source,
-              target,
-              true
-            );
-          } finally {
-            selection.imageData?.dispose();
-          }
-          let image;
-          if (mime === "image/png") {
+          const target = source?.bounds ?? captureBounds(current, defaultImageInput());
+          let mask = source?.mask;
+          if (!source && current.selection) {
+            const selection = await photoshop2.imaging.getSelection({
+              documentID: current.id,
+              sourceBounds: {
+                left: target.x,
+                top: target.y,
+                right: target.x + target.width,
+                bottom: target.y + target.height
+              }
+            });
             try {
-              image = decodePng(bytes);
-            } catch {
+              const pixels = selection.imageData;
+              if (!pixels)
+                throw new AppError(
+                  "PS_SELECTION",
+                  "\u65E0\u6CD5\u8BFB\u53D6\u5F53\u524D\u9009\u533A\u906E\u7F69\uFF0C\u8BF7\u91CD\u65B0\u5EFA\u7ACB\u9009\u533A\u540E\u518D\u8BD5\u3002"
+                );
+              const b = selection.sourceBounds;
+              const source2 = b ? {
+                x: Number(b.left),
+                y: Number(b.top),
+                width: Number(b.right) - Number(b.left),
+                height: Number(b.bottom) - Number(b.top)
+              } : target;
+              mask = placePixels(
+                await pixels.getData({ chunky: true, fullRange: true }),
+                pixels.width,
+                pixels.height,
+                pixels.components,
+                source2,
+                target,
+                true
+              );
+            } finally {
+              selection.imageData?.dispose();
             }
           }
-          image ?? (image = await nativeImage(
-            photoshop2,
-            context,
-            cache,
-            bytes,
-            mime,
-            destination
-          ));
-          if (context.isCancelled)
-            throw new AppError("PS_CANCELLED", "\u56DE\u4F20\u5DF2\u53D6\u6D88\uFF0C\u7ED3\u679C\u5DF2\u4FDD\u7559\u3002");
-          const result = prepareResult(image, target, target, mask);
-          const colorOptions = typeof naturalColor === "boolean" ? { naturalColor } : { ...naturalColor };
-          if (colorOptions.naturalColor) {
-            const reference = colorOptions.colorReference ?? await captureColorReference(photoshop2, destination, target);
-            colorOptions.colorReference = reference.sample && !hasReferenceColorVariation(reference.sample) ? { reason: "\u9009\u533A\u539F\u56FE\u4E3A\u7EAF\u8272\u6216\u7F3A\u5C11\u53EF\u5339\u914D\u7684\u8272\u5F69\u3001\u660E\u6697\u53D8\u5316" } : reference;
-          }
-          let color;
-          const layerId = await writeResultInModal(
-            photoshop2,
-            sessionId2,
-            snapshot,
-            target,
-            result,
-            "Comfdex \xB7 \u4E91\u7AEF\u7ED3\u679C\u56DE\u4F20\u9009\u533A",
-            context,
-            {
-              ...colorOptions,
-              onNaturalColor: (result2) => {
-                color = result2;
+          try {
+            if (destination.id !== previous.id)
+              photoshop2.app.activeDocument = destination;
+            let image;
+            if (mime === "image/png") {
+              try {
+                image = decodePng(bytes);
+              } catch {
               }
             }
-          );
-          return {
-            layerId,
-            documentId: snapshot.id,
-            bounds: target,
-            naturalColor: color
-          };
+            image ?? (image = await nativeImage(
+              photoshop2,
+              context,
+              cache,
+              bytes,
+              mime,
+              destination
+            ));
+            if (context.isCancelled)
+              throw new AppError("PS_CANCELLED", "\u56DE\u4F20\u5DF2\u53D6\u6D88\uFF0C\u7ED3\u679C\u5DF2\u4FDD\u7559\u3002");
+            const result = prepareResult(image, target, target, mask);
+            const colorOptions = typeof naturalColor === "boolean" ? { naturalColor } : { ...naturalColor };
+            if (colorOptions.naturalColor) {
+              const reference = source?.colorReference ?? colorOptions.colorReference ?? await captureColorReference(photoshop2, destination, target);
+              colorOptions.colorReference = reference.sample && !hasReferenceColorVariation(reference.sample) ? { reason: "\u9009\u533A\u539F\u56FE\u4E3A\u7EAF\u8272\u6216\u7F3A\u5C11\u53EF\u5339\u914D\u7684\u8272\u5F69\u3001\u660E\u6697\u53D8\u5316" } : reference;
+            }
+            let color;
+            const layerId = await writeResultInModal(
+              photoshop2,
+              sessionId2,
+              { ...current, layerIds: [] },
+              target,
+              result,
+              "Comfdex \xB7 \u4E91\u7AEF\u751F\u56FE",
+              context,
+              {
+                ...colorOptions,
+                onNaturalColor: (result2) => {
+                  color = result2;
+                }
+              }
+            );
+            return {
+              layerId,
+              documentId: current.id,
+              bounds: target,
+              naturalColor: color
+            };
+          } finally {
+            if (destination.id !== previous.id) {
+              try {
+                photoshop2.app.activeDocument = previous;
+              } catch {
+              }
+            }
+          }
         } catch (error) {
           failure = error;
           throw error;
         }
       },
-      { commandName: "Comfdex \xB7 \u4E91\u7AEF\u7ED3\u679C\u56DE\u4F20\u9009\u533A" }
+      { commandName: "Comfdex \xB7 \u4E91\u7AEF\u751F\u56FE" }
     );
   } catch (error) {
     throw failure ?? error;
@@ -7503,10 +7554,11 @@ async function writeCloudSelection(photoshop2, sessionId2, cache, bytes, mime, n
 
 // ../src/host/cloud-jobs.ts
 var CloudJobs = class {
-  constructor(photoshop2, cache, adapterFor) {
+  constructor(photoshop2, cache, adapterFor, output) {
     this.photoshop = photoshop2;
     this.cache = cache;
     this.adapterFor = adapterFor;
+    this.output = output;
     __publicField(this, "job", null);
     __publicField(this, "request");
     __publicField(this, "baseUrl", "");
@@ -7520,6 +7572,8 @@ var CloudJobs = class {
     __publicField(this, "writeRequestId", "");
     __publicField(this, "writeReceipt");
     __publicField(this, "writeBlocked", false);
+    __publicField(this, "source");
+    __publicField(this, "sourceImage");
   }
   ended() {
     return this.ending || this.job?.status === "cancelled";
@@ -7573,6 +7627,7 @@ var CloudJobs = class {
         const webp = bytes[0] === 82 && bytes[1] === 73 && bytes[8] === 87 && bytes[9] === 69;
         if (!png && !jpg && !gif && !webp) continue;
         this.bytes = bytes;
+        this.source = null;
         this.file = file;
         this.mime = png ? "image/png" : jpg ? "image/jpeg" : gif ? "image/gif" : "image/webp";
         this.job = {
@@ -7582,7 +7637,7 @@ var CloudJobs = class {
           hasImage: true,
           canRetry: false,
           progress: 100,
-          message: "\u5DF2\u6062\u590D\u6700\u8FD1\u7684\u4E91\u7AEF\u7F13\u5B58\u7ED3\u679C\uFF0C\u53EF\u70B9\u51FB\u56FE\u7247\u56DE\u4F20\u9009\u533A\u3002"
+          message: "\u5DF2\u6062\u590D\u6700\u8FD1\u7684\u4E91\u7AEF\u7F13\u5B58\u7ED3\u679C\u3002"
         };
         return this.get();
       } catch {
@@ -7598,6 +7653,8 @@ var CloudJobs = class {
     this.remote = void 0;
     this.writeReceipt = void 0;
     this.writeRequestId = "";
+    this.source = void 0;
+    this.sourceImage = void 0;
     if (this.job) {
       this.job.hasImage = false;
       if (this.job.status === "completed")
@@ -7607,9 +7664,13 @@ var CloudJobs = class {
   state(status, message) {
     if (this.job && !this.ended()) Object.assign(this.job, { status, message });
   }
-  start(request) {
-    if (this.request?.requestId === request.requestId && this.job)
-      return this.get();
+  accepted(requestId) {
+    if (requestId && this.request?.requestId === requestId && this.job)
+      return { ...this.get(), sourceImage: this.sourceImage };
+  }
+  start(request, source, sourceImage) {
+    const accepted = this.accepted(request.requestId);
+    if (accepted) return accepted;
     if (this.runActive || this.writePromise || this.job && !["completed", "failed", "cancelled"].includes(this.job.status))
       throw new AppError(
         "TASK_BUSY",
@@ -7618,6 +7679,8 @@ var CloudJobs = class {
     if (!request.requestId || !request.serviceId)
       throw new AppError("CLOUD_INPUT", "\u8BF7\u5148\u9009\u62E9\u670D\u52A1\u4E0E\u6A21\u578B\u3002");
     this.request = { ...request };
+    this.source = source;
+    this.sourceImage = sourceImage;
     this.bytes = void 0;
     this.file = void 0;
     this.remote = void 0;
@@ -7630,6 +7693,7 @@ var CloudJobs = class {
       status: "validating",
       message: "\u6B63\u5728\u8FDE\u63A5\u56FE\u50CF\u670D\u52A1\u2026",
       hasImage: false,
+      hasPhotoshopSource: !!source,
       serviceId: request.serviceId,
       modelId: request.modelId,
       canRetry: false
@@ -7640,7 +7704,7 @@ var CloudJobs = class {
       if (this.job)
         this.job.errorCode = error instanceof AppError ? error.code : "CLOUD_ERROR";
     }).finally(() => this.finishRun());
-    return this.get();
+    return { ...this.get(), sourceImage };
   }
   async run() {
     const adapter = await this.adapterFor(this.request.serviceId);
@@ -7847,6 +7911,11 @@ var CloudJobs = class {
     chunks.push(chunk2);
     return { dataUrl: `data:${this.mime};base64,${chunks.join("")}` };
   }
+  image(id) {
+    if (!this.job?.hasImage || this.job.id !== id || !this.bytes)
+      throw new AppError("CLOUD_IMAGE", "\u5F53\u524D\u6CA1\u6709\u53EF\u4FDD\u5B58\u7684\u7ED3\u679C\u3002");
+    return { bytes: this.bytes, mime: this.mime };
+  }
   async writeSelection(id, requestId, sessionId2, naturalColor = false) {
     if (this.writeBlocked)
       throw new AppError(
@@ -7868,13 +7937,19 @@ var CloudJobs = class {
       return { ...this.writeReceipt, bounds: { ...this.writeReceipt.bounds } };
     this.writeRequestId = requestId;
     this.writeReceipt = void 0;
-    this.writePromise = writeCloudSelection(
+    this.writePromise = this.output ? this.output.write(
+      this.bytes,
+      this.mime,
+      this.source ?? null,
+      naturalColor
+    ) : writeCloudSelection(
       this.photoshop,
       sessionId2,
       this.cache,
       this.bytes,
       this.mime,
-      naturalColor
+      naturalColor,
+      this.source
     );
     try {
       const receipt = await this.writePromise;
@@ -7893,19 +7968,21 @@ var CloudJobs = class {
       throw new AppError("TASK_BUSY", "\u6B63\u5728\u56DE\u4F20\u56FE\u7247\uFF0C\u8BF7\u7B49\u5F85\u5B8C\u6210\u3002");
     if (!this.job || this.job.id !== id || !this.file)
       throw new AppError("GRS_IMAGE", "\u5F53\u524D\u6CA1\u6709\u53EF\u6253\u5F00\u7ED3\u679C\u3002");
-    await this.photoshop.core.executeAsModal(
-      () => this.photoshop.app.open(this.file),
-      { commandName: "Comfdex \u6253\u5F00\u4E91\u7AEF\u751F\u6210\u56FE\u7247" }
-    );
+    if (this.output) await this.output.open(this.file);
+    else
+      await this.photoshop.core.executeAsModal(
+        () => this.photoshop.app.open(this.file),
+        { commandName: "Comfdex \u6253\u5F00\u4E91\u7AEF\u751F\u6210\u56FE\u7247" }
+      );
     return { opened: true };
   }
 };
 
 // ../src/host/chat-cache.ts
 var ChatCache = class {
-  constructor(cache, storage2) {
+  constructor(cache, storage3) {
     this.cache = cache;
-    this.storage = storage2;
+    this.storage = storage3;
     __publicField(this, "chain", Promise.resolve());
     __publicField(this, "cacheId", createUuid());
   }
@@ -7991,6 +8068,26 @@ var ChatCache = class {
   }
   async capture(photoshop2, sessionId2) {
     return this.exclusive(async () => {
+      if (photoshop2.external) {
+        const { image, document: document2, region } = await readInput(
+          photoshop2,
+          sessionId2,
+          { ...defaultImageInput(), mask: "none" }
+        );
+        const scale = Math.min(1, CHAT_IMAGE_SIDE / Math.max(region.width, region.height));
+        const size = {
+          x: 0,
+          y: 0,
+          width: Math.max(1, Math.round(region.width * scale)),
+          height: Math.max(1, Math.round(region.height * scale))
+        };
+        const pixels = scale === 1 ? image : prepareResult({
+          width: region.width,
+          height: region.height,
+          pixels: image
+        }, size, size).pixels;
+        return this.saveCapture(document2, pixels, size.width, size.height);
+      }
       let failure;
       try {
         return await photoshop2.core.executeAsModal(
@@ -8041,23 +8138,7 @@ var ChatCache = class {
                   rgba[i * 4 + 2] = data[i * pixels.components + 2];
                   rgba[i * 4 + 3] = pixels.components === 4 ? data[i * 4 + 3] : 255;
                 }
-                const bytes = encodePng(rgba, pixels.width, pixels.height, 4);
-                const name = `comfdex-chat-${createUuid()}.png`;
-                await this.cache.write(bytes, name);
-                const image = {
-                  name,
-                  label: `${snapshot.name} \xB7 ${snapshot.selection ? "\u9009\u533A" : "\u6574\u5E45\u753B\u5E03"}`.slice(
-                    0,
-                    160
-                  ),
-                  width: pixels.width,
-                  height: pixels.height
-                };
-                return {
-                  image,
-                  dataUrl: `data:image/png;base64,${encodeBase64(bytes)}`,
-                  noSelection: !snapshot.selection
-                };
+                return await this.saveCapture(snapshot, rgba, pixels.width, pixels.height);
               } finally {
                 pixels?.dispose();
               }
@@ -8072,6 +8153,21 @@ var ChatCache = class {
         throw failure ?? error;
       }
     });
+  }
+  async saveCapture(document2, pixels, width, height) {
+    const bytes = encodePng(pixels, width, height, 4);
+    const name = `comfdex-chat-${createUuid()}.png`;
+    await this.cache.write(bytes, name);
+    return {
+      image: {
+        name,
+        width,
+        height,
+        label: `${document2.name} \xB7 ${document2.selection ? "\u9009\u533A" : "\u6574\u5E45\u753B\u5E03"}`.slice(0, 160)
+      },
+      dataUrl: `data:image/png;base64,${encodeBase64(bytes)}`,
+      noSelection: !document2.selection
+    };
   }
   importImage(value) {
     return this.exclusive(async () => {
@@ -8117,9 +8213,9 @@ var ChatCache = class {
 
 // ../src/host/reference-images.ts
 var ReferenceImages = class {
-  constructor(cache, storage2) {
+  constructor(cache, storage3) {
     this.cache = cache;
-    this.storage = storage2;
+    this.storage = storage3;
   }
   async store(bytes, label, previewDataUrl) {
     if (!bytes.length || bytes.length > MAX_REFERENCE_BYTES)
@@ -8137,10 +8233,16 @@ var ReferenceImages = class {
     };
   }
   async capture(photoshop2, sessionId2) {
+    return (await this.captureSource(photoshop2, sessionId2, false)).image;
+  }
+  async captureSource(photoshop2, sessionId2, remember = true) {
     const captured = await readInput(photoshop2, sessionId2, {
       ...defaultImageInput(),
-      mask: "none"
+      mask: remember ? "selection" : "none"
     });
+    return this.storeCapture(captured, remember);
+  }
+  async storeCapture(captured, remember) {
     const preview = thumbnail(
       captured.image,
       captured.region.width,
@@ -8157,11 +8259,25 @@ var ReferenceImages = class {
       preview
     );
     return {
-      ...image,
-      previewDataUrl: preview,
-      width: captured.region.width,
-      height: captured.region.height,
-      noSelection: !captured.document.selection
+      image: {
+        ...image,
+        width: captured.region.width,
+        height: captured.region.height,
+        noSelection: !captured.document.selection
+      },
+      source: remember ? {
+        document: captured.document,
+        bounds: captured.region,
+        mask: captured.document.selection ? captured.mask : void 0,
+        colorReference: referenceFromPixels(
+          {
+            width: captured.region.width,
+            height: captured.region.height,
+            pixels: captured.image
+          },
+          captured.document.selection ? captured.mask : void 0
+        )
+      } : void 0
     };
   }
   async pick() {
@@ -8362,6 +8478,28 @@ async function readStoredCredential(secure, id) {
     return void 0;
   }
 }
+function serviceCredentialKeys(service) {
+  const keys = [credentialStorageKey(service.id, service.baseUrl)];
+  if (service.protocol === "openai-compatible" && service.baseUrl === DEEPSEEK_BASE_URL)
+    keys.push(credentialStorageKey(service.id, LEGACY_DEEPSEEK_BASE_URL));
+  return keys;
+}
+async function readServiceCredential(secure, service) {
+  for (const key of serviceCredentialKeys(service)) {
+    const credential = await readStoredCredential(secure, key);
+    if (credential !== void 0) return credential;
+  }
+}
+async function removeServiceCredential(secure, service) {
+  for (const key of serviceCredentialKeys(service).reverse()) {
+    try {
+      await secure.getItem(key);
+    } catch {
+      continue;
+    }
+    await secure.removeItem(key);
+  }
+}
 
 // ../src/host/api-config.ts
 async function configureApi(payload, dependencies) {
@@ -8437,7 +8575,7 @@ async function configureApi(payload, dependencies) {
   return {
     state: next,
     service,
-    hasKey: replacement !== void 0 || previousTarget !== void 0
+    hasKey: replacement !== void 0 || await readServiceCredential(secure, service) !== void 0
   };
 }
 
@@ -8529,7 +8667,7 @@ async function readSkillFiles(files) {
 
 // ../src/release.json
 var release_default = {
-  version: "1.0.7",
+  version: "1.0.11",
   repository: "Fu256-fx/Comfdex"
 };
 
@@ -8562,6 +8700,22 @@ function repositoryUrl(repository = UPDATE_REPOSITORY) {
     throw new AppError("UPDATE_REPOSITORY", "\u66F4\u65B0\u4ED3\u5E93\u914D\u7F6E\u65E0\u6548\u3002");
   return `https://github.com/${repository}`;
 }
+function verifiedAsset(assets, base, tag, assetName) {
+  const expectedDownload = `${base}/releases/download/${tag}/${assetName}`;
+  const downloadable = assets.some((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    const asset = entry;
+    return asset.name === assetName && asset.state === "uploaded" && typeof asset.size === "number" && asset.size > 0 && asset.browser_download_url === expectedDownload;
+  });
+  return {
+    name: downloadable ? assetName : null,
+    url: downloadable ? expectedDownload : null
+  };
+}
+function hasAutoUpdatePackage(release, isDesktop) {
+  if (!release?.updateAvailable) return false;
+  return isDesktop ? Boolean(release.bundleDownloadUrl) : Boolean(release.bundleDownloadUrl || release.downloadUrl);
+}
 function parseUpdateRelease(value, repository = UPDATE_REPOSITORY, currentVersion = PLUGIN_VERSION) {
   const base = repositoryUrl(repository);
   const data = value;
@@ -8569,11 +8723,24 @@ function parseUpdateRelease(value, repository = UPDATE_REPOSITORY, currentVersio
     throw new AppError("UPDATE_RELEASE", "GitHub \u672A\u8FD4\u56DE\u53EF\u7528\u7684\u6B63\u5F0F\u7248\u672C\u3002");
   const latestVersion = stableVersion(data.tag_name);
   const tag = encodeURIComponent(data.tag_name);
-  const assetName = `Comfdex-${latestVersion}-PLUGINS.zip`;
-  const expectedDownload = `${base}/releases/download/${tag}/${assetName}`;
   const assets = Array.isArray(data.assets) ? data.assets : [];
-  const downloadable = assets.some(
-    (asset) => asset && typeof asset === "object" && asset.name === assetName && asset.state === "uploaded" && typeof asset.size === "number" && asset.size > 0 && asset.browser_download_url === expectedDownload
+  const pluginAsset = verifiedAsset(
+    assets,
+    base,
+    tag,
+    `Comfdex-${latestVersion}-PLUGINS.zip`
+  );
+  const bundleAsset = verifiedAsset(
+    assets,
+    base,
+    tag,
+    `Comfdex-${latestVersion}-Windows-Update.zip`
+  );
+  const desktopAsset = verifiedAsset(
+    assets,
+    base,
+    tag,
+    `Comfdex-Desktop-${latestVersion}-Windows-x64.exe`
   );
   const published = typeof data.published_at === "string" ? Date.parse(data.published_at) : NaN;
   return {
@@ -8584,8 +8751,12 @@ function parseUpdateRelease(value, repository = UPDATE_REPOSITORY, currentVersio
     notes: typeof data.body === "string" ? data.body.trim().slice(0, 16e3) : "",
     publishedAt: Number.isFinite(published) ? new Date(published).toISOString() : null,
     releaseUrl: `${base}/releases/tag/${tag}`,
-    downloadUrl: downloadable ? expectedDownload : null,
-    assetName: downloadable ? assetName : null,
+    downloadUrl: pluginAsset.url,
+    assetName: pluginAsset.name,
+    bundleDownloadUrl: bundleAsset.url,
+    bundleAssetName: bundleAsset.name,
+    desktopInstallerUrl: desktopAsset.url,
+    desktopInstallerName: desktopAsset.name,
     checkedAt: (/* @__PURE__ */ new Date()).toISOString()
   };
 }
@@ -8668,13 +8839,19 @@ async function checkForUpdate(fetcher = (url, init) => fetch(url, init), timeout
 
 // ../src/host/auto-update.ts
 var AutoUpdater = class {
-  constructor(storage2, shell2) {
-    this.storage = storage2;
-    this.shell = shell2;
+  constructor(storage3, shell3, updaterPlatform) {
+    this.storage = storage3;
+    this.shell = shell3;
+    this.updaterPlatform = updaterPlatform;
     __publicField(this, "launching", false);
   }
+  async stagingRoot() {
+    if (this.updaterPlatform?.getStagingFolder)
+      return this.updaterPlatform.getStagingFolder();
+    return this.storage.localFileSystem.getDataFolder();
+  }
   async status() {
-    const data = await this.storage.localFileSystem.getDataFolder();
+    const data = await this.stagingRoot();
     const active2 = (await data.getEntries()).find(
       (entry) => entry.name === "comfdex-update-active.json"
     );
@@ -8709,56 +8886,92 @@ var AutoUpdater = class {
     };
   }
   async launch(release) {
-    if (!release?.updateAvailable || !release.downloadUrl)
+    const isDesktop = this.updaterPlatform?.initiator === "desktop";
+    if (!hasAutoUpdatePackage(release, isDesktop))
       throw new AppError(
         "UPDATE_NOT_READY",
-        "\u8BF7\u5148\u68C0\u67E5\u66F4\u65B0\uFF0C\u5E76\u786E\u8BA4\u65B0\u7248\u9644\u6709\u63D2\u4EF6\u5B89\u88C5\u5305\u3002"
+        isDesktop ? "\u8BF7\u5148\u68C0\u67E5\u66F4\u65B0\uFF0C\u5E76\u786E\u8BA4\u65B0\u7248\u9644\u6709\u8054\u5408\u66F4\u65B0\u5305\u3002" : "\u8BF7\u5148\u68C0\u67E5\u66F4\u65B0\uFF0C\u5E76\u786E\u8BA4\u65B0\u7248\u9644\u6709\u63D2\u4EF6\u5B89\u88C5\u5305\u3002"
       );
     if (this.launching)
       throw new AppError("UPDATE_BUSY", "\u6B63\u5728\u542F\u52A8\u81EA\u52A8\u66F4\u65B0\uFF0C\u8BF7\u7A0D\u5019\u3002");
     this.launching = true;
     let statusFile;
+    const nextVersion = stableVersion(release.latestVersion);
     try {
       const existing = await this.status();
       if (existing && !["completed", "cancelled", "failed"].includes(existing.phase))
         return existing;
-      const plugin = await this.storage.localFileSystem.getPluginFolder();
-      const target = plugin.nativePath;
-      if (typeof target !== "string" || !/^[a-zA-Z]:\\/.test(target))
-        throw new AppError(
-          "UPDATE_PLATFORM",
-          "\u81EA\u52A8\u5B89\u88C5\u76EE\u524D\u652F\u6301 Windows \u7248 Photoshop\u3002"
+      let requestPayload;
+      let executableBytes;
+      let configText;
+      let launchExecutable;
+      let launchReason;
+      if (isDesktop && this.updaterPlatform) {
+        const desktopTarget = this.updaterPlatform.desktopTarget;
+        if (typeof desktopTarget !== "string" || !/^[a-zA-Z]:\\/.test(desktopTarget))
+          throw new AppError(
+            "UPDATE_PLATFORM",
+            "\u81EA\u52A8\u66F4\u65B0\u4EC5\u652F\u6301\u5DF2\u6253\u5305\u7684 Windows \u684C\u9762\u7248\u3002"
+          );
+        const helper = await this.updaterPlatform.readHelper();
+        executableBytes = helper.executable;
+        configText = helper.config;
+        requestPayload = {
+          protocol: 2,
+          initiator: "desktop",
+          desktopTarget,
+          ...this.updaterPlatform.desktopUserDataDir ? { desktopUserDataDir: this.updaterPlatform.desktopUserDataDir } : {},
+          version: nextVersion,
+          preferBundle: true
+        };
+        launchExecutable = (exePath, reason) => this.updaterPlatform.launch(exePath, reason);
+        launchReason = "\u542F\u52A8 Comfdex \u8054\u5408\u66F4\u65B0\u7A0B\u5E8F\uFF0C\u81EA\u52A8\u4E0B\u8F7D\u5E76\u6821\u9A8C\u65B0\u7248\uFF1B\u4FDD\u5B58\u5DE5\u4F5C\u5E76\u9000\u51FA\u6B63\u5728\u8FD0\u884C\u7684 Comfdex \u684C\u9762\u7248\u548C Photoshop \u540E\u81EA\u52A8\u5907\u4EFD\u53CA\u540C\u65F6\u66F4\u65B0\uFF0C\u4E0D\u4F1A\u5F3A\u5236\u5173\u95ED\u6587\u6863\u3002";
+      } else {
+        const plugin = await this.storage.localFileSystem.getPluginFolder();
+        const target = plugin.nativePath;
+        if (typeof target !== "string" || !/^[a-zA-Z]:\\/.test(target))
+          throw new AppError(
+            "UPDATE_PLATFORM",
+            "\u81EA\u52A8\u5B89\u88C5\u76EE\u524D\u652F\u6301 Windows \u7248 Photoshop\u3002"
+          );
+        const helper = await plugin.getEntry("updater/ComfdexUpdater.exe");
+        const helperConfig = await plugin.getEntry(
+          "updater/ComfdexUpdater.exe.config"
         );
-      const helper = await plugin.getEntry("updater/ComfdexUpdater.exe");
-      const data = await this.storage.localFileSystem.getDataFolder();
+        executableBytes = await helper.read({
+          format: this.storage.formats.binary
+        });
+        configText = await helperConfig.read();
+        requestPayload = {
+          protocol: 2,
+          initiator: "plugin",
+          target,
+          pluginTarget: target,
+          version: nextVersion,
+          preferBundle: Boolean(release.bundleDownloadUrl)
+        };
+        launchExecutable = (exePath, reason) => this.shell.openPath(exePath, reason);
+        launchReason = "\u542F\u52A8 Comfdex \u66F4\u65B0\u7A0B\u5E8F\uFF0C\u81EA\u52A8\u4E0B\u8F7D\u5E76\u6821\u9A8C\u65B0\u7248\uFF1B\u4FDD\u5B58\u5DE5\u4F5C\u5E76\u9000\u51FA Photoshop\uFF08\u53CA\u8FD0\u884C\u4E2D\u7684\u684C\u9762\u7248\uFF09\u540E\u81EA\u52A8\u5907\u4EFD\u53CA\u5B89\u88C5\uFF0C\u4E0D\u4F1A\u5F3A\u5236\u5173\u95ED\u6587\u6863\u3002";
+      }
+      const data = await this.stagingRoot();
       const folder = await data.createFolder(`comfdex-update-${createUuid()}`);
       const executable = await folder.createFile("ComfdexUpdater.exe", {
         overwrite: true
       });
-      await executable.write(
-        await helper.read({ format: this.storage.formats.binary }),
-        { format: this.storage.formats.binary }
-      );
-      const request = await folder.createFile("request.json", {
-        overwrite: true
+      await executable.write(executableBytes, {
+        format: this.storage.formats.binary
       });
-      const helperConfig = await plugin.getEntry(
-        "updater/ComfdexUpdater.exe.config"
-      );
       const configFile = await folder.createFile("ComfdexUpdater.exe.config", {
         overwrite: true
       });
-      await configFile.write(await helperConfig.read());
-      await request.write(
-        JSON.stringify({
-          protocol: 1,
-          target,
-          version: stableVersion(release.latestVersion)
-        })
-      );
+      await configFile.write(configText);
+      const request = await folder.createFile("request.json", {
+        overwrite: true
+      });
+      await request.write(JSON.stringify(requestPayload));
       const initial = {
         phase: "starting",
-        version: release.latestVersion,
+        version: nextVersion,
         message: "\u6B63\u5728\u542F\u52A8\u66F4\u65B0\u7A0B\u5E8F\u2026"
       };
       statusFile = await folder.createFile("status.json", { overwrite: true });
@@ -8767,10 +8980,7 @@ var AutoUpdater = class {
         overwrite: true
       });
       await active2.write(JSON.stringify({ folder: folder.name }));
-      const error = await this.shell.openPath(
-        executable.nativePath,
-        "\u542F\u52A8 Comfdex \u66F4\u65B0\u7A0B\u5E8F\uFF0C\u81EA\u52A8\u4E0B\u8F7D\u5E76\u6821\u9A8C\u65B0\u7248\uFF1B\u4FDD\u5B58\u5DE5\u4F5C\u5E76\u9000\u51FA Photoshop \u540E\u81EA\u52A8\u5907\u4EFD\u53CA\u5B89\u88C5\uFF0C\u4E0D\u4F1A\u5F3A\u5236\u5173\u95ED\u6587\u6863\u3002"
-      );
+      const error = await launchExecutable(executable.nativePath, launchReason);
       if (error)
         throw new AppError(
           "UPDATE_LAUNCH",
@@ -8782,7 +8992,7 @@ var AutoUpdater = class {
         await statusFile.write(
           JSON.stringify({
             phase: "failed",
-            version: release.latestVersion,
+            version: nextVersion,
             message: "\u66F4\u65B0\u7A0B\u5E8F\u672A\u542F\u52A8\uFF0C\u8BF7\u91CD\u8BD5\u3002"
           })
         ).catch(() => {
@@ -8790,7 +9000,7 @@ var AutoUpdater = class {
       if (error instanceof AppError) throw error;
       throw new AppError(
         "UPDATE_LAUNCH",
-        "\u65E0\u6CD5\u51C6\u5907\u81EA\u52A8\u66F4\u65B0\u7A0B\u5E8F\uFF0C\u8BF7\u91CD\u65B0\u52A0\u8F7D\u63D2\u4EF6\u540E\u91CD\u8BD5\u3002"
+        "\u65E0\u6CD5\u51C6\u5907\u81EA\u52A8\u66F4\u65B0\u7A0B\u5E8F\uFF0C\u8BF7\u91CD\u65B0\u52A0\u8F7D\u5E94\u7528\u540E\u91CD\u8BD5\u3002"
       );
     } finally {
       this.launching = false;
@@ -8798,10 +9008,18 @@ var AutoUpdater = class {
   }
 };
 
-// ../src/host/index.ts
+// ../src/host/platform.ts
 var { entrypoints, storage, shell } = require("uxp");
-var photoshop = require("photoshop");
-var autoUpdater = new AutoUpdater(storage, shell);
+var platform = {
+  entrypoints,
+  storage,
+  shell,
+  photoshop: require("photoshop")
+};
+
+// ../src/host/index.ts
+var { entrypoints: entrypoints2, storage: storage2, shell: shell2, photoshop } = platform;
+var autoUpdater = new AutoUpdater(storage2, shell2, platform.updater);
 var sdppp = new SdpppPhotoshop(
   photoshop,
   async () => ({
@@ -8811,9 +9029,9 @@ var sdppp = new SdpppPhotoshop(
   () => jobs.canWriteSdppp()
 );
 var sessionId = createUuid();
-var imageCache = new ImageCache(storage);
-var chatCache = new ChatCache(imageCache, storage);
-var referenceImages = new ReferenceImages(imageCache, storage);
+var imageCache = new ImageCache(storage2);
+var chatCache = new ChatCache(imageCache, storage2);
+var referenceImages = new ReferenceImages(imageCache, storage2);
 var chatActive = 0;
 var relightPreparing = false;
 var relightModal = null;
@@ -8849,8 +9067,9 @@ function chatRequestStop() {
 var chatRequests = /* @__PURE__ */ new Map();
 var cacheChanging = false;
 var jobs = new BasicJobs(photoshop, sessionId, imageCache, colorWriteOptions);
-var cloudJobs = new CloudJobs(photoshop, imageCache, apiAdapter);
+var cloudJobs = new CloudJobs(photoshop, imageCache, apiAdapter, platform.cloudOutput?.(sessionId));
 var currentEngine = "local";
+var cloudSubmission;
 var filename = "comfdex-state-v1.json";
 var view;
 var writeChain = Promise.resolve();
@@ -8881,7 +9100,7 @@ function recordConnection(operation, url, started, error) {
   if (connectionDiagnostics.length > 8) connectionDiagnostics.shift();
   const text = JSON.stringify(connectionDiagnostics, null, 2);
   diagnosticWrites = diagnosticWrites.then(async () => {
-    const folder = await storage.localFileSystem.getDataFolder();
+    const folder = await storage2.localFileSystem.getDataFolder();
     const file = await folder.createFile(
       "comfdex-connection-diagnostic.json",
       { overwrite: true }
@@ -8941,6 +9160,7 @@ var allowed = /* @__PURE__ */ new Set([
   "cloud.start",
   "cloud.preview",
   "cloud.open",
+  "cloud.save",
   "cloud.writeSelection",
   "cloud.restore",
   "cloud.end"
@@ -8955,7 +9175,7 @@ function inspect() {
   };
 }
 async function readState() {
-  const folder = await storage.localFileSystem.getDataFolder();
+  const folder = await storage2.localFileSystem.getDataFolder();
   const entries = await folder.getEntries();
   const file = entries.find((entry) => entry.name === filename);
   if (!file) return defaultState();
@@ -9006,7 +9226,7 @@ async function saveState(payload) {
     } else parseWorkflow(JSON.stringify(preset.workflow));
   }
   {
-    const folder = await storage.localFileSystem.getDataFolder();
+    const folder = await storage2.localFileSystem.getDataFolder();
     const entries = await folder.getEntries();
     const previous = entries.find((entry) => entry.name === filename);
     if (previous) {
@@ -9027,14 +9247,7 @@ async function saveState(payload) {
           (service) => service.id === old.id && service.baseUrl === old.baseUrl
         ))
           continue;
-        const staleKey = credentialStorageKey(old.id, old.baseUrl);
-        let exists = false;
-        try {
-          await storage.secureStorage.getItem(staleKey);
-          exists = true;
-        } catch {
-        }
-        if (exists) await storage.secureStorage.removeItem(staleKey);
+        await removeServiceCredential(storage2.secureStorage, old);
       }
     }
     const file = await folder.createFile(filename, { overwrite: true });
@@ -9046,7 +9259,7 @@ function saveApiService(payload) {
     () => configureApi(payload, {
       load: readState,
       save: saveState,
-      secureStorage: storage.secureStorage
+      secureStorage: storage2.secureStorage
     })
   );
 }
@@ -9056,10 +9269,7 @@ async function apiAdapter(id) {
     throw new AppError("LOCAL_ONLY", "\u4EC5\u672C\u5730\u6A21\u5F0F\u5DF2\u5F00\u542F\uFF0C\u4E91\u7AEF API \u8BF7\u6C42\u88AB\u7981\u7528\u3002");
   const service = state.apiServices.find((item) => item.id === id);
   if (!service) throw new AppError("API_CONFIG", "\u8BF7\u5148\u4FDD\u5B58 API \u670D\u52A1\u914D\u7F6E\u3002");
-  const key = await readStoredCredential(
-    storage.secureStorage,
-    credentialStorageKey(service.id, service.baseUrl)
-  );
+  const key = await readServiceCredential(storage2.secureStorage, service);
   if (!key)
     throw new AppError(
       "API_CREDENTIAL",
@@ -9077,8 +9287,11 @@ function active(job) {
 async function dispatch(op, payload, progress, signal) {
   switch (op) {
     case "sdppp.inspect":
+      if (platform.inspect) return { suites: [], capabilities: [] };
       return sdppp.inspect();
     case "sdppp.call": {
+      if (platform.inspect)
+        throw new AppError("SDPPP_PLATFORM", "\u6B64\u5DE5\u4F5C\u6D41\u7684 SDPPP \u56DE\u8C03\u9700\u8981 Photoshop \u63D2\u4EF6\u7248\u3002");
       if (["sendImages", "sendText", "runPhotoshopActionOnLayer"].includes(
         payload?.action
       ) && !jobs.canWriteSdppp())
@@ -9092,7 +9305,7 @@ async function dispatch(op, payload, progress, signal) {
       return { ok: true };
     case "hello":
     case "ps.inspect":
-      return inspect();
+      return platform.inspect ? platform.inspect(sessionId) : inspect();
     case "ps.capture": {
       if (cacheChanging)
         throw new AppError(
@@ -9215,7 +9428,7 @@ async function dispatch(op, payload, progress, signal) {
     case "job.start":
       if (cacheChanging)
         throw new AppError("CACHE_BUSY", "\u6B63\u5728\u6E05\u7406\u6216\u66F4\u6362\u7F13\u5B58\uFF0C\u8BF7\u7A0D\u540E\u8FD0\u884C\u3002");
-      if (active(cloudJobs.get()))
+      if (cloudSubmission || active(cloudJobs.get()))
         throw new AppError("TASK_BUSY", "\u8BF7\u5148\u5904\u7406\u5F53\u524D\u4E91\u7AEF\u4EFB\u52A1\u3002");
       currentEngine = "local";
       return jobs.start(payload);
@@ -9226,24 +9439,44 @@ async function dispatch(op, payload, progress, signal) {
     case "job.interrupt":
       return currentEngine === "cloud" ? cloudJobs.end(payload?.id) : jobs.interrupt(payload?.id);
     case "cloud.start": {
+      const id = payload?.requestId;
+      if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(id))
+        throw new AppError("CLOUD_INPUT", "\u8BF7\u6C42\u6807\u8BC6\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u63D0\u4EA4\u3002");
+      const accepted = cloudJobs.accepted(id);
+      if (accepted) return accepted;
+      if (cloudSubmission?.id === id) return cloudSubmission.work;
       if (cacheChanging)
         throw new AppError("CACHE_BUSY", "\u6B63\u5728\u6E05\u7406\u6216\u66F4\u6362\u7F13\u5B58\uFF0C\u8BF7\u7A0D\u540E\u8FD0\u884C\u3002");
-      if (active(jobs.get()))
-        throw new AppError("TASK_BUSY", "\u8BF7\u5148\u5904\u7406\u5F53\u524D\u672C\u5730\u4EFB\u52A1\u3002");
-      (await apiAdapter(payload?.serviceId)).validateImage(payload);
+      if (cloudSubmission || active(jobs.get()) || active(cloudJobs.get()))
+        throw new AppError("TASK_BUSY", "\u8BF7\u5148\u5904\u7406\u5F53\u524D\u4EFB\u52A1\u3002");
       chatActive++;
-      try {
+      const work = (async () => {
+        (await apiAdapter(payload?.serviceId)).validateImage(payload);
         const names = payload?.referenceImages ?? [];
-        if (!Array.isArray(names) || names.length > 6)
+        if (!Array.isArray(names) || names.length > (payload?.useSelection !== false ? 5 : 6))
           throw new AppError("REFERENCE_COUNT", "\u672C\u6B21\u6700\u591A\u4F7F\u7528 6 \u5F20\u8F93\u5165\u56FE\u7247\u3002");
-        const source = payload?.sourceImage ?? (payload?.useSelection !== false ? (await referenceImages.capture(photoshop, sessionId)).name : void 0);
+        const captured = payload?.useSelection !== false ? await referenceImages.captureSource(photoshop, sessionId) : void 0;
         const images = await referenceImages.load([
-          ...source ? [source] : [],
+          ...captured ? [captured.image.name] : [],
           ...names
         ]);
+        const started = cloudJobs.start({
+          requestId: id,
+          serviceId: payload.serviceId,
+          modelId: payload.modelId,
+          prompt: payload.prompt,
+          aspectRatio: payload.aspectRatio,
+          imageSize: payload.imageSize,
+          images
+        }, captured?.source ?? null, captured?.image);
         currentEngine = "cloud";
-        return cloudJobs.start({ ...payload, images });
+        return started;
+      })();
+      cloudSubmission = { id, work };
+      try {
+        return await work;
       } finally {
+        cloudSubmission = void 0;
         chatActive--;
       }
     }
@@ -9264,6 +9497,12 @@ async function dispatch(op, payload, progress, signal) {
     }
     case "cloud.open":
       return cloudJobs.open(payload?.id);
+    case "cloud.save":
+      if (platform.saveImage) {
+        const { bytes, mime } = cloudJobs.image(payload?.id);
+        return platform.saveImage(bytes, mime);
+      }
+      throw new AppError("OPERATION_INVALID", "\u8BF7\u5728 Photoshop \u4E2D\u6253\u5F00\u5E76\u4FDD\u5B58\u56FE\u7247\u3002");
     case "cloud.writeSelection": {
       if (cacheChanging || active(jobs.get()) || active(cloudJobs.get()))
         throw new AppError(
@@ -9316,7 +9555,7 @@ async function dispatch(op, payload, progress, signal) {
       return { dataUrl: await chatCache.image(payload?.name) };
     case "skill.pick": {
       const folderMode = payload?.folder === true;
-      const selection = folderMode ? await storage.localFileSystem.getFolder() : await storage.localFileSystem.getFileForOpening({
+      const selection = folderMode ? await storage2.localFileSystem.getFolder() : await storage2.localFileSystem.getFileForOpening({
         types: ["md", "txt", "json", "zip"],
         allowMultiple: true
       });
@@ -9345,7 +9584,7 @@ async function dispatch(op, payload, progress, signal) {
             size: (await file.getMetadata()).size,
             readText: () => file.read(),
             readBytes: async () => new Uint8Array(
-              await file.read({ format: storage.formats.binary })
+              await file.read({ format: storage2.formats.binary })
             )
           }))
         )
@@ -9396,7 +9635,7 @@ async function dispatch(op, payload, progress, signal) {
       }
     }
     case "workflow.pick": {
-      const file = await storage.localFileSystem.getFileForOpening({
+      const file = await storage2.localFileSystem.getFileForOpening({
         types: ["json"],
         allowMultiple: false
       });
@@ -9411,7 +9650,7 @@ async function dispatch(op, payload, progress, signal) {
     case "api.configure":
       return saveApiService(payload);
     case "api.import": {
-      const file = await storage.localFileSystem.getFileForOpening({
+      const file = await storage2.localFileSystem.getFileForOpening({
         types: ["json"],
         allowMultiple: false
       });
@@ -9438,18 +9677,18 @@ async function dispatch(op, payload, progress, signal) {
         const newKey = credentialStorageKey(service.id, updated.baseUrl);
         let secret, previousTarget;
         try {
-          secret = await storage.secureStorage.getItem(oldKey);
+          secret = await storage2.secureStorage.getItem(oldKey);
         } catch {
         }
         if (oldKey !== newKey) {
           try {
-            previousTarget = await storage.secureStorage.getItem(newKey);
+            previousTarget = await storage2.secureStorage.getItem(newKey);
           } catch {
           }
         }
         try {
           if (secret !== void 0 && oldKey !== newKey)
-            await storage.secureStorage.setItem(newKey, secret);
+            await storage2.secureStorage.setItem(newKey, secret);
           await saveState({
             ...state,
             apiServices: state.apiServices.map(
@@ -9459,11 +9698,11 @@ async function dispatch(op, payload, progress, signal) {
         } catch (error) {
           if (oldKey !== newKey) {
             if (secret !== void 0)
-              await storage.secureStorage.setItem(oldKey, secret);
+              await storage2.secureStorage.setItem(oldKey, secret);
             if (previousTarget !== void 0)
-              await storage.secureStorage.setItem(newKey, previousTarget);
+              await storage2.secureStorage.setItem(newKey, previousTarget);
             else if (secret !== void 0)
-              await storage.secureStorage.removeItem(newKey);
+              await storage2.secureStorage.removeItem(newKey);
           }
           throw error;
         }
@@ -9477,17 +9716,9 @@ async function dispatch(op, payload, progress, signal) {
         (item) => item.id === payload?.id
       );
       if (!service) throw new AppError("API_CONFIG", "\u8BF7\u5148\u4FDD\u5B58\u670D\u52A1\u914D\u7F6E\u3002");
-      const key = credentialStorageKey(service.id, service.baseUrl);
-      try {
-        return {
-          configured: !!await readStoredCredential(
-            storage.secureStorage,
-            key
-          )
-        };
-      } catch {
-        return { configured: false };
-      }
+      return {
+        configured: !!await readServiceCredential(storage2.secureStorage, service)
+      };
     }
     case "api.key.set": {
       const service = (await loadState()).apiServices.find(
@@ -9500,8 +9731,8 @@ async function dispatch(op, payload, progress, signal) {
           "API_CREDENTIAL",
           "\u8BF7\u8F93\u5165\u6709\u6548 Key\uFF0C\u4E0D\u5305\u542B\u7A7A\u683C\u6216\u6362\u884C\u3002"
         );
-      await storage.secureStorage.setItem(key, payload.key.trim());
-      if (decodeStoredCredential(await storage.secureStorage.getItem(key)) !== payload.key.trim())
+      await storage2.secureStorage.setItem(key, payload.key.trim());
+      if (decodeStoredCredential(await storage2.secureStorage.getItem(key)) !== payload.key.trim())
         throw new AppError(
           "API_CREDENTIAL",
           "Key \u4FDD\u5B58\u9A8C\u8BC1\u5931\u8D25\uFF0C\u8BF7\u91CD\u8F7D\u63D2\u4EF6\u540E\u91CD\u65B0\u4FDD\u5B58\u3002"
@@ -9513,9 +9744,7 @@ async function dispatch(op, payload, progress, signal) {
         (item) => item.id === payload?.id
       );
       if (!service) throw new AppError("API_CONFIG", "\u8BF7\u5148\u4FDD\u5B58\u670D\u52A1\u914D\u7F6E\u3002");
-      await storage.secureStorage.removeItem(
-        credentialStorageKey(service.id, service.baseUrl)
-      );
+      await removeServiceCredential(storage2.secureStorage, service);
       return { removed: true };
     }
     case "api.models":
@@ -9640,13 +9869,15 @@ async function dispatch(op, payload, progress, signal) {
       return autoUpdater.status();
     case "update.open": {
       const target = payload?.target;
-      const url = target === "repository" ? repositoryUrl() : target === "release" ? lastUpdate?.releaseUrl : target === "download" && lastUpdate?.updateAvailable ? lastUpdate.downloadUrl : void 0;
+      const isDesktop = platform.updater?.initiator === "desktop";
+      const downloadCandidate = isDesktop ? lastUpdate?.bundleDownloadUrl ?? lastUpdate?.desktopInstallerUrl ?? lastUpdate?.downloadUrl : lastUpdate?.downloadUrl ?? lastUpdate?.bundleDownloadUrl;
+      const url = target === "repository" ? repositoryUrl() : target === "release" ? lastUpdate?.releaseUrl : target === "download" && lastUpdate?.updateAvailable ? downloadCandidate : void 0;
       if (!url)
         throw new AppError(
           "UPDATE_LINK",
           "\u8BF7\u5148\u68C0\u67E5\u66F4\u65B0\uFF0C\u518D\u6253\u5F00\u53EF\u7528\u7684\u53D1\u5E03\u9875\u6216\u5B89\u88C5\u5305\u3002"
         );
-      const error = await shell.openExternal(url);
+      const error = await shell2.openExternal(url);
       if (error)
         throw new AppError(
           "BROWSER_OPEN",
@@ -9656,7 +9887,7 @@ async function dispatch(op, payload, progress, signal) {
     }
     case "comfy.open": {
       const url = normalizeComfyUrl(payload?.url);
-      const error = await shell.openExternal(url);
+      const error = await shell2.openExternal(url);
       if (error)
         throw new AppError(
           "BROWSER_OPEN",
@@ -9678,25 +9909,25 @@ async function onMessage(event) {
     if (message.direction !== "request" || !relightFullscreenAllowed.has(message.op))
       return;
     const modal = relightModal;
-    const response2 = {
+    const response = {
       channel: "comfdex:v1",
       direction: "response",
       id: message.id,
       ok: true
     };
     if (message.op === "relight.fullscreen.init") {
-      response2.result = modal?.payload ?? null;
+      response.result = modal?.payload ?? null;
     } else if (message.op === "relight.fullscreen.sync") {
       if (modal && message.payload?.state) modal.latestState = message.payload.state;
-      response2.result = { ok: true };
+      response.result = { ok: true };
     } else if (message.op === "relight.fullscreen.finish") {
       if (modal) {
         if (message.payload?.state) modal.latestState = message.payload.state;
         modal.action = message.payload?.action === "apply" ? "apply" : "back";
       }
-      response2.result = { ok: true };
+      response.result = { ok: true };
       try {
-        modal?.view?.postMessage(response2, "*");
+        modal?.view?.postMessage(response, "*");
       } catch {
       }
       try {
@@ -9706,11 +9937,19 @@ async function onMessage(event) {
       return;
     }
     try {
-      modal?.view?.postMessage(response2, "*");
+      modal?.view?.postMessage(response, "*");
     } catch {
     }
     return;
   }
+  const sender = view;
+  return handleHostMessage(message, (data) => {
+    if (view === sender) sender?.postMessage(data, "*");
+  });
+}
+async function handleHostMessage(message, send) {
+  if (!message || message.channel !== "comfdex:v1" || typeof message.id !== "string" || !/^cd-[0-9]+-[0-9]+$/.test(message.id))
+    return;
   if (message.direction === "cancel") {
     chatRequests.get(message.id)?.abort();
     return;
@@ -9724,10 +9963,9 @@ async function onMessage(event) {
     direction: "response",
     id: message.id
   };
-  const sender = view;
   const post = (data) => {
     try {
-      if (view === sender) sender?.postMessage(data, "*");
+      send(data);
     } catch {
     }
   };
@@ -9770,7 +10008,7 @@ function create() {
   });
   view.setAttribute("src", "plugin:/webview/index.html");
 }
-entrypoints.setup({
+entrypoints2?.setup({
   panels: {
     "comfdex-panel": {
       create,

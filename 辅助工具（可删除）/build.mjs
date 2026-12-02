@@ -48,7 +48,7 @@ await build({
   jsx: "automatic",
 });
 await build({
-  entryPoints: [path.join(root, "src/host/index.ts")],
+  entryPoints: [path.join(root, "src/host/uxp-entry.ts")],
   outfile: path.join(plugin, "host.js"),
   bundle: true,
   minify: false,

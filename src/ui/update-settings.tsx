@@ -1,5 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
-import { PLUGIN_VERSION, UPDATE_REPOSITORY } from "../core/updates";
+import {
+  hasAutoUpdatePackage,
+  PLUGIN_VERSION,
+  UPDATE_REPOSITORY,
+} from "../core/updates";
 import type { UpdateRelease } from "../core/updates";
 import { readableError } from "../core/errors";
 import { isPhotoshopHost, requestHost } from "../services/bridge";
@@ -16,6 +20,8 @@ export function UpdateSettings({ active = true }: { active?: boolean }) {
   const [pollId, setPollId] = useState(0);
   const inFlight = useRef(false);
   const native = isPhotoshopHost();
+  const desktop = window.comfdexDesktop === true;
+  const canInstall = hasAutoUpdatePackage(release, desktop);
   const updating =
     launching ||
     !!(
@@ -129,7 +135,7 @@ export function UpdateSettings({ active = true }: { active?: boolean }) {
               <Icon name="refresh" size={14} spin={checking} />
               {checking ? "检查中…" : "检查更新"}
             </button>
-            {release?.updateAvailable && release.downloadUrl && (
+            {canInstall && (
               <button
                 className="secondary-button"
                 disabled={opening || checking || updating}
@@ -167,9 +173,16 @@ export function UpdateSettings({ active = true }: { active?: boolean }) {
                   发布于 {new Date(release.publishedAt).toLocaleDateString()}
                 </p>
               )}
-              {release.updateAvailable && !release.downloadUrl && (
+              {release.updateAvailable && release.bundleDownloadUrl && (
                 <p className="settings-caption">
-                  该版本尚未附带插件安装包，请到发布页查看。
+                  自动更新将使用同一联合包同时更新本机已安装的 Photoshop 插件与桌面版，并保留现有配置、凭据与快捷方式。
+                </p>
+              )}
+              {release.updateAvailable && !canInstall && (
+                <p className="settings-caption">
+                  {desktop
+                    ? "该版本尚未附带联合更新包，请到发布页查看。"
+                    : "该版本尚未附带插件安装包，请到发布页查看。"}
                 </p>
               )}
               {release.notes && (

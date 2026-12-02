@@ -1,4 +1,4 @@
-name: Publish plugin release
+name: Publish Comfdex release
 on:
   push:
     tags: ['v*']
@@ -28,13 +28,28 @@ jobs:
       - run: npm run test:updater
       - run: npm run verify:updates
       - run: npm run package:plugins
-      - name: Publish installation package and checksum
+      - run: npm run package:desktop
+      - run: npm run package:update
+      - name: Build Windows all-in-one installer
+        env:
+          COMFDEX_RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $version = $env:COMFDEX_RELEASE_TAG.Substring(1)
+          node package-installer.mjs --out "交付归档/Comfdex-$version-Windows-AllInOne.exe" --sha256
+      - run: node verify-desktop.mjs
+      - name: Publish unified update bundle, installation packages and checksums
         working-directory: .
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           COMFDEX_RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          $taskAssets = Get-ChildItem -LiteralPath '辅助工具（可删除）/交付归档' -File | Where-Object { $_.Name -match '-PLUGINS\.zip(\.sha256)?$' } | ForEach-Object { $_.FullName }
-          if ($taskAssets.Count -ne 2) { throw 'Expected exactly one installation archive and its SHA256 checksum.' }
-          gh release create $env:COMFDEX_RELEASE_TAG @taskAssets --title "Comfdex $env:COMFDEX_RELEASE_TAG" --notes-file '辅助工具（可删除）/发布文档/release-notes.md' --verify-tag --latest
+          $version = $env:COMFDEX_RELEASE_TAG.Substring(1)
+          $plugin = "辅助工具（可删除）/交付归档/Comfdex-$version-PLUGINS.zip"
+          $bundle = "辅助工具（可删除）/交付归档/Comfdex-$version-Windows-Update.zip"
+          $allInOne = "辅助工具（可删除）/交付归档/Comfdex-$version-Windows-AllInOne.exe"
+          $desktop = "辅助工具（可删除）/桌面交付/Comfdex-Desktop-$version-Windows-x64.exe"
+          foreach ($file in @($plugin, "$plugin.sha256", $bundle, "$bundle.sha256", $allInOne, "$allInOne.sha256", $desktop, "$desktop.sha256")) {
+            if (!(Test-Path -LiteralPath $file)) { throw "Missing release asset: $file" }
+          }
+          gh release create $env:COMFDEX_RELEASE_TAG $allInOne "$allInOne.sha256" $bundle "$bundle.sha256" $plugin "$plugin.sha256" $desktop "$desktop.sha256" --title "Comfdex $env:COMFDEX_RELEASE_TAG" --notes-file '辅助工具（可删除）/发布文档/release-notes.md' --verify-tag --latest

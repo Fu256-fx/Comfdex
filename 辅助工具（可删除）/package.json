@@ -1,11 +1,14 @@
 {
   "name": "comfdex-development-tools",
-  "version": "1.0.7",
+  "version": "1.0.11",
   "private": true,
   "type": "module",
   "license": "GPL-3.0-only",
   "scripts": {
     "build": "node build.mjs",
+    "build:desktop": "node desktop.mjs build",
+    "start:desktop": "node desktop.mjs start",
+    "package:desktop": "node desktop.mjs package",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "node test.mjs",
     "preview": "node preview.mjs",
@@ -15,6 +18,8 @@
     "verify:native-fetch": "node verify-native-fetch.mjs",
     "package": "node package.mjs",
     "package:plugins": "node package-plugins.mjs",
+    "package:update": "node package-update.mjs",
+    "package:installer": "node package-installer.mjs",
     "version:check": "node version.mjs --check",
     "verify:updates": "node verify-updates.mjs",
     "test:updater": "node test-updater.mjs"
@@ -28,6 +33,8 @@
     "@types/node": "22.10.2",
     "@types/react": "18.3.18",
     "@types/react-dom": "18.3.5",
+    "electron": "45.6.0",
+    "electron-builder": "26.18.0",
     "esbuild": "0.25.12",
     "fflate": "0.8.2",
     "playwright": "1.56.1",

@@ -111,8 +111,11 @@ test("automatic update stages the bundled helper and a pinned target, restores p
     await (await staged.getEntry("request.json")).read(),
   );
   assert.equal(request.target, host.plugin.nativePath);
+  assert.equal(request.pluginTarget, host.plugin.nativePath);
+  assert.equal(request.initiator, "plugin");
   assert.equal(request.version, nextVersion);
-  assert.equal(request.protocol, 1);
+  assert.equal(request.protocol, 2);
+  assert.equal(request.preferBundle, false);
   assert.deepEqual(
     await (await staged.getEntry("ComfdexUpdater.exe")).read(),
     new Uint8Array([77, 90, 1, 2]),

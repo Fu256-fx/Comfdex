@@ -13,6 +13,15 @@ import type { ChatProgress } from "../core/prompt-chat";
 declare global {
   interface Window {
     uxpHost?: { postMessage(message: unknown): void };
+    comfdexDesktop?: true;
+    comfdexDesktopWindow?: {
+      alwaysOnTop(enabled?: boolean): Promise<boolean>;
+      syncTitleBar?(palette: {
+        color: string;
+        symbolColor: string;
+        background: string;
+      }): Promise<boolean>;
+    };
   }
 }
 export type HostOperation =
@@ -69,6 +78,7 @@ export type HostOperation =
   | "cloud.start"
   | "cloud.preview"
   | "cloud.open"
+  | "cloud.save"
   | "cloud.writeSelection"
   | "cloud.restore"
   | "cloud.end";
@@ -84,6 +94,7 @@ const pending = new Map<
   }
 >();
 window.addEventListener("message", (event) => {
+  if (window.comfdexDesktop && event.source) return;
   const data = event.data;
   if (
     !data ||

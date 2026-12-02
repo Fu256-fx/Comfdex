@@ -7,6 +7,7 @@ import {
 import { miniMaxRegion } from "../services/minimax";
 import {
   decodeStoredCredential,
+  readServiceCredential,
   readStoredCredential,
 } from "../services/credentials";
 
@@ -105,6 +106,8 @@ export async function configureApi(
   return {
     state: next,
     service,
-    hasKey: replacement !== undefined || previousTarget !== undefined,
+    hasKey:
+      replacement !== undefined ||
+      (await readServiceCredential(secure, service)) !== undefined,
   };
 }

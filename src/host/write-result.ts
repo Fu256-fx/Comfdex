@@ -19,6 +19,8 @@ export async function writeResult(
   name: string,
   options: ResultWriteOptions = {},
 ): Promise<number> {
+  if (photoshop.external)
+    return photoshop.external.writeResult(sessionId, source, target, image, name, options);
   let failure: unknown;
   try {
     return await photoshop.core.executeAsModal(

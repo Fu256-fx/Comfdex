@@ -27,3 +27,4 @@ jobs:
       - run: npm run verify:updates
       - run: npm run verify:ui
       - run: npm run package:plugins
+      - run: npm run build:desktop

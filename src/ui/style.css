@@ -1,22 +1,22 @@
 :root {
   color-scheme: dark;
   /* Core palette — PS Blue (Default) */
-  --cd-bg: #12151b;
-  --cd-nav-bg: #161a22;
-  --cd-footer-bg: #141820;
-  --cd-surface: #191e27;
-  --cd-surface-hover: #212834;
-  --cd-panel-bg: #181d26;
-  --cd-control-bg: #11141a;
-  --cd-dialog-bg: #181c24;
-  --cd-elevated-bg: #222936;
-  --cd-secondary-bg: #1f2632;
-  --cd-secondary-hover: #283142;
+  --cd-bg: #11141b;
+  --cd-nav-bg: #151922;
+  --cd-footer-bg: #131720;
+  --cd-surface: #1a202b;
+  --cd-surface-hover: #222a38;
+  --cd-panel-bg: #181d27;
+  --cd-control-bg: #10131a;
+  --cd-dialog-bg: #181d26;
+  --cd-elevated-bg: #232b39;
+  --cd-secondary-bg: #202735;
+  --cd-secondary-hover: #293345;
 
   /* Borders & dividers — hairline precision */
-  --cd-border: rgba(214, 226, 255, 0.1);
-  --cd-border-strong: rgba(154, 188, 255, 0.28);
-  --cd-divider: rgba(214, 226, 255, 0.07);
+  --cd-border: rgba(214, 228, 255, 0.105);
+  --cd-border-strong: rgba(154, 188, 255, 0.3);
+  --cd-divider: rgba(214, 228, 255, 0.072);
   --cd-specular: rgba(255, 255, 255, 0.04);
 
   /* Typography colors — WCAG AA+ contrast */

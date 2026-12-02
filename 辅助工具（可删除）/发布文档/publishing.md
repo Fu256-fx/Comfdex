@@ -23,6 +23,7 @@ npm.cmd test
 npm.cmd run test:updater
 npm.cmd run verify:updates
 npm.cmd run package:plugins
+npm.cmd run package:desktop
 cd ..
 git add .
 git commit -m "Release 0.0.28"
@@ -31,7 +32,7 @@ git tag v0.0.28
 git push origin v0.0.28
 ```
 
-GitHub Actions 会检查标签与版本是否一致、构建并验证插件，再创建正式 Release，附上 `Comfdex-0.0.28-PLUGINS.zip` 和同名 `.sha256` 文件。检查 Actions 成功后，用户点击插件「设置 → 更新 → 检查更新」即可发现新版。
+GitHub Actions 会检查标签与版本是否一致，把 Photoshop 插件 ZIP、Windows 桌面安装包和各自的 SHA-256 文件放进同一个正式 Release。插件用户可以在「设置 → 更新」中安装新版。桌面用户从同一发布页选择 Windows 安装包。
 
 `src/release.json` 是界面与宿主共用的版本及更新仓库配置。版本脚本同时更新 manifest、开发包和锁文件，构建前会检查一致性。不要只修改界面文字或上传 GitHub 自动生成的源码压缩包充当安装包。
 

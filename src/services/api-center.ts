@@ -9,6 +9,7 @@ import type { ImageGenerationRequest } from "./image-api";
 import { imageServiceError } from "./image-errors";
 import { readChatStream } from "./chat-stream";
 import { chatThinkingOptions } from "./chat-thinking";
+import { DEEPSEEK_BASE_URL, LEGACY_DEEPSEEK_BASE_URL } from "./deepseek";
 export type ApiCapability = "chat" | "vision" | "image-generate" | "image-edit";
 export type ApiProtocol = "openai-compatible" | "google-genai" | "grsai";
 export interface ApiModel {
@@ -76,6 +77,13 @@ export function normalizeApiUrl(value: string): string {
     );
   return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
 }
+function serviceBaseUrl(service: ApiService): string {
+  const baseUrl = normalizeApiUrl(service.baseUrl);
+  return service.protocol === "openai-compatible" &&
+    baseUrl === LEGACY_DEEPSEEK_BASE_URL
+    ? DEEPSEEK_BASE_URL
+    : baseUrl;
+}
 export function validateApiService(value: unknown): ApiService {
   const service = value as ApiService;
   if (
@@ -115,7 +123,7 @@ export function validateApiService(value: unknown): ApiService {
   return {
     id: service.id,
     name: service.name.trim().slice(0, 80),
-    baseUrl: normalizeApiUrl(service.baseUrl),
+    baseUrl: serviceBaseUrl(service),
     protocol: service.protocol,
     models,
     ...(typeof service.preferredModelId === "string" &&
@@ -149,7 +157,7 @@ export class ApiCenter {
 // Requests are pinned to the saved service and never follow credential-bearing redirects.
 export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
   get baseUrl(): string {
-    return normalizeApiUrl(this.service.baseUrl);
+    return serviceBaseUrl(this.service);
   }
   constructor(
     private service: ApiService,

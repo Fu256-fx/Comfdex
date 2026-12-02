@@ -15,20 +15,20 @@ const variants = [
   {
     id: "codex",
     label: "Codex 墨黑",
-    caption: "墨黑 / 薄荷绿",
-    color: "#8bd5b1",
+    caption: "纯黑石墨 / 翡翠绿",
+    color: "#20c988",
   },
   {
     id: "claude",
     label: "Claude 暖炭",
-    caption: "暖炭 / 陶土橙",
-    color: "#df9373",
+    caption: "温润石炭 / 陶土珊瑚",
+    color: "#e07b5a",
   },
   {
     id: "harness",
     label: "DeepSeek Harness 灰黑",
-    caption: "中性灰黑",
-    color: "#b9bcc4",
+    caption: "极简钛灰",
+    color: "#d4d8e2",
   },
   {
     id: "ps-blue",
@@ -188,7 +188,7 @@ try {
   assert.equal(
     await page
       .getByRole("status")
-      .filter({ hasText: "your are absolutely right！" })
+      .filter({ hasText: "You are absolutely right!" })
       .count(),
     0,
   );
@@ -197,7 +197,7 @@ try {
     .click({ clickCount: 3 });
   await page
     .getByRole("status")
-    .filter({ hasText: "your are absolutely right！" })
+    .filter({ hasText: "You are absolutely right!" })
     .waitFor();
   await page.screenshot({
     path: path.join(output, "claude-easter-egg.png"),
@@ -214,7 +214,7 @@ try {
   assert.equal(
     await page
       .getByRole("status")
-      .filter({ hasText: "your are absolutely right！" })
+      .filter({ hasText: "You are absolutely right!" })
       .count(),
     0,
   );

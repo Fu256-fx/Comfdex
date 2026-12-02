@@ -1,6 +1,7 @@
 import { AppError, readableError } from "../core/errors";
 import { createUuid } from "../core/id";
-import type { BasicJob } from "../types";
+import type { BasicJob, ReferenceImage } from "../types";
+import type { CloudSource } from "../core/cloud-source";
 import type { ApiDiscoveryAdapter } from "../services/api-center";
 import type { GrsTask } from "../services/grsai";
 import type { ImageCache } from "./image-cache";
@@ -21,9 +22,20 @@ export interface CloudRequest {
 }
 export interface CloudJob extends BasicJob {
   hasImage: boolean;
+  hasPhotoshopSource?: boolean;
   serviceId?: string;
   modelId?: string;
 }
+export interface CloudOutput {
+  write(
+    bytes: Uint8Array,
+    mime: string,
+    source: CloudSource | null,
+    color: boolean | ResultWriteOptions,
+  ): Promise<CloudWriteReceipt>;
+  open(file: any): Promise<void>;
+}
+export type CloudStartResult = CloudJob & { sourceImage?: ReferenceImage };
 
 export class CloudJobs {
   private job: CloudJob | null = null;
@@ -39,10 +51,13 @@ export class CloudJobs {
   private writeRequestId = "";
   private writeReceipt?: CloudWriteReceipt;
   private writeBlocked = false;
+  private source?: CloudSource | null;
+  private sourceImage?: ReferenceImage;
   constructor(
     private photoshop: any,
     private cache: ImageCache,
     private adapterFor: (id: string) => Promise<ApiDiscoveryAdapter>,
+    private output?: CloudOutput,
   ) {}
   private ended(): boolean {
     return this.ending || this.job?.status === "cancelled";
@@ -107,6 +122,7 @@ export class CloudJobs {
           bytes[9] === 69;
         if (!png && !jpg && !gif && !webp) continue;
         this.bytes = bytes;
+        this.source = null;
         this.file = file;
         this.mime = png
           ? "image/png"
@@ -122,7 +138,7 @@ export class CloudJobs {
           hasImage: true,
           canRetry: false,
           progress: 100,
-          message: "已恢复最近的云端缓存结果，可点击图片回传选区。",
+          message: "已恢复最近的云端缓存结果。",
         };
         return this.get();
       } catch {
@@ -139,6 +155,8 @@ export class CloudJobs {
     this.remote = undefined;
     this.writeReceipt = undefined;
     this.writeRequestId = "";
+    this.source = undefined;
+    this.sourceImage = undefined;
     if (this.job) {
       this.job.hasImage = false;
       if (this.job.status === "completed")
@@ -148,9 +166,17 @@ export class CloudJobs {
   private state(status: BasicJob["status"], message: string) {
     if (this.job && !this.ended()) Object.assign(this.job, { status, message });
   }
-  start(request: CloudRequest): CloudJob {
-    if (this.request?.requestId === request.requestId && this.job)
-      return this.get()!;
+  accepted(requestId: string): CloudStartResult | undefined {
+    if (requestId && this.request?.requestId === requestId && this.job)
+      return { ...this.get()!, sourceImage: this.sourceImage };
+  }
+  start(
+    request: CloudRequest,
+    source?: CloudSource | null,
+    sourceImage?: ReferenceImage,
+  ): CloudStartResult {
+    const accepted = this.accepted(request.requestId);
+    if (accepted) return accepted;
     if (
       this.runActive ||
       this.writePromise ||
@@ -164,6 +190,8 @@ export class CloudJobs {
     if (!request.requestId || !request.serviceId)
       throw new AppError("CLOUD_INPUT", "请先选择服务与模型。");
     this.request = { ...request };
+    this.source = source;
+    this.sourceImage = sourceImage;
     this.bytes = undefined;
     this.file = undefined;
     this.remote = undefined;
@@ -176,6 +204,7 @@ export class CloudJobs {
       status: "validating",
       message: "正在连接图像服务…",
       hasImage: false,
+      hasPhotoshopSource: !!source,
       serviceId: request.serviceId,
       modelId: request.modelId,
       canRetry: false,
@@ -189,7 +218,7 @@ export class CloudJobs {
             error instanceof AppError ? error.code : "CLOUD_ERROR";
       })
       .finally(() => this.finishRun());
-    return this.get()!;
+    return { ...this.get()!, sourceImage };
   }
   private async run() {
     const adapter = await this.adapterFor(this.request!.serviceId);
@@ -436,6 +465,11 @@ export class CloudJobs {
     chunks.push(chunk);
     return { dataUrl: `data:${this.mime};base64,${chunks.join("")}` };
   }
+  image(id: string) {
+    if (!this.job?.hasImage || this.job.id !== id || !this.bytes)
+      throw new AppError("CLOUD_IMAGE", "当前没有可保存的结果。");
+    return { bytes: this.bytes, mime: this.mime };
+  }
   async writeSelection(
     id: string,
     requestId: string,
@@ -471,14 +505,22 @@ export class CloudJobs {
       return { ...this.writeReceipt, bounds: { ...this.writeReceipt.bounds } };
     this.writeRequestId = requestId;
     this.writeReceipt = undefined;
-    this.writePromise = writeCloudSelection(
-      this.photoshop,
-      sessionId,
-      this.cache,
-      this.bytes,
-      this.mime,
-      naturalColor,
-    );
+    this.writePromise = this.output
+      ? this.output.write(
+          this.bytes,
+          this.mime,
+          this.source ?? null,
+          naturalColor,
+        )
+      : writeCloudSelection(
+          this.photoshop,
+          sessionId,
+          this.cache,
+          this.bytes,
+          this.mime,
+          naturalColor,
+          this.source,
+        );
     try {
       const receipt = await this.writePromise;
       this.writeReceipt = receipt;
@@ -496,10 +538,12 @@ export class CloudJobs {
       throw new AppError("TASK_BUSY", "正在回传图片，请等待完成。");
     if (!this.job || this.job.id !== id || !this.file)
       throw new AppError("GRS_IMAGE", "当前没有可打开结果。");
-    await this.photoshop.core.executeAsModal(
-      () => this.photoshop.app.open(this.file),
-      { commandName: "Comfdex 打开云端生成图片" },
-    );
+    if (this.output) await this.output.open(this.file);
+    else
+      await this.photoshop.core.executeAsModal(
+        () => this.photoshop.app.open(this.file),
+        { commandName: "Comfdex 打开云端生成图片" },
+      );
     return { opened: true };
   }
 }

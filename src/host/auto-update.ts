@@ -1,7 +1,8 @@
 import { AppError } from "../core/errors";
 import { createUuid } from "../core/id";
-import { stableVersion } from "../core/updates";
+import { hasAutoUpdatePackage, stableVersion } from "../core/updates";
 import type { UpdateRelease } from "../core/updates";
+import type { UpdaterPlatform } from "./platform";
 
 export interface AutoUpdateStatus {
   phase:
@@ -23,10 +24,17 @@ export class AutoUpdater {
   constructor(
     private storage: any,
     private shell: any,
+    private updaterPlatform?: UpdaterPlatform,
   ) {}
 
+  private async stagingRoot(): Promise<any> {
+    if (this.updaterPlatform?.getStagingFolder)
+      return this.updaterPlatform.getStagingFolder();
+    return this.storage.localFileSystem.getDataFolder();
+  }
+
   async status(): Promise<AutoUpdateStatus | null> {
-    const data = await this.storage.localFileSystem.getDataFolder();
+    const data = await this.stagingRoot();
     const active = (await data.getEntries()).find(
       (entry: any) => entry.name === "comfdex-update-active.json",
     );
@@ -67,15 +75,19 @@ export class AutoUpdater {
   }
 
   async launch(release: UpdateRelease | undefined): Promise<AutoUpdateStatus> {
-    if (!release?.updateAvailable || !release.downloadUrl)
+    const isDesktop = this.updaterPlatform?.initiator === "desktop";
+    if (!hasAutoUpdatePackage(release, isDesktop))
       throw new AppError(
         "UPDATE_NOT_READY",
-        "请先检查更新，并确认新版附有插件安装包。",
+        isDesktop
+          ? "请先检查更新，并确认新版附有联合更新包。"
+          : "请先检查更新，并确认新版附有插件安装包。",
       );
     if (this.launching)
       throw new AppError("UPDATE_BUSY", "正在启动自动更新，请稍候。");
     this.launching = true;
     let statusFile: any;
+    const nextVersion = stableVersion(release!.latestVersion);
     try {
       const existing = await this.status();
       if (
@@ -83,43 +95,86 @@ export class AutoUpdater {
         !["completed", "cancelled", "failed"].includes(existing.phase)
       )
         return existing;
-      const plugin = await this.storage.localFileSystem.getPluginFolder();
-      const target = plugin.nativePath;
-      if (typeof target !== "string" || !/^[a-zA-Z]:\\/.test(target))
-        throw new AppError(
-          "UPDATE_PLATFORM",
-          "自动安装目前支持 Windows 版 Photoshop。",
+
+      let requestPayload: Record<string, unknown>;
+      let executableBytes: Uint8Array | ArrayBuffer;
+      let configText: string;
+      let launchExecutable: (exePath: string, reason: string) => Promise<string>;
+      let launchReason: string;
+
+      if (isDesktop && this.updaterPlatform) {
+        const desktopTarget = this.updaterPlatform.desktopTarget;
+        if (typeof desktopTarget !== "string" || !/^[a-zA-Z]:\\/.test(desktopTarget))
+          throw new AppError(
+            "UPDATE_PLATFORM",
+            "自动更新仅支持已打包的 Windows 桌面版。",
+          );
+        const helper = await this.updaterPlatform.readHelper();
+        executableBytes = helper.executable;
+        configText = helper.config;
+        requestPayload = {
+          protocol: 2,
+          initiator: "desktop",
+          desktopTarget,
+          ...(this.updaterPlatform.desktopUserDataDir
+            ? { desktopUserDataDir: this.updaterPlatform.desktopUserDataDir }
+            : {}),
+          version: nextVersion,
+          preferBundle: true,
+        };
+        launchExecutable = (exePath, reason) =>
+          this.updaterPlatform!.launch(exePath, reason);
+        launchReason =
+          "启动 Comfdex 联合更新程序，自动下载并校验新版；保存工作并退出正在运行的 Comfdex 桌面版和 Photoshop 后自动备份及同时更新，不会强制关闭文档。";
+      } else {
+        const plugin = await this.storage.localFileSystem.getPluginFolder();
+        const target = plugin.nativePath;
+        if (typeof target !== "string" || !/^[a-zA-Z]:\\/.test(target))
+          throw new AppError(
+            "UPDATE_PLATFORM",
+            "自动安装目前支持 Windows 版 Photoshop。",
+          );
+        const helper = await plugin.getEntry("updater/ComfdexUpdater.exe");
+        const helperConfig = await plugin.getEntry(
+          "updater/ComfdexUpdater.exe.config",
         );
-      const helper = await plugin.getEntry("updater/ComfdexUpdater.exe");
-      const data = await this.storage.localFileSystem.getDataFolder();
+        executableBytes = await helper.read({
+          format: this.storage.formats.binary,
+        });
+        configText = await helperConfig.read();
+        requestPayload = {
+          protocol: 2,
+          initiator: "plugin",
+          target,
+          pluginTarget: target,
+          version: nextVersion,
+          preferBundle: Boolean(release!.bundleDownloadUrl),
+        };
+        launchExecutable = (exePath, reason) =>
+          this.shell.openPath(exePath, reason);
+        launchReason =
+          "启动 Comfdex 更新程序，自动下载并校验新版；保存工作并退出 Photoshop（及运行中的桌面版）后自动备份及安装，不会强制关闭文档。";
+      }
+
+      const data = await this.stagingRoot();
       const folder = await data.createFolder(`comfdex-update-${createUuid()}`);
       const executable = await folder.createFile("ComfdexUpdater.exe", {
         overwrite: true,
       });
-      await executable.write(
-        await helper.read({ format: this.storage.formats.binary }),
-        { format: this.storage.formats.binary },
-      );
-      const request = await folder.createFile("request.json", {
-        overwrite: true,
+      await executable.write(executableBytes, {
+        format: this.storage.formats.binary,
       });
-      const helperConfig = await plugin.getEntry(
-        "updater/ComfdexUpdater.exe.config",
-      );
       const configFile = await folder.createFile("ComfdexUpdater.exe.config", {
         overwrite: true,
       });
-      await configFile.write(await helperConfig.read());
-      await request.write(
-        JSON.stringify({
-          protocol: 1,
-          target,
-          version: stableVersion(release.latestVersion),
-        }),
-      );
+      await configFile.write(configText);
+      const request = await folder.createFile("request.json", {
+        overwrite: true,
+      });
+      await request.write(JSON.stringify(requestPayload));
       const initial: AutoUpdateStatus = {
         phase: "starting",
-        version: release.latestVersion,
+        version: nextVersion,
         message: "正在启动更新程序…",
       };
       statusFile = await folder.createFile("status.json", { overwrite: true });
@@ -128,10 +183,7 @@ export class AutoUpdater {
         overwrite: true,
       });
       await active.write(JSON.stringify({ folder: folder.name }));
-      const error = await this.shell.openPath(
-        executable.nativePath,
-        "启动 Comfdex 更新程序，自动下载并校验新版；保存工作并退出 Photoshop 后自动备份及安装，不会强制关闭文档。",
-      );
+      const error = await launchExecutable(executable.nativePath, launchReason);
       if (error)
         throw new AppError(
           "UPDATE_LAUNCH",
@@ -144,7 +196,7 @@ export class AutoUpdater {
           .write(
             JSON.stringify({
               phase: "failed",
-              version: release.latestVersion,
+              version: nextVersion,
               message: "更新程序未启动，请重试。",
             }),
           )
@@ -152,7 +204,7 @@ export class AutoUpdater {
       if (error instanceof AppError) throw error;
       throw new AppError(
         "UPDATE_LAUNCH",
-        "无法准备自动更新程序，请重新加载插件后重试。",
+        "无法准备自动更新程序，请重新加载应用后重试。",
       );
     } finally {
       this.launching = false;

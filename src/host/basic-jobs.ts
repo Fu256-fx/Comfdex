@@ -632,7 +632,9 @@ export class BasicJobs {
       : undefined;
     let captured: PixelCapture;
     if (source && !inputNodes.length) {
-      const current = this.photoshop.app.documents.length
+      const current = this.photoshop.external
+        ? (await this.photoshop.external.inspect(this.sessionId)).document
+        : this.photoshop.app.documents.length
         ? inspectDocument(this.photoshop.app.activeDocument, this.sessionId)
         : undefined;
       const expected = source.document;

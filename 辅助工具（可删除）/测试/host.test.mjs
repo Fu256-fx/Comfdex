@@ -138,6 +138,10 @@ test("host bridge isolates configuration, keeps credentials out of JSON/response
     clearTimeout,
     fetch: async (url, init) => {
       networkCalls++;
+      if (url === "https://api.deepseek.com/v1/models") {
+        assert.equal(init.headers.Authorization, "Bearer fake-test-credential");
+        return Response.json({ data: [{ id: "deepseek-chat" }] });
+      }
       if (String(url).endsWith("/object_info"))
         return Response.json({ LoadImage: {} });
       if (
@@ -406,6 +410,24 @@ test("host bridge isolates configuration, keeps credentials out of JSON/response
     "LOCAL_ONLY",
   );
   assert.equal(networkCalls, callsBeforeBlockedChat);
+  const oldDeepSeek = {
+    ...service, id: "deepseek-default", name: "DeepSeek", baseUrl: "https://api.deepseek.com",
+  };
+  const oldDeepSeekKey = `comfdex.api.v1.${oldDeepSeek.id}.${encodeURIComponent(oldDeepSeek.baseUrl)}`;
+  const newDeepSeekUrl = oldDeepSeek.baseUrl + "/v1";
+  const newDeepSeekKey = `comfdex.api.v1.${oldDeepSeek.id}.${encodeURIComponent(newDeepSeekUrl)}`;
+  files.set("comfdex-state-v1.json", JSON.stringify({ ...state, apiServices: [oldDeepSeek] }));
+  secrets.set(oldDeepSeekKey, "fake-test-credential");
+  assert.equal((await send("state.load")).result.apiServices[0].baseUrl, newDeepSeekUrl);
+  assert.equal((await send("api.key.status", { id: oldDeepSeek.id })).result.configured, true);
+  assert.equal((await send("api.configure", { service: oldDeepSeek })).result.hasKey, true);
+  assert.equal((await send("api.models", { id: oldDeepSeek.id })).result.models[0].id, "deepseek-chat");
+  assert.equal((await send("api.key.set", { id: oldDeepSeek.id, key: "fake-test-credential" })).ok, true);
+  assert.equal(secrets.has(newDeepSeekKey), true);
+  assert.equal((await send("api.key.remove", { id: oldDeepSeek.id })).ok, true);
+  assert.equal(secrets.has(oldDeepSeekKey), false);
+  assert.equal(secrets.has(newDeepSeekKey), false);
+  assert.equal((await send("api.key.status", { id: oldDeepSeek.id })).result.configured, false);
   assert.ok(
     responses.every(
       (response) => !JSON.stringify(response).includes("fake-test-credential"),

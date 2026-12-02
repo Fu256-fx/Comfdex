@@ -39,6 +39,34 @@ export interface NaturalColorReference {
   sample?: ColorSample;
   reason?: string;
 }
+export function colorSample(image: RgbaImage, mask?: Uint8Array): ColorSample {
+  const scale = Math.min(1, 360 / Math.max(image.width, image.height));
+  const width = Math.max(1, Math.round(image.width * scale));
+  const height = Math.max(1, Math.round(image.height * scale));
+  const data = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    const sy = Math.floor(((y + 0.5) * image.height) / height);
+    for (let x = 0; x < width; x++) {
+      const sx = Math.floor(((x + 0.5) * image.width) / width);
+      const pixel = sy * image.width + sx;
+      const from = pixel * 4;
+      const to = (y * width + x) * 4;
+      const opacity = (image.pixels[from + 3] * (mask?.[pixel] ?? 255)) / 255;
+      data[to + 3] = Math.round(opacity);
+      if (opacity >= 220) data.set(image.pixels.subarray(from, from + 3), to);
+    }
+  }
+  return { data, width, height, components: 4 };
+}
+
+export function referenceFromPixels(
+  image: RgbaImage,
+  mask?: Uint8Array,
+): NaturalColorReference {
+  return image.width >= 32 && image.height >= 32
+    ? { sample: colorSample(image, mask) }
+    : { reason: "回传区域宽高小于 32 像素" };
+}
 export interface NaturalColorResult {
   status: "off" | "applied" | "skipped";
   reason?: string;
@@ -60,8 +88,7 @@ export interface ResultWriteOptions {
 export function naturalColorMessage(result?: NaturalColorResult): string {
   if (result?.status === "off") return "自然校色已关闭。";
   if (result?.status === "applied") return "已完成自然校色。";
-  if (result?.status === "skipped")
-    return `未校色：${result.reason}。`;
+  if (result?.status === "skipped") return `未校色：${result.reason}。`;
   return "";
 }
 export function naturalColorSummary(

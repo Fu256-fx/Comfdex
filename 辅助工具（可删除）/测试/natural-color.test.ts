@@ -635,6 +635,39 @@ test("cloud color matching does not fit generated detail to a uniform gray place
   assert.equal(h.layers[1].pixels[4], image[4]);
 });
 
+test("cloud result targets the original document and retains its captured selection after editing", async () => {
+  const h = host();
+  const another = { id: 44, width: 128, height: 96 };
+  h.ps.app.documents.push(another);
+  h.ps.app.activeDocument = another;
+  h.document.selection = null;
+  const mask = new Uint8Array(64 * 64).fill(255);
+  mask[0] = 0;
+  mask[1] = 128;
+  const source = {
+    document: h.source,
+    bounds: { x: 24, y: 16, width: 64, height: 64 },
+    mask,
+    colorReference: {
+      sample: { data: sample(0), width: 64, height: 64, components: 4 },
+    },
+  };
+  const png = encodePng(sample(12), 64, 64, 4);
+  const receipt = await writeCloudSelection(h.ps, "test", {} as any, png, "image/png", true, source);
+  assert.equal(receipt.documentId, h.document.id);
+  assert.deepEqual(receipt.bounds, source.bounds);
+  assert.equal(receipt.naturalColor?.status, "applied");
+  assert.deepEqual([h.layers[1].pixels[3], h.layers[1].pixels[7]], [0, 128]);
+  assert.equal(h.ps.app.activeDocument, another);
+  assert.equal(h.document.selection, null);
+  assert.equal(h.calls.filter((call) => call.type === "read" && call.request.layerID === undefined).length, 0);
+  h.ps.app.documents = [another];
+  await assert.rejects(writeCloudSelection(h.ps, "test", {} as any, png, "image/png", true, source), {
+    code: "PS_DOCUMENT_CHANGED",
+  });
+  assert.equal(h.layers.length, 4);
+});
+
 test("basic outpaint without real generated overlap skips rather than creating empty curves", async () => {
   const h = host();
   const output = sample(12);

@@ -1,4 +1,7 @@
 import { AppError } from "../core/errors";
+import { credentialStorageKey } from "./api-center";
+import type { ApiService } from "./api-center";
+import { DEEPSEEK_BASE_URL, LEGACY_DEEPSEEK_BASE_URL } from "./deepseek";
 
 export function decodeStoredCredential(value: unknown): string {
   let text: string;
@@ -45,5 +48,33 @@ export async function readStoredCredential(
     return decodeStoredCredential(await secure.getItem(id));
   } catch {
     return undefined;
+  }
+}
+
+function serviceCredentialKeys(service: ApiService): string[] {
+  const keys = [credentialStorageKey(service.id, service.baseUrl)];
+  if (
+    service.protocol === "openai-compatible" &&
+    service.baseUrl === DEEPSEEK_BASE_URL
+  )
+    keys.push(credentialStorageKey(service.id, LEGACY_DEEPSEEK_BASE_URL));
+  return keys;
+}
+
+export async function readServiceCredential(secure: any, service: ApiService) {
+  for (const key of serviceCredentialKeys(service)) {
+    const credential = await readStoredCredential(secure, key);
+    if (credential !== undefined) return credential;
+  }
+}
+
+export async function removeServiceCredential(secure: any, service: ApiService) {
+  for (const key of serviceCredentialKeys(service).reverse()) {
+    try {
+      await secure.getItem(key);
+    } catch {
+      continue;
+    }
+    await secure.removeItem(key);
   }
 }

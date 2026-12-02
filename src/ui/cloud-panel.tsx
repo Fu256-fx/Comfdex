@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { BasicJob, StoredState, ReferenceImage } from "../types";
-import type { CloudJob } from "../host/cloud-jobs";
+import type { CloudJob, CloudStartResult } from "../host/cloud-jobs";
 import type { CloudWriteReceipt } from "../host/write-cloud-selection";
 import { naturalColorMessage } from "../core/natural-color";
 import { ApiCenter } from "../services/api-center";
@@ -52,6 +52,7 @@ export function CloudPanel({
   const [starting, setStarting] = useState(false);
   const [opening, setOpening] = useState(false);
   const [returning, setReturning] = useState(false);
+  const [returned, setReturned] = useState(false);
   const [returnFeedback, setReturnFeedback] = useState<{
     text: string;
     error?: boolean;
@@ -63,17 +64,17 @@ export function CloudPanel({
   const [sourceImage, setSourceImage] = useState<ReferenceImage>();
   const [references, setReferences] = useState<ReferenceImage[]>([]);
   const [imageBusy, setImageBusy] = useState(false);
-  const preparedSource = useRef<string>();
   const requestId = useRef("");
   const native = isPhotoshopHost();
+  const desktop = window.comfdexDesktop === true;
   useEffect(() => {
     const clear = () => {
       setSourceImage(undefined);
       setReferences([]);
       setPreview("");
-      preparedSource.current = undefined;
       requestId.current = "";
       returnToken.current = "";
+      setReturned(false);
       setReturnFeedback(undefined);
     };
     window.addEventListener("comfdex-cache-changed", clear);
@@ -112,10 +113,11 @@ export function CloudPanel({
   }, [active, native, running, cloud?.hasImage]);
   useEffect(() => {
     returnToken.current = "";
+    setReturned(false);
     setReturnFeedback(undefined);
   }, [cloud?.id]);
-  async function returnToSelection() {
-    if (!cloud?.hasImage || resultAction.current) return;
+  async function returnToPhotoshop() {
+    if (!cloud?.hasImage || returned || resultAction.current) return;
     resultAction.current = true;
     setReturning(true);
     setReturnFeedback(undefined);
@@ -126,13 +128,13 @@ export function CloudPanel({
         { id: cloud.id, requestId: returnToken.current },
         120000,
       );
-      returnToken.current = "";
+      setReturned(true);
       setReturnFeedback({
-        text: `已回传到选区。${naturalColorMessage(receipt.naturalColor)}`,
+        text: `已回贴到新图层。${naturalColorMessage(receipt.naturalColor)}`,
       });
     } catch (error) {
       setReturnFeedback({
-        text: `回传失败：${readableError(error)}`,
+        text: `回贴失败。${readableError(error)}`,
         error: true,
       });
     } finally {
@@ -140,12 +142,6 @@ export function CloudPanel({
       resultAction.current = false;
     }
   }
-  useEffect(() => {
-    if (cloud?.id) {
-      requestId.current = "";
-      preparedSource.current = undefined;
-    }
-  }, [cloud?.id]);
   useEffect(() => {
     let alive = true;
     if (!active) return;
@@ -187,48 +183,32 @@ export function CloudPanel({
       alive = false;
     };
   }, [active, state.apiServices, native]);
-  useEffect(() => {
-    let alive = true;
-    if (active && native && useSelection)
-      void requestHost<ReferenceImage>("reference.capture", undefined, 45000)
-        .then((image) => {
-          if (alive) setSourceImage(image);
-        })
-        .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, [active, native, useSelection]);
-  async function imageAction(pick: boolean, source = false) {
+  async function imageAction(pick: boolean, localSource = false) {
     setImageBusy(true);
     setFeedback(undefined);
     try {
-      if (source)
-        setSourceImage(
-          await requestHost<ReferenceImage>(
-            "reference.capture",
+      const images = pick
+        ? await requestHost<ReferenceImage[]>(
+            "reference.pick",
             undefined,
-            45000,
-          ),
-        );
-      else {
-        const images = pick
-          ? await requestHost<ReferenceImage[]>(
-              "reference.pick",
+            300000,
+          )
+        : [
+            await requestHost<ReferenceImage>(
+              "reference.capture",
               undefined,
-              300000,
-            )
-          : [
-              await requestHost<ReferenceImage>(
-                "reference.capture",
-                undefined,
-                45000,
-              ),
-            ];
-        if (references.length + images.length + (useSelection ? 1 : 0) > 6)
-          throw new Error("本次最多使用 6 张图片，请先移除多余参考图。");
-        setReferences((previous) => [...previous, ...images]);
-      }
+              45000,
+            ),
+          ];
+      if (
+        references.length +
+          images.length +
+          (useSelection && !localSource ? 1 : 0) >
+        6
+      )
+        throw new Error("本次最多使用 6 张图片，请先移除多余参考图。");
+      if (localSource && images.length) setUseSelection(false);
+      setReferences((previous) => [...previous, ...images]);
     } catch (error) {
       setFeedback({ text: readableError(error), error: true });
     } finally {
@@ -255,8 +235,6 @@ export function CloudPanel({
     };
   }, [cloud?.id, cloud?.hasImage]);
   function select(key: string) {
-    requestId.current = "";
-    preparedSource.current = undefined;
     setModelKey(key);
     setFeedback(undefined);
     setAspect("auto");
@@ -347,7 +325,7 @@ export function CloudPanel({
             <label className="checkbox-row">
               <input
                 type="checkbox"
-                aria-label="使用 PS 当前选区"
+                aria-label="从 Photoshop 取图"
                 checked={useSelection}
                 disabled={
                   starting ||
@@ -357,16 +335,20 @@ export function CloudPanel({
                 }
                 onChange={(event) => setUseSelection(event.target.checked)}
               />
-              使用 PS 当前选区
+              从 Photoshop 取图
             </label>
-            {useSelection && (
+            {desktop ? (
               <button
                 className="text-button"
-                disabled={!native || imageBusy || starting || running}
-                onClick={() => void imageAction(false, true)}
+                disabled={
+                  imageBusy || starting || running || references.length >= 6
+                }
+                onClick={() => void imageAction(true, true)}
               >
-                刷新选区
+                打开本地图片
               </button>
+            ) : (
+              useSelection && <span>当前选区或整幅画布</span>
             )}
           </div>
           {useSelection && sourceImage && (
@@ -510,18 +492,9 @@ export function CloudPanel({
             setStarting(true);
             setFeedback(undefined);
             try {
-              if (useSelection && !preparedSource.current) {
-                const image = await requestHost<ReferenceImage>(
-                  "reference.capture",
-                  undefined,
-                  45000,
-                );
-                setSourceImage(image);
-                preparedSource.current = image.name;
-              }
               requestId.current ||= createUuid();
-              onJob(
-                await requestHost<CloudJob>(
+              const { sourceImage, ...started } =
+                await requestHost<CloudStartResult>(
                   "cloud.start",
                   {
                     requestId: requestId.current,
@@ -531,17 +504,22 @@ export function CloudPanel({
                     aspectRatio,
                     imageSize: resolution,
                     useSelection,
-                    sourceImage: useSelection
-                      ? preparedSource.current
-                      : undefined,
                     referenceImages: references.map((image) => image.name),
                   },
-                  45000,
-                ),
-              );
+                  120000,
+                );
+              onJob(started);
+              setSourceImage(sourceImage);
               requestId.current = "";
-              preparedSource.current = undefined;
             } catch (error) {
+              if (
+                !(
+                  error instanceof Error &&
+                  "code" in error &&
+                  error.code === "HOST_TIMEOUT"
+                )
+              )
+                requestId.current = "";
               setFeedback({ text: readableError(error), error: true });
             } finally {
               setStarting(false);
@@ -558,18 +536,29 @@ export function CloudPanel({
             <span>生成结果</span>
             <button
               className="text-button"
-              disabled={opening || returning}
+              disabled={opening || returning || starting || running}
               onClick={async () => {
                 if (resultAction.current) return;
                 resultAction.current = true;
                 setOpening(true);
                 setFeedback(undefined);
                 try {
-                  await requestHost("cloud.open", { id: cloud.id }, 45000);
-                  setFeedback({ text: "结果已在 Photoshop 新文档中打开。" });
+                  if (desktop) {
+                    const { saved } = await requestHost<{ saved: boolean }>(
+                      "cloud.save",
+                      { id: cloud.id },
+                      300000,
+                    );
+                    if (saved) setReturnFeedback({ text: "图片已保存。" });
+                  } else {
+                    await requestHost("cloud.open", { id: cloud.id }, 45000);
+                    setReturnFeedback({
+                      text: "结果已在 Photoshop 新文档中打开。",
+                    });
+                  }
                 } catch (error) {
-                  setFeedback({
-                    text: `回传到 Photoshop 失败：${readableError(error)}`,
+                  setReturnFeedback({
+                    text: readableError(error),
                     error: true,
                   });
                 } finally {
@@ -579,7 +568,13 @@ export function CloudPanel({
               }}
             >
               <Icon name="layers" size={14} />
-              {opening ? "正在打开…" : "在 PS 中打开"}
+              {desktop
+                ? opening
+                  ? "正在保存…"
+                  : "保存图片"
+                : opening
+                  ? "正在打开…"
+                  : "在 PS 中打开"}
             </button>
           </div>
           {returnFeedback && (
@@ -591,23 +586,37 @@ export function CloudPanel({
             </p>
           )}
           {preview ? (
-            <button
-              className="cloud-result-action"
-              aria-label="将生成结果回传到当前选区"
-              title="点击图片，回传到 PS 当前选区（新图层）"
-              disabled={returning || opening || !native}
-              aria-busy={returning}
-              onClick={() => void returnToSelection()}
-            >
+            <>
               <img
                 className="cloud-result-image"
                 src={preview}
                 alt="云端生成结果"
               />
-              <span className="cloud-return-hint">
-                {returning ? "正在回传到选区…" : "点击图片，回传到当前选区"}
-              </span>
-            </button>
+              <div className="cloud-result-actions">
+                <button
+                  className="primary-button full"
+                  disabled={
+                    returned ||
+                    returning ||
+                    opening ||
+                    starting ||
+                    running ||
+                    !native
+                  }
+                  aria-busy={returning}
+                  onClick={() => void returnToPhotoshop()}
+                >
+                  <Icon name="layers" size={16} />
+                  {returning
+                    ? "正在回贴…"
+                    : returned
+                      ? "已回贴到新图层"
+                      : cloud.hasPhotoshopSource
+                        ? "回贴到 PS 新图层"
+                        : "回贴到 PS 当前文档"}
+                </button>
+              </div>
+            </>
           ) : (
             <p className="cloud-request-note">正在读取图片…</p>
           )}

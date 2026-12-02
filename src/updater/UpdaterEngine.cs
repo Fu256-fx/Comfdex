@@ -4,91 +4,580 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
+using Microsoft.Win32;
 
 namespace ComfdexUpdate {
   internal sealed class UpdateRequest {
     public int protocol { get; set; }
+    public string initiator { get; set; }
     public string target { get; set; }
+    public string pluginTarget { get; set; }
+    public string desktopTarget { get; set; }
+    public string desktopUserDataDir { get; set; }
     public string version { get; set; }
+    public bool? preferBundle { get; set; }
   }
+
   internal sealed class UpdateStatus {
     public string phase { get; set; }
     public string message { get; set; }
     public string version { get; set; }
     public int percent { get; set; }
   }
-  internal sealed class NeedElevationException : Exception {
-    public NeedElevationException() : base("插件安装目录需要管理员权限，请点击「授权安装」后继续。") {}
+
+  internal sealed class ExtractedPackage {
+    public bool IsBundle { get; set; }
+    public string PluginSource { get; set; }
+    public string DesktopSource { get; set; }
   }
+
+  internal sealed class InstallResult {
+    public bool UpdatedPlugin { get; set; }
+    public bool UpdatedDesktop { get; set; }
+    public string PluginBackup { get; set; }
+    public string DesktopBackup { get; set; }
+    public string FinalPluginTarget { get; set; }
+    public string FinalDesktopTarget { get; set; }
+    public int UpdatedShortcuts { get; set; }
+  }
+
+  internal sealed class ShortcutSnapshot {
+    public string Path { get; set; }
+    public string TargetPath { get; set; }
+    public string WorkingDirectory { get; set; }
+    public string Arguments { get; set; }
+    public string IconLocation { get; set; }
+  }
+
+  internal sealed class NeedElevationException : Exception {
+    public NeedElevationException() : base("安装目录需要管理员权限，请点击「授权安装」后继续。") {}
+  }
+
+  internal static class ShortcutHelper {
+    private static object CreateShell() {
+      Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+      if (shellType == null) return null;
+      return Activator.CreateInstance(shellType);
+    }
+
+    private static string GetString(object comObject, string property) {
+      object value = comObject.GetType().InvokeMember(property, BindingFlags.GetProperty, null, comObject, null);
+      return value as string ?? "";
+    }
+
+    private static void SetString(object comObject, string property, string value) {
+      comObject.GetType().InvokeMember(property, BindingFlags.SetProperty, null, comObject, new object[] { value ?? "" });
+    }
+
+    internal static ShortcutSnapshot Read(string lnkPath) {
+      object shell = null;
+      object shortcut = null;
+      try {
+        shell = CreateShell();
+        if (shell == null) return null;
+        shortcut = shell.GetType().InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
+        if (shortcut == null) return null;
+        return new ShortcutSnapshot {
+          Path = Path.GetFullPath(lnkPath),
+          TargetPath = GetString(shortcut, "TargetPath"),
+          WorkingDirectory = GetString(shortcut, "WorkingDirectory"),
+          Arguments = GetString(shortcut, "Arguments"),
+          IconLocation = GetString(shortcut, "IconLocation"),
+        };
+      } catch {
+        return null;
+      } finally {
+        if (shortcut != null && Marshal.IsComObject(shortcut)) Marshal.FinalReleaseComObject(shortcut);
+        if (shell != null && Marshal.IsComObject(shell)) Marshal.FinalReleaseComObject(shell);
+      }
+    }
+
+    internal static void Write(string lnkPath, string targetPath, string workingDirectory, string arguments, string iconLocation) {
+      object shell = null;
+      object shortcut = null;
+      try {
+        shell = CreateShell();
+        if (shell == null) throw new IOException("无法访问 Windows 快捷方式组件。");
+        shortcut = shell.GetType().InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
+        if (shortcut == null) throw new IOException("无法打开快捷方式：" + lnkPath);
+        SetString(shortcut, "TargetPath", targetPath);
+        SetString(shortcut, "WorkingDirectory", workingDirectory);
+        SetString(shortcut, "Arguments", arguments);
+        if (iconLocation != null) SetString(shortcut, "IconLocation", iconLocation);
+        shortcut.GetType().InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
+      } finally {
+        if (shortcut != null && Marshal.IsComObject(shortcut)) Marshal.FinalReleaseComObject(shortcut);
+        if (shell != null && Marshal.IsComObject(shell)) Marshal.FinalReleaseComObject(shell);
+      }
+    }
+
+    internal static string ExtractUserDataDir(string arguments) {
+      if (String.IsNullOrWhiteSpace(arguments)) return null;
+      Match quoted = Regex.Match(arguments, @"--user-data-dir=""([^""]+)""");
+      if (quoted.Success) return quoted.Groups[1].Value;
+      Match plain = Regex.Match(arguments, @"--user-data-dir=([^\s""]+)");
+      if (plain.Success) return plain.Groups[1].Value;
+      return null;
+    }
+
+    internal static List<ShortcutSnapshot> FindMatching(IEnumerable<string> roots, string targetExe) {
+      var results = new List<ShortcutSnapshot>();
+      var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+      string expected = Path.GetFullPath(targetExe);
+      foreach (string root in roots) {
+        if (String.IsNullOrWhiteSpace(root) || !Directory.Exists(root)) continue;
+        var candidates = new List<string>();
+        try {
+          candidates.AddRange(Directory.GetFiles(root, "*.lnk", SearchOption.TopDirectoryOnly));
+          foreach (string sub in Directory.GetDirectories(root)) {
+            try { candidates.AddRange(Directory.GetFiles(sub, "*.lnk", SearchOption.TopDirectoryOnly)); } catch { }
+          }
+        } catch { continue; }
+        foreach (string lnk in candidates) {
+          string full = Path.GetFullPath(lnk);
+          if (!seen.Add(full)) continue;
+          ShortcutSnapshot snap = Read(full);
+          if (snap == null || String.IsNullOrWhiteSpace(snap.TargetPath)) continue;
+          try {
+            if (String.Equals(Path.GetFullPath(snap.TargetPath), expected, StringComparison.OrdinalIgnoreCase))
+              results.Add(snap);
+          } catch { }
+        }
+      }
+      return results;
+    }
+  }
+
   internal sealed class UpdateEngine {
     internal const string PluginId = "dev.wenzi.comfdex";
-    internal const int MaxArchiveBytes = 32 * 1024 * 1024;
+    internal const string DesktopAppId = "dev.wenzi.comfdex.desktop";
+    internal const string DesktopExecutable = "Comfdex Desktop.exe";
+    internal const long MaxPluginArchiveBytes = 64L * 1024 * 1024;
+    internal const long MaxBundleArchiveBytes = 512L * 1024 * 1024;
+    internal const long MaxSingleFileBytes = 384L * 1024 * 1024;
+    internal const long MaxExtractedBytes = 1024L * 1024 * 1024;
+    internal const int MaxArchiveEntries = 4096;
+
     internal readonly string Work;
     internal readonly UpdateRequest Request;
-    internal string OriginalVersion;
-    internal string RestartPath;
+    internal string PluginTarget;
+    internal string DesktopTarget;
+    internal string DesktopInstallDestination;
+    internal string DesktopRoot;
+    internal string DesktopUserDataDir;
+    internal bool DesktopUsesVersionFolder;
+    internal string OriginalPluginVersion;
+    internal string OriginalDesktopVersion;
+    internal bool NeedsPluginUpdate;
+    internal bool NeedsDesktopUpdate;
+    internal string RestartPhotoshopPath;
+    internal string RestartDesktopPath;
+    internal string RestartDesktopArguments;
+    internal string RegistryPath;
+    internal bool EnableAutoDiscovery = true;
+    internal List<string> ShortcutSearchRoots = null;
     internal Action<UpdateStatus> OnStatus = delegate {};
     internal Func<bool> PhotoshopRunning = IsPhotoshopRunning;
+    internal Func<bool> DesktopRunning;
+    internal Action AfterPluginSwitch = delegate {};
+    internal Action AfterDesktopSwitch = delegate {};
     internal Action AfterSwitch = delegate {};
     internal Func<CancellationToken, Task<byte[]>> FetchPackage = null;
+    internal Func<CancellationToken, Task<string>> FetchPackageFile = null;
     private readonly JavaScriptSerializer json = new JavaScriptSerializer();
+
     internal UpdateEngine(string work, UpdateRequest request) {
       Work = Path.GetFullPath(work);
       Request = request;
+      string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+      if (!String.IsNullOrEmpty(localAppData))
+        RegistryPath = Path.Combine(localAppData, "Comfdex", "installations.json");
+      DesktopRunning = delegate { return IsDesktopRunning(DesktopTarget); };
     }
+
     internal static Version VersionOf(string value) {
-      if (value == null || !Regex.IsMatch(value, @"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")) throw new InvalidDataException("版本号无效。");
+      if (value == null || !Regex.IsMatch(value, @"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$"))
+        throw new InvalidDataException("版本号无效。");
       return new Version(value);
     }
+
+    internal static bool TryVersionOf(string value, out Version version) {
+      version = null;
+      if (value == null || !Regex.IsMatch(value, @"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")) return false;
+      version = new Version(value);
+      return true;
+    }
+
     internal static void NoReparse(string path) {
       for (DirectoryInfo directory = new DirectoryInfo(path); directory != null; directory = directory.Parent)
-        if (directory.Exists && (directory.Attributes & FileAttributes.ReparsePoint) != 0) throw new InvalidDataException("更新目录包含链接，请使用实际插件目录。");
+        if (directory.Exists && (directory.Attributes & FileAttributes.ReparsePoint) != 0)
+          throw new InvalidDataException("更新目录包含链接，请使用实际安装目录。");
     }
+
+    internal static string ValidateLocalPath(string raw, string errorMessage) {
+      if (String.IsNullOrWhiteSpace(raw)) throw new InvalidDataException(errorMessage);
+      string full = Path.GetFullPath(raw).TrimEnd(Path.DirectorySeparatorChar);
+      if (!Path.IsPathRooted(raw) || full.StartsWith(@"\\") || !Regex.IsMatch(full, @"^[a-zA-Z]:\\"))
+        throw new InvalidDataException(errorMessage);
+      NoReparse(full);
+      return full;
+    }
+
     internal static string PluginVersion(string path) {
-      NoReparse(path);
-      string full = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar);
+      string full = ValidateLocalPath(path, "自动更新需要本机 Windows 插件目录。");
       string leaf = Path.GetFileName(full);
       if (!(leaf.Equals("Comfdex", StringComparison.OrdinalIgnoreCase) || leaf.Equals(PluginId, StringComparison.OrdinalIgnoreCase)) || full.Length < 12)
         throw new InvalidDataException("目标不是受支持的 Comfdex 插件目录。");
       string file = Path.Combine(full, "manifest.json");
-      if (!File.Exists(file) || new FileInfo(file).Length > 128 * 1024) throw new InvalidDataException("找不到有效的插件清单。");
+      if (!File.Exists(file) || new FileInfo(file).Length > 128 * 1024)
+        throw new InvalidDataException("找不到有效的插件清单。");
       var manifest = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(file, Encoding.UTF8));
       object id, version, host;
-      if (!manifest.TryGetValue("id", out id) || !PluginId.Equals(id as string) || !manifest.TryGetValue("version", out version) || !manifest.TryGetValue("host", out host)) throw new InvalidDataException("插件身份不匹配，已停止更新。");
+      if (manifest == null || !manifest.TryGetValue("id", out id) || !PluginId.Equals(id as string) ||
+          !manifest.TryGetValue("version", out version) || !manifest.TryGetValue("host", out host))
+        throw new InvalidDataException("插件身份不匹配，已停止更新。");
       var hostData = host as Dictionary<string, object>;
-      if (hostData == null || !hostData.ContainsKey("app") || !"PS".Equals(hostData["app"])) throw new InvalidDataException("目标不是 Photoshop 插件。");
+      if (hostData == null || !hostData.ContainsKey("app") || !"PS".Equals(hostData["app"]))
+        throw new InvalidDataException("目标不是 Photoshop 插件。");
       VersionOf(version as string);
       return (string)version;
     }
-    internal void ValidateRequest() {
-      if (Request == null || Request.protocol != 1 || String.IsNullOrWhiteSpace(Request.target)) throw new InvalidDataException("更新请求无效。");
-      Version next = VersionOf(Request.version);
-      string full = Path.GetFullPath(Request.target).TrimEnd(Path.DirectorySeparatorChar);
-      if (!Path.IsPathRooted(Request.target) || full.StartsWith(@"\\") || !Regex.IsMatch(full, @"^[a-zA-Z]:\\")) throw new InvalidDataException("自动更新需要本机 Windows 插件目录。");
-      Request.target = full;
-      OriginalVersion = PluginVersion(full);
-      if (next <= VersionOf(OriginalVersion)) throw new InvalidDataException("该版本已安装或比当前版本更旧，无需更新。");
-      if (Work.StartsWith(full + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("更新程序需要从独立暂存目录运行。");
-      NoReparse(Work);
+
+    internal static bool TryPluginVersion(string path, out string version) {
+      version = null;
+      try { version = PluginVersion(path); return true; }
+      catch { return false; }
     }
+
+    internal static string DesktopVersion(string path, bool requireManifest) {
+      string full = ValidateLocalPath(path, "自动更新需要本机 Windows 桌面版目录。");
+      if (full.Length < 10 || !Directory.Exists(full))
+        throw new InvalidDataException("目标不是受支持的 Comfdex 桌面版目录。");
+      if (!File.Exists(Path.Combine(full, DesktopExecutable)) ||
+          !File.Exists(Path.Combine(full, "resources", "app.asar")) ||
+          !File.Exists(Path.Combine(full, "resources", "native", "ComfdexPhotoshopBridge.exe")) ||
+          !File.Exists(Path.Combine(full, "resources", "native", "photoshop.jsx")))
+        throw new InvalidDataException("目标不是有效的 Comfdex 桌面版目录。");
+      string manifestPath = Path.Combine(full, "resources", "comfdex-desktop.json");
+      if (File.Exists(manifestPath)) {
+        if (new FileInfo(manifestPath).Length > 128 * 1024)
+          throw new InvalidDataException("桌面版清单文件过大。");
+        var data = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(manifestPath, Encoding.UTF8));
+        object appId, version, exe;
+        if (data == null || !data.TryGetValue("appId", out appId) || !DesktopAppId.Equals(appId as string) ||
+            !data.TryGetValue("version", out version) || !data.TryGetValue("executable", out exe) ||
+            !DesktopExecutable.Equals(exe as string))
+          throw new InvalidDataException("桌面版身份或清单不匹配，已停止更新。");
+        VersionOf(version as string);
+        return (string)version;
+      }
+      if (requireManifest)
+        throw new InvalidDataException("桌面版安装包缺少版本清单。");
+      // Legacy packaged desktop directory created before comfdex-desktop.json existed.
+      string leaf = Path.GetFileName(full);
+      string parent = Path.GetDirectoryName(full);
+      string parentLeaf = parent != null ? Path.GetFileName(parent) : null;
+      string grandParent = parent != null ? Path.GetDirectoryName(parent) : null;
+      string grandLeaf = grandParent != null ? Path.GetFileName(grandParent) : null;
+      Version inferred;
+      if (leaf.Equals("win-unpacked", StringComparison.OrdinalIgnoreCase) &&
+          grandLeaf != null && grandLeaf.Equals("版本", StringComparison.OrdinalIgnoreCase) &&
+          TryVersionOf(parentLeaf, out inferred))
+        return parentLeaf;
+      return "0.0.0";
+    }
+
+    internal static bool TryDesktopVersion(string path, out string version) {
+      version = null;
+      try { version = DesktopVersion(path, false); return true; }
+      catch { return false; }
+    }
+
+    private Dictionary<string, object> ReadRegistry() {
+      if (String.IsNullOrWhiteSpace(RegistryPath) || !File.Exists(RegistryPath)) return null;
+      try {
+        if (new FileInfo(RegistryPath).Length > 128 * 1024) return null;
+        return json.Deserialize<Dictionary<string, object>>(File.ReadAllText(RegistryPath, Encoding.UTF8));
+      } catch {
+        return null;
+      }
+    }
+
+    private void WriteRegistry(string finalPlugin, string finalDesktop, string userDataDir, string version) {
+      if (String.IsNullOrWhiteSpace(RegistryPath)) return;
+      try {
+        var existing = ReadRegistry() ?? new Dictionary<string, object>();
+        existing["schemaVersion"] = 1;
+        if (!String.IsNullOrWhiteSpace(finalPlugin)) {
+          existing["pluginTarget"] = finalPlugin;
+          existing["pluginVersion"] = version;
+        }
+        if (!String.IsNullOrWhiteSpace(finalDesktop)) {
+          existing["desktopTarget"] = finalDesktop;
+          existing["desktopVersion"] = version;
+        }
+        if (!String.IsNullOrWhiteSpace(userDataDir))
+          existing["desktopUserDataDir"] = userDataDir;
+        existing["updatedAt"] = DateTime.UtcNow.ToString("o");
+        string dir = Path.GetDirectoryName(RegistryPath);
+        Directory.CreateDirectory(dir);
+        string pending = Path.Combine(dir, ".comfdex-registry-" + Guid.NewGuid().ToString("N") + ".tmp");
+        File.WriteAllText(pending, json.Serialize(existing), new UTF8Encoding(false));
+        if (File.Exists(RegistryPath)) File.Delete(RegistryPath);
+        File.Move(pending, RegistryPath);
+      } catch { }
+    }
+
+    private static string ReadString(Dictionary<string, object> dict, string key) {
+      object value;
+      if (dict != null && dict.TryGetValue(key, out value)) return value as string;
+      return null;
+    }
+
+    private List<string> EffectiveShortcutRoots() {
+      var roots = new List<string>();
+      var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+      Action<string> add = delegate(string dir) {
+        if (String.IsNullOrWhiteSpace(dir)) return;
+        try {
+          string full = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar);
+          if (Directory.Exists(full) && seen.Add(full)) roots.Add(full);
+        } catch { }
+      };
+      if (ShortcutSearchRoots != null) {
+        foreach (string dir in ShortcutSearchRoots) add(dir);
+      } else {
+        add(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
+        string startMenu = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+        add(startMenu);
+      }
+      if (!String.IsNullOrWhiteSpace(DesktopRoot)) add(DesktopRoot);
+      if (!String.IsNullOrWhiteSpace(DesktopTarget)) {
+        string parent = Path.GetDirectoryName(DesktopTarget);
+        add(parent);
+        if (!String.IsNullOrWhiteSpace(parent)) add(Path.GetDirectoryName(parent));
+      }
+      return roots;
+    }
+
+    private string AutoDiscoverPlugin() {
+      var candidates = new List<string>();
+      var reg = ReadRegistry();
+      string regPlugin = ReadString(reg, "pluginTarget");
+      if (!String.IsNullOrWhiteSpace(regPlugin)) candidates.Add(regPlugin);
+      if (EnableAutoDiscovery) {
+        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        if (!String.IsNullOrEmpty(appData))
+          candidates.Add(Path.Combine(appData, "Adobe", "UXP", "Plugins", "External", PluginId));
+        string commonFiles = Environment.GetFolderPath(Environment.SpecialFolder.CommonProgramFiles);
+        if (!String.IsNullOrEmpty(commonFiles))
+          candidates.Add(Path.Combine(commonFiles, "Adobe", "UXP", "Plugins", "External", PluginId));
+        string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        if (!String.IsNullOrEmpty(programFiles)) {
+          string adobe = Path.Combine(programFiles, "Adobe");
+          if (Directory.Exists(adobe)) {
+            try {
+              foreach (string dir in Directory.GetDirectories(adobe, "Adobe Photoshop*")) {
+                candidates.Add(Path.Combine(dir, "Plug-ins", "Comfdex"));
+                candidates.Add(Path.Combine(dir, "Plug-ins", PluginId));
+              }
+            } catch { }
+          }
+        }
+      }
+      foreach (string candidate in candidates) {
+        string ver;
+        if (TryPluginVersion(candidate, out ver)) return Path.GetFullPath(candidate).TrimEnd(Path.DirectorySeparatorChar);
+      }
+      return null;
+    }
+
+    private string AutoDiscoverDesktop() {
+      var candidates = new List<string>();
+      var reg = ReadRegistry();
+      string regDesktop = ReadString(reg, "desktopTarget");
+      if (!String.IsNullOrWhiteSpace(regDesktop)) candidates.Add(regDesktop);
+      if (EnableAutoDiscovery) {
+        try {
+          foreach (Process proc in Process.GetProcessesByName("Comfdex Desktop")) using (proc) {
+            try {
+              string exe = proc.MainModule.FileName;
+              if (!String.IsNullOrEmpty(exe) && Path.GetFileName(exe).Equals(DesktopExecutable, StringComparison.OrdinalIgnoreCase))
+                candidates.Add(Path.GetDirectoryName(exe));
+            } catch { }
+          }
+        } catch { }
+        foreach (string root in EffectiveShortcutRoots()) {
+          if (!Directory.Exists(root)) continue;
+          try {
+            foreach (string lnk in Directory.GetFiles(root, "*Comfdex*.lnk", SearchOption.TopDirectoryOnly)) {
+              ShortcutSnapshot snap = ShortcutHelper.Read(lnk);
+              if (snap != null && !String.IsNullOrWhiteSpace(snap.TargetPath) &&
+                  Path.GetFileName(snap.TargetPath).Equals(DesktopExecutable, StringComparison.OrdinalIgnoreCase))
+                candidates.Add(Path.GetDirectoryName(snap.TargetPath));
+            }
+          } catch { }
+        }
+        try {
+          using (RegistryKey uninstall = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall")) {
+            if (uninstall != null) {
+              foreach (string name in uninstall.GetSubKeyNames()) {
+                using (RegistryKey sub = uninstall.OpenSubKey(name)) {
+                  if (sub == null) continue;
+                  string display = sub.GetValue("DisplayName") as string;
+                  if (display == null || display.IndexOf("Comfdex", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                  string loc = sub.GetValue("InstallLocation") as string;
+                  if (!String.IsNullOrWhiteSpace(loc)) candidates.Add(loc);
+                  string icon = sub.GetValue("DisplayIcon") as string;
+                  if (!String.IsNullOrWhiteSpace(icon)) {
+                    int comma = icon.IndexOf(',');
+                    string exePath = (comma >= 0 ? icon.Substring(0, comma) : icon).Trim(' ', '"');
+                    if (Path.GetFileName(exePath).Equals(DesktopExecutable, StringComparison.OrdinalIgnoreCase))
+                      candidates.Add(Path.GetDirectoryName(exePath));
+                  }
+                }
+              }
+            }
+          }
+        } catch { }
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!String.IsNullOrEmpty(localAppData))
+          candidates.Add(Path.Combine(localAppData, "Programs", "comfdex-desktop"));
+      }
+      foreach (string candidate in candidates) {
+        string ver;
+        if (TryDesktopVersion(candidate, out ver)) return Path.GetFullPath(candidate).TrimEnd(Path.DirectorySeparatorChar);
+      }
+      return null;
+    }
+
+    private void ResolveDesktopLayout() {
+      DesktopUsesVersionFolder = false;
+      DesktopInstallDestination = DesktopTarget;
+      DesktopRoot = DesktopTarget != null ? Path.GetDirectoryName(DesktopTarget) : null;
+      if (DesktopTarget == null) return;
+      string leaf = Path.GetFileName(DesktopTarget);
+      string parent = Path.GetDirectoryName(DesktopTarget);
+      string parentLeaf = parent != null ? Path.GetFileName(parent) : null;
+      string grandParent = parent != null ? Path.GetDirectoryName(parent) : null;
+      string grandLeaf = grandParent != null ? Path.GetFileName(grandParent) : null;
+      Version folderVer;
+      if (leaf.Equals("win-unpacked", StringComparison.OrdinalIgnoreCase) &&
+          grandLeaf != null && grandLeaf.Equals("版本", StringComparison.OrdinalIgnoreCase) &&
+          TryVersionOf(parentLeaf, out folderVer)) {
+        DesktopUsesVersionFolder = true;
+        DesktopRoot = Path.GetDirectoryName(grandParent);
+        DesktopInstallDestination = Path.Combine(grandParent, Request.version, "win-unpacked");
+      }
+      if (String.IsNullOrWhiteSpace(DesktopUserDataDir)) {
+        List<ShortcutSnapshot> shortcuts = ShortcutHelper.FindMatching(EffectiveShortcutRoots(), Path.Combine(DesktopTarget, DesktopExecutable));
+        foreach (ShortcutSnapshot snap in shortcuts) {
+          string extracted = ShortcutHelper.ExtractUserDataDir(snap.Arguments);
+          if (!String.IsNullOrWhiteSpace(extracted)) { DesktopUserDataDir = extracted; break; }
+        }
+      }
+      if (String.IsNullOrWhiteSpace(DesktopUserDataDir)) {
+        string regUserData = ReadString(ReadRegistry(), "desktopUserDataDir");
+        if (!String.IsNullOrWhiteSpace(regUserData)) DesktopUserDataDir = regUserData;
+      }
+    }
+
+    internal void ValidateRequest() {
+      if (Request == null || (Request.protocol != 1 && Request.protocol != 2))
+        throw new InvalidDataException("更新请求无效。");
+      Version next = VersionOf(Request.version);
+      NoReparse(Work);
+
+      string explicitPlugin = !String.IsNullOrWhiteSpace(Request.pluginTarget) ? Request.pluginTarget : Request.target;
+      string explicitDesktop = Request.desktopTarget;
+      if (!String.IsNullOrWhiteSpace(Request.desktopUserDataDir))
+        DesktopUserDataDir = ValidateLocalPath(Request.desktopUserDataDir, "桌面版数据目录无效。");
+
+      if (!String.IsNullOrWhiteSpace(explicitPlugin)) {
+        PluginTarget = ValidateLocalPath(explicitPlugin, "自动更新需要本机 Windows 插件目录。");
+        OriginalPluginVersion = PluginVersion(PluginTarget);
+        Request.target = PluginTarget;
+        Request.pluginTarget = PluginTarget;
+      } else {
+        string foundPlugin = AutoDiscoverPlugin();
+        if (foundPlugin != null) {
+          PluginTarget = foundPlugin;
+          OriginalPluginVersion = PluginVersion(PluginTarget);
+        }
+      }
+
+      if (!String.IsNullOrWhiteSpace(explicitDesktop)) {
+        DesktopTarget = ValidateLocalPath(explicitDesktop, "自动更新需要本机 Windows 桌面版目录。");
+        OriginalDesktopVersion = DesktopVersion(DesktopTarget, false);
+        Request.desktopTarget = DesktopTarget;
+      } else {
+        string foundDesktop = AutoDiscoverDesktop();
+        if (foundDesktop != null) {
+          DesktopTarget = foundDesktop;
+          OriginalDesktopVersion = DesktopVersion(DesktopTarget, false);
+        }
+      }
+
+      if (PluginTarget == null && DesktopTarget == null)
+        throw new InvalidDataException("未找到可更新的 Comfdex 插件或桌面版安装目录。");
+
+      ResolveDesktopLayout();
+
+      NeedsPluginUpdate = false;
+      NeedsDesktopUpdate = false;
+      if (PluginTarget != null) {
+        Version curPlugin = VersionOf(OriginalPluginVersion);
+        if (next < curPlugin) throw new InvalidDataException("已安装的 Photoshop 插件版本高于目标版本，已阻止降级。");
+        NeedsPluginUpdate = next > curPlugin;
+      }
+      if (DesktopTarget != null) {
+        Version curDesktop = VersionOf(OriginalDesktopVersion);
+        if (next < curDesktop) throw new InvalidDataException("已安装的 Comfdex 桌面版版本高于目标版本，已阻止降级。");
+        NeedsDesktopUpdate = next > curDesktop;
+      }
+      if (!NeedsPluginUpdate && !NeedsDesktopUpdate)
+        throw new InvalidDataException("该版本已安装或比当前版本更旧，无需更新。");
+
+      if (NeedsPluginUpdate && Work.StartsWith(PluginTarget + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        throw new InvalidDataException("更新程序需要从独立暂存目录运行。");
+      if (NeedsDesktopUpdate) {
+        if (Work.StartsWith(DesktopTarget + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+            Work.StartsWith(DesktopInstallDestination + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+          throw new InvalidDataException("更新程序需要从独立暂存目录运行。");
+      }
+    }
+
     internal void Report(string phase, string message, int percent) {
       var status = new UpdateStatus { phase = phase, message = message, version = Request.version, percent = percent };
       string output = Path.Combine(Work, "status.json");
-      // Small status reads can race one write; the plugin retries on its next poll.
       try { File.WriteAllText(output, json.Serialize(status), new UTF8Encoding(false)); } catch (IOException) { }
       OnStatus(status);
     }
+
     internal static bool AllowedNetworkUri(Uri uri) {
       return uri.Scheme == "https" && uri.IsDefaultPort && String.IsNullOrEmpty(uri.UserInfo) &&
         (uri.Host == "api.github.com" || uri.Host == "github.com" || uri.Host == "release-assets.githubusercontent.com" || uri.Host == "objects.githubusercontent.com");
     }
+
     internal async Task<byte[]> Download(string url, int limit, CancellationToken token, Action<int> progress) {
+      string temp = Path.Combine(Work, ".download-" + Guid.NewGuid().ToString("N"));
+      try {
+        await DownloadToFile(url, temp, limit, token, progress).ConfigureAwait(false);
+        return File.ReadAllBytes(temp);
+      } finally {
+        try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+      }
+    }
+
+    internal async Task<string> DownloadToFile(string url, string destination, long limit, CancellationToken token, Action<int> progress) {
       ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
       Uri current = new Uri(url);
       for (int redirect = 0; redirect < 6; redirect++) {
@@ -98,8 +587,8 @@ namespace ComfdexUpdate {
         request.Accept = "application/vnd.github+json";
         request.AllowAutoRedirect = false;
         request.Timeout = 20000;
-        request.ReadWriteTimeout = 30000;
-        using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(120)))
+        request.ReadWriteTimeout = 60000;
+        using (var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(15)))
         using (var linked = CancellationTokenSource.CreateLinkedTokenSource(token, deadline.Token))
         using (linked.Token.Register(request.Abort)) {
           try {
@@ -112,16 +601,25 @@ namespace ComfdexUpdate {
               }
               if (response.ContentLength > limit) throw new InvalidDataException("更新文件超过大小限制。");
               using (var input = response.GetResponseStream())
-              using (var output = new MemoryStream()) {
+              using (var output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None))
+              using (var sha = SHA256.Create()) {
                 byte[] buffer = new byte[65536];
                 int read;
+                long total = 0;
+                int lastPercent = -1;
                 while ((read = await input.ReadAsync(buffer, 0, buffer.Length, linked.Token).ConfigureAwait(false)) > 0) {
-                  if (output.Length + read > limit) throw new InvalidDataException("更新文件超过大小限制。");
+                  total += read;
+                  if (total > limit) throw new InvalidDataException("更新文件超过大小限制。");
                   output.Write(buffer, 0, read);
-                  if (progress != null && response.ContentLength > 0) progress((int)(output.Length * 100 / response.ContentLength));
+                  sha.TransformBlock(buffer, 0, read, null, 0);
+                  if (progress != null && response.ContentLength > 0) {
+                    int percent = (int)(total * 100L / response.ContentLength);
+                    if (percent != lastPercent) { lastPercent = percent; progress(percent); }
+                  }
                 }
                 linked.Token.ThrowIfCancellationRequested();
-                return output.ToArray();
+                sha.TransformFinalBlock(new byte[0], 0, 0);
+                return BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
               }
             }
           } catch (OperationCanceledException) {
@@ -135,196 +633,577 @@ namespace ComfdexUpdate {
       }
       throw new IOException("GitHub 下载跳转次数过多，请稍后重试。");
     }
-    internal async Task<byte[]> DownloadRelease(CancellationToken token) {
+
+    internal async Task<string> DownloadReleaseToFile(CancellationToken token) {
       Report("downloading", "正在读取正式版本…", 0);
       string api = "https://api.github.com/repos/" + ProductInfo.Repository + "/releases/tags/v" + Request.version;
       var release = json.Deserialize<Dictionary<string, object>>(Encoding.UTF8.GetString(await Download(api, 1024 * 1024, token, null).ConfigureAwait(false)));
       object tag, draft, prerelease, assets;
-      if (!release.TryGetValue("tag_name", out tag) || !String.Equals(tag as string, "v" + Request.version, StringComparison.Ordinal) ||
-        !release.TryGetValue("draft", out draft) || !false.Equals(draft) || !release.TryGetValue("prerelease", out prerelease) || !false.Equals(prerelease) || !release.TryGetValue("assets", out assets))
+      if (release == null || !release.TryGetValue("tag_name", out tag) || !String.Equals(tag as string, "v" + Request.version, StringComparison.Ordinal) ||
+          !release.TryGetValue("draft", out draft) || !false.Equals(draft) || !release.TryGetValue("prerelease", out prerelease) || !false.Equals(prerelease) ||
+          !release.TryGetValue("assets", out assets))
         throw new InvalidDataException("未找到对应的正式发布版本。");
-      string name = "Comfdex-" + Request.version + "-PLUGINS.zip";
+
+      string bundleName = "Comfdex-" + Request.version + "-Windows-Update.zip";
+      string pluginName = "Comfdex-" + Request.version + "-PLUGINS.zip";
       string baseUrl = "https://github.com/" + ProductInfo.Repository + "/releases/download/v" + Request.version + "/";
-      Dictionary<string, object> archive = null, checksumAsset = null;
+      Dictionary<string, object> bundleAsset = null, bundleSha = null, pluginAsset = null, pluginSha = null;
       var assetList = assets as System.Collections.IEnumerable;
       if (assetList == null) throw new InvalidDataException("发布附件列表无效。");
       foreach (object value in assetList) {
         var asset = value as Dictionary<string, object>;
         if (asset == null || !asset.ContainsKey("name") || !asset.ContainsKey("state") || !"uploaded".Equals(asset["state"])) continue;
-        if (name.Equals(asset["name"])) archive = asset;
-        if ((name + ".sha256").Equals(asset["name"])) checksumAsset = asset;
+        string assetName = asset["name"] as string;
+        if (bundleName.Equals(assetName)) bundleAsset = asset;
+        else if ((bundleName + ".sha256").Equals(assetName)) bundleSha = asset;
+        else if (pluginName.Equals(assetName)) pluginAsset = asset;
+        else if ((pluginName + ".sha256").Equals(assetName)) pluginSha = asset;
       }
-      if (archive == null || !archive.ContainsKey("browser_download_url") || !String.Equals(archive["browser_download_url"] as string, baseUrl + name, StringComparison.Ordinal) || !archive.ContainsKey("size"))
-        throw new InvalidDataException("该版本未提供匹配的插件安装包。");
-      long size = Convert.ToInt64(archive["size"]);
-      if (size <= 0 || size > MaxArchiveBytes) throw new InvalidDataException("插件安装包大小无效。");
-      string checksum = archive.ContainsKey("digest") ? archive["digest"] as string : null;
+
+      bool useBundle = NeedsDesktopUpdate || (Request.preferBundle != false && bundleAsset != null);
+      Dictionary<string, object> chosen = useBundle ? bundleAsset : pluginAsset;
+      Dictionary<string, object> chosenSha = useBundle ? bundleSha : pluginSha;
+      string chosenName = useBundle ? bundleName : pluginName;
+      long maxBytes = useBundle ? MaxBundleArchiveBytes : MaxPluginArchiveBytes;
+
+      if (chosen == null || !chosen.ContainsKey("browser_download_url") ||
+          !String.Equals(chosen["browser_download_url"] as string, baseUrl + chosenName, StringComparison.Ordinal) ||
+          !chosen.ContainsKey("size"))
+        throw new InvalidDataException(useBundle ? "该版本未提供匹配的联合更新包。" : "该版本未提供匹配的插件安装包。");
+
+      long size = Convert.ToInt64(chosen["size"]);
+      if (size <= 0 || size > maxBytes) throw new InvalidDataException("更新包大小无效。");
+      string checksum = chosen.ContainsKey("digest") ? chosen["digest"] as string : null;
       if (checksum != null && checksum.StartsWith("sha256:", StringComparison.Ordinal)) checksum = checksum.Substring(7);
       else checksum = null;
-      if (checksum == null && checksumAsset != null && checksumAsset.ContainsKey("browser_download_url") && String.Equals(checksumAsset["browser_download_url"] as string, baseUrl + name + ".sha256", StringComparison.Ordinal)) {
-        string line = Encoding.UTF8.GetString(await Download(baseUrl + name + ".sha256", 1024, token, null).ConfigureAwait(false)).Trim();
+      if (checksum == null && chosenSha != null && chosenSha.ContainsKey("browser_download_url") &&
+          String.Equals(chosenSha["browser_download_url"] as string, baseUrl + chosenName + ".sha256", StringComparison.Ordinal)) {
+        string line = Encoding.UTF8.GetString(await Download(baseUrl + chosenName + ".sha256", 1024, token, null).ConfigureAwait(false)).Trim();
         string[] fields = Regex.Split(line, @"\s+");
-        if (fields.Length == 2 && fields[1] == name) checksum = fields[0];
+        if (fields.Length == 2 && fields[1] == chosenName) checksum = fields[0];
       }
-      if (checksum == null || !Regex.IsMatch(checksum, @"^[a-fA-F0-9]{64}$")) throw new InvalidDataException("发布缺少有效的 SHA256 校验，已停止更新。");
-      Report("downloading", "正在自动下载新版安装包…", 0);
-      byte[] bytes = await Download(baseUrl + name, MaxArchiveBytes, token, delegate(int percent) { Report("downloading", "正在自动下载新版安装包…", percent); }).ConfigureAwait(false);
-      if (bytes.LongLength != size) throw new InvalidDataException("安装包下载不完整，请重试。");
+      if (checksum == null || !Regex.IsMatch(checksum, @"^[a-fA-F0-9]{64}$"))
+        throw new InvalidDataException("发布缺少有效的 SHA256 校验，已停止更新。");
+
+      string packageFile = Path.Combine(Work, "package.zip");
+      string label = useBundle ? "正在自动下载新版联合更新包…" : "正在自动下载新版安装包…";
+      Report("downloading", label, 0);
+      string actualHash = await DownloadToFile(baseUrl + chosenName, packageFile, maxBytes, token, delegate(int percent) {
+        Report("downloading", label, percent);
+      }).ConfigureAwait(false);
+      if (new FileInfo(packageFile).Length != size) throw new InvalidDataException("安装包下载不完整，请重试。");
       Report("verifying", "正在校验安装包…", 100);
-      VerifyHash(bytes, checksum);
-      return bytes;
+      if (!String.Equals(actualHash, checksum, StringComparison.OrdinalIgnoreCase))
+        throw new InvalidDataException("安装包校验失败，原有安装未改动，请重新下载。");
+      return packageFile;
     }
+
     internal static string Hash(byte[] bytes) {
-      using (var hash = SHA256.Create()) return BitConverter.ToString(hash.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant();
+      using (var hash = SHA256.Create())
+        return BitConverter.ToString(hash.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant();
     }
+
+    internal static string HashFile(string path) {
+      using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+      using (var hash = SHA256.Create())
+        return BitConverter.ToString(hash.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
+    }
+
     internal static void VerifyHash(byte[] bytes, string expected) {
-      if (!String.Equals(Hash(bytes), expected, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("安装包校验失败，原插件未改动，请重新下载。");
+      if (!String.Equals(Hash(bytes), expected, StringComparison.OrdinalIgnoreCase))
+        throw new InvalidDataException("安装包校验失败，原插件未改动，请重新下载。");
     }
-    internal static string SafeEntry(string entry) {
-      string name = entry.Replace('\\', '/');
-      if (!name.StartsWith("Comfdex/", StringComparison.Ordinal) || name.Contains(":")) throw new InvalidDataException("安装包包含越界路径。");
-      string relative = name.Substring(8);
+
+    private static string ValidateRelativeParts(string relative) {
+      if (relative.Contains(":")) throw new InvalidDataException("安装包包含越界路径。");
       string[] parts = relative.TrimEnd('/').Split('/');
       foreach (string part in parts) {
         if (part == "" && relative == "") return "";
-        if (part == "" || part == "." || part == ".." || part.TrimEnd(' ', '.') != part || part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || Regex.IsMatch(part, @"^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\.|$)", RegexOptions.IgnoreCase))
+        if (part == "" || part == "." || part == ".." || part.TrimEnd(' ', '.') != part ||
+            part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            Regex.IsMatch(part, @"^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\.|$)", RegexOptions.IgnoreCase))
           throw new InvalidDataException("安装包包含无效路径。");
       }
       return relative;
     }
+
+    internal static string SafeEntry(string entry) {
+      string name = entry.Replace('\\', '/');
+      if (!name.StartsWith("Comfdex/", StringComparison.Ordinal) || name.Contains(":"))
+        throw new InvalidDataException("安装包包含越界路径。");
+      return ValidateRelativeParts(name.Substring(8));
+    }
+
+    internal static string SafeBundleEntry(string entry) {
+      string name = entry.Replace('\\', '/');
+      if (name.Contains(":") || name.StartsWith("/", StringComparison.Ordinal))
+        throw new InvalidDataException("安装包包含越界路径。");
+      if (name == "update-manifest.json") return name;
+      if (name.StartsWith("plugin/Comfdex/", StringComparison.Ordinal)) {
+        ValidateRelativeParts(name.Substring("plugin/Comfdex/".Length));
+        return name;
+      }
+      if (name == "plugin/" || name == "plugin/Comfdex/" || name == "desktop/") return name;
+      if (name.StartsWith("desktop/", StringComparison.Ordinal)) {
+        ValidateRelativeParts(name.Substring("desktop/".Length));
+        return name;
+      }
+      throw new InvalidDataException("联合更新包包含未授权路径：" + entry);
+    }
+
     internal string Extract(byte[] bytes) {
-      string root = Path.Combine(Work, "unpacked", "Comfdex");
-      if (Directory.Exists(root)) throw new IOException("更新暂存目录已存在，请重新开始更新。");
-      Directory.CreateDirectory(root);
-      var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-      long total = 0;
-      using (var stream = new MemoryStream(bytes))
+      string tempZip = Path.Combine(Work, "package-mem.zip");
+      File.WriteAllBytes(tempZip, bytes);
+      ExtractedPackage extracted = ExtractPackage(tempZip);
+      return extracted.PluginSource;
+    }
+
+    internal ExtractedPackage ExtractPackage(string zipPath) {
+      string unpackRoot = Path.Combine(Work, "unpacked");
+      if (Directory.Exists(unpackRoot)) throw new IOException("更新暂存目录已存在，请重新开始更新。");
+      Directory.CreateDirectory(unpackRoot);
+
+      bool isBundle = false;
+      using (var stream = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read))
       using (var zip = new ZipArchive(stream, ZipArchiveMode.Read)) {
-        if (zip.Entries.Count > 512) throw new InvalidDataException("安装包文件数量超出限制。");
+        if (zip.Entries.Count == 0 || zip.Entries.Count > MaxArchiveEntries)
+          throw new InvalidDataException("安装包文件数量无效或超出限制。");
         foreach (var entry in zip.Entries) {
-          string relative = SafeEntry(entry.FullName);
-          if (((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000) throw new InvalidDataException("安装包不允许符号链接。");
+          string norm = entry.FullName.Replace('\\', '/');
+          if (norm == "update-manifest.json") { isBundle = true; break; }
+        }
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        long total = 0;
+        string destinationBase = isBundle ? unpackRoot : Path.Combine(unpackRoot, "Comfdex");
+        Directory.CreateDirectory(destinationBase);
+
+        foreach (var entry in zip.Entries) {
+          if (((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000)
+            throw new InvalidDataException("安装包不允许符号链接。");
+          string relative = isBundle ? SafeBundleEntry(entry.FullName) : SafeEntry(entry.FullName);
           total += entry.Length;
-          if (total > 96 * 1024 * 1024 || entry.Length > MaxArchiveBytes) throw new InvalidDataException("解压文件大小超出限制。");
+          if (total > MaxExtractedBytes || entry.Length > MaxSingleFileBytes)
+            throw new InvalidDataException("解压文件大小超出限制。");
           if (relative == "" || relative.EndsWith("/")) continue;
           if (!names.Add(relative)) throw new InvalidDataException("安装包包含重复文件。");
-          string target = Path.GetFullPath(Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar)));
-          if (!target.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("安装包路径越界。");
+          string target = Path.GetFullPath(Path.Combine(destinationBase, relative.Replace('/', Path.DirectorySeparatorChar)));
+          if (!target.StartsWith(destinationBase + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("安装包路径越界。");
           Directory.CreateDirectory(Path.GetDirectoryName(target));
-          using (var input = entry.Open()) using (var output = new FileStream(target, FileMode.CreateNew)) {
-            byte[] buffer = new byte[65536]; int read; long count = 0;
+          using (var input = entry.Open())
+          using (var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
+            byte[] buffer = new byte[65536];
+            int read;
+            long count = 0;
             while ((read = input.Read(buffer, 0, buffer.Length)) > 0) {
               count += read;
-              if (count > entry.Length || count > MaxArchiveBytes) throw new InvalidDataException("解压文件超过声明大小。");
+              if (count > entry.Length || count > MaxSingleFileBytes)
+                throw new InvalidDataException("解压文件超过声明大小。");
               output.Write(buffer, 0, read);
             }
           }
-          if (new FileInfo(target).Length != entry.Length) throw new InvalidDataException("安装包文件不完整。");
+          if (new FileInfo(target).Length != entry.Length)
+            throw new InvalidDataException("安装包文件不完整。");
         }
       }
-      if (PluginVersion(root) != Request.version) throw new InvalidDataException("安装包中的插件身份或版本不匹配。");
+
+      if (isBundle) {
+        string manifestFile = Path.Combine(unpackRoot, "update-manifest.json");
+        if (!File.Exists(manifestFile) || new FileInfo(manifestFile).Length > 128 * 1024)
+          throw new InvalidDataException("联合更新包缺少有效的清单文件。");
+        var meta = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(manifestFile, Encoding.UTF8));
+        if (meta == null || !Equals(meta.ContainsKey("schemaVersion") ? Convert.ToInt32(meta["schemaVersion"]) : 0, 1) ||
+            !String.Equals(ReadString(meta, "version"), Request.version, StringComparison.Ordinal) ||
+            !String.Equals(ReadString(meta, "pluginId"), PluginId, StringComparison.Ordinal) ||
+            !String.Equals(ReadString(meta, "desktopAppId"), DesktopAppId, StringComparison.Ordinal))
+          throw new InvalidDataException("联合更新包清单身份或版本不匹配。");
+
+        string pluginRoot = Path.Combine(unpackRoot, "plugin", "Comfdex");
+        if (PluginVersion(pluginRoot) != Request.version)
+          throw new InvalidDataException("联合更新包中的插件版本不匹配。");
+        foreach (string name in new[] { "index.html", "host.js", "webview/app.js", "webview/app.css", "LICENSE" })
+          if (!File.Exists(Path.Combine(pluginRoot, name)))
+            throw new InvalidDataException("联合更新包缺少插件必要运行文件。");
+
+        string desktopRoot = Path.Combine(unpackRoot, "desktop");
+        if (DesktopVersion(desktopRoot, true) != Request.version)
+          throw new InvalidDataException("联合更新包中的桌面版版本不匹配。");
+        foreach (string name in new[] { DesktopExecutable, "resources/app.asar", "resources/comfdex-desktop.json", "resources/native/ComfdexPhotoshopBridge.exe", "resources/native/photoshop.jsx", "resources/updater/ComfdexUpdater.exe" })
+          if (!File.Exists(Path.Combine(desktopRoot, name.Replace('/', Path.DirectorySeparatorChar))))
+            throw new InvalidDataException("联合更新包缺少桌面版必要运行文件。");
+
+        return new ExtractedPackage { IsBundle = true, PluginSource = pluginRoot, DesktopSource = desktopRoot };
+      }
+
+      if (NeedsDesktopUpdate)
+        throw new InvalidDataException("该安装包仅含 Photoshop 插件，不包含桌面版更新文件。");
+      string legacyPluginRoot = Path.Combine(unpackRoot, "Comfdex");
+      if (PluginVersion(legacyPluginRoot) != Request.version)
+        throw new InvalidDataException("安装包中的插件身份或版本不匹配。");
       foreach (string name in new[] { "index.html", "host.js", "webview/app.js", "webview/app.css", "LICENSE" })
-        if (!File.Exists(Path.Combine(root, name))) throw new InvalidDataException("安装包缺少必要运行文件。");
-      return root;
+        if (!File.Exists(Path.Combine(legacyPluginRoot, name)))
+          throw new InvalidDataException("安装包缺少必要运行文件。");
+      return new ExtractedPackage { IsBundle = false, PluginSource = legacyPluginRoot, DesktopSource = null };
     }
+
     internal static bool IsPhotoshopRunning() {
       foreach (Process process in Process.GetProcessesByName("Photoshop")) using (process) { if (!process.HasExited) return true; }
       return false;
     }
-    internal void RememberPhotoshop() {
+
+    internal static bool IsDesktopRunning(string desktopTarget) {
+      string normalizedTarget = null;
+      if (!String.IsNullOrWhiteSpace(desktopTarget)) {
+        try { normalizedTarget = Path.GetFullPath(desktopTarget).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar; }
+        catch { normalizedTarget = null; }
+      }
+      foreach (Process process in Process.GetProcessesByName("Comfdex Desktop")) using (process) {
+        if (process.HasExited) continue;
+        if (normalizedTarget == null) return true;
+        try {
+          string file = process.MainModule.FileName;
+          if (String.IsNullOrEmpty(file) || file.StartsWith(normalizedTarget, StringComparison.OrdinalIgnoreCase))
+            return true;
+        } catch {
+          // If process path cannot be read (e.g., elevated), assume it may be using the target.
+          return true;
+        }
+      }
+      return false;
+    }
+
+    internal void RememberApps() {
       foreach (Process process in Process.GetProcessesByName("Photoshop")) using (process) {
-        try { string path = process.MainModule.FileName; if (Path.GetFileName(path).Equals("Photoshop.exe", StringComparison.OrdinalIgnoreCase)) RestartPath = path; } catch { }
+        try {
+          string path = process.MainModule.FileName;
+          if (Path.GetFileName(path).Equals("Photoshop.exe", StringComparison.OrdinalIgnoreCase))
+            RestartPhotoshopPath = path;
+        } catch { }
+      }
+      if (NeedsDesktopUpdate) {
+        RestartDesktopPath = Path.Combine(DesktopInstallDestination, DesktopExecutable);
+        if (!String.IsNullOrWhiteSpace(DesktopUserDataDir))
+          RestartDesktopArguments = "--user-data-dir=\"" + DesktopUserDataDir + "\"";
       }
     }
-    internal void CheckWritable() {
-      string parent = Path.GetDirectoryName(Request.target);
-      string probe = Path.Combine(parent, ".comfdex-probe-" + Guid.NewGuid().ToString("N"));
-      try { using (var file = new FileStream(probe, FileMode.CreateNew)) file.WriteByte(1); File.Delete(probe); }
-      catch (UnauthorizedAccessException) { throw new NeedElevationException(); }
+
+    private static void ProbeWritableDirectory(string dir) {
+      NoReparse(dir);
+      Directory.CreateDirectory(dir);
+      string probe = Path.Combine(dir, ".comfdex-probe-" + Guid.NewGuid().ToString("N"));
+      try {
+        using (var file = new FileStream(probe, FileMode.CreateNew)) file.WriteByte(1);
+        File.Delete(probe);
+      } catch (UnauthorizedAccessException) {
+        throw new NeedElevationException();
+      }
     }
+
+    internal void CheckWritable() {
+      if (NeedsPluginUpdate) ProbeWritableDirectory(Path.GetDirectoryName(PluginTarget));
+      if (NeedsDesktopUpdate) {
+        if (DesktopUsesVersionFolder)
+          ProbeWritableDirectory(Path.GetDirectoryName(Path.GetDirectoryName(DesktopInstallDestination)));
+        else
+          ProbeWritableDirectory(Path.GetDirectoryName(DesktopTarget));
+      }
+    }
+
     internal static Dictionary<string, string> TreeHashes(string root) {
       NoReparse(root);
       var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-      foreach (string folder in Directory.GetDirectories(root)) foreach (var item in TreeHashes(folder)) result.Add(Path.GetFileName(folder) + "/" + item.Key, item.Value);
+      foreach (string folder in Directory.GetDirectories(root))
+        foreach (var item in TreeHashes(folder))
+          result.Add(Path.GetFileName(folder) + "/" + item.Key, item.Value);
       foreach (string file in Directory.GetFiles(root)) {
-        if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) throw new InvalidDataException("插件文件包含链接。");
-        result.Add(Path.GetFileName(file), Hash(File.ReadAllBytes(file)));
+        if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)
+          throw new InvalidDataException("安装文件包含链接。");
+        result.Add(Path.GetFileName(file), HashFile(file));
       }
       return result;
     }
+
     internal static void CopyTree(string source, string target, bool stageManifest = false) {
       NoReparse(source);
       Directory.CreateDirectory(target);
       foreach (string file in Directory.GetFiles(source)) {
         string name = Path.GetFileName(file);
-        if (stageManifest && name.Equals("manifest.json", StringComparison.OrdinalIgnoreCase)) name = "manifest.json.comfdex-staged";
+        if (stageManifest && name.Equals("manifest.json", StringComparison.OrdinalIgnoreCase))
+          name = "manifest.json.comfdex-staged";
         File.Copy(file, Path.Combine(target, name), false);
       }
-      foreach (string folder in Directory.GetDirectories(source)) CopyTree(folder, Path.Combine(target, Path.GetFileName(folder)));
+      foreach (string folder in Directory.GetDirectories(source))
+        CopyTree(folder, Path.Combine(target, Path.GetFileName(folder)));
     }
+
     internal static void SameTree(Dictionary<string, string> expected, string root) {
       var actual = TreeHashes(root);
       if (actual.Count != expected.Count) throw new IOException("安装文件数量不匹配。");
-      foreach (var item in expected) if (!actual.ContainsKey(item.Key) || actual[item.Key] != item.Value) throw new IOException("安装文件校验失败。");
+      foreach (var item in expected)
+        if (!actual.ContainsKey(item.Key) || actual[item.Key] != item.Value)
+          throw new IOException("安装文件校验失败。");
     }
-    internal string Install(string source, CancellationToken token) {
-      string parent = Path.GetDirectoryName(Request.target);
-      string candidate = Path.Combine(parent, ".comfdex-next-" + Guid.NewGuid().ToString("N"));
-      string backups = Path.Combine(parent, "Comfdex更新备份");
-      NoReparse(parent);
-      if (Directory.Exists(backups)) NoReparse(backups);
-      Directory.CreateDirectory(backups);
-      string backup = Path.Combine(backups, OriginalVersion + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + "_" + Guid.NewGuid().ToString("N").Substring(0, 8));
-      string backupManifest = Path.Combine(backup, "manifest.json");
-      string disabledManifest = Path.Combine(backup, "manifest.json.comfdex-backup");
-      var hashes = TreeHashes(source);
-      CopyTree(source, candidate, true);
-      var stagedHashes = new Dictionary<string, string>(hashes, StringComparer.OrdinalIgnoreCase);
-      stagedHashes["manifest.json.comfdex-staged"] = stagedHashes["manifest.json"];
-      stagedHashes.Remove("manifest.json");
-      SameTree(stagedHashes, candidate);
-      token.ThrowIfCancellationRequested();
-      if (PhotoshopRunning()) throw new IOException("Photoshop 已重新打开，请退出后重试更新。");
-      if (PluginVersion(Request.target) != OriginalVersion) throw new IOException("插件版本已变化，请重新检查更新。");
-      bool movedOld = false;
+
+    private static void TryQuarantine(string directory, string parent, string prefix, bool disableManifest) {
       try {
-        Directory.Move(Request.target, backup);
-        movedOld = true;
-        // Backup folders must not be discovered as a second installed UXP plugin.
-        File.Move(backupManifest, disabledManifest);
-        Directory.Move(candidate, Request.target);
-        File.Move(Path.Combine(Request.target, "manifest.json.comfdex-staged"), Path.Combine(Request.target, "manifest.json"));
-        AfterSwitch();
-        SameTree(hashes, Request.target);
-        if (PluginVersion(Request.target) != Request.version) throw new IOException("安装后版本核验失败。");
-        File.WriteAllText(Path.Combine(Work, "backup.txt"), backup, new UTF8Encoding(false));
-        return backup;
-      } catch {
-        if (movedOld) {
-          if (Directory.Exists(Request.target)) {
-            string failed = Path.Combine(parent, ".comfdex-failed-" + Guid.NewGuid().ToString("N"));
-            Directory.Move(Request.target, failed);
-            if (File.Exists(Path.Combine(failed, "manifest.json"))) File.Move(Path.Combine(failed, "manifest.json"), Path.Combine(failed, "manifest.json.comfdex-staged"));
-          }
-          Directory.Move(backup, Request.target);
-          if (File.Exists(Path.Combine(Request.target, "manifest.json.comfdex-backup"))) File.Move(Path.Combine(Request.target, "manifest.json.comfdex-backup"), Path.Combine(Request.target, "manifest.json"));
+        if (!Directory.Exists(directory)) return;
+        string failed = Path.Combine(parent, prefix + Guid.NewGuid().ToString("N"));
+        Directory.Move(directory, failed);
+        if (disableManifest && File.Exists(Path.Combine(failed, "manifest.json")))
+          File.Move(Path.Combine(failed, "manifest.json"), Path.Combine(failed, "manifest.json.comfdex-staged"));
+      } catch { }
+    }
+
+    private static void TryDeleteDirectory(string directory) {
+      try {
+        if (Directory.Exists(directory)) {
+          NoReparse(directory);
+          Directory.Delete(directory, true);
         }
+      } catch { }
+    }
+
+    internal string Install(string source, CancellationToken token) {
+      InstallResult result = InstallAll(new ExtractedPackage { IsBundle = false, PluginSource = source, DesktopSource = null }, token);
+      return result.PluginBackup;
+    }
+
+    internal InstallResult InstallAll(ExtractedPackage package, CancellationToken token) {
+      string pluginParent = NeedsPluginUpdate ? Path.GetDirectoryName(PluginTarget) : null;
+      string pluginCandidate = null;
+      string pluginBackup = null;
+      Dictionary<string, string> pluginHashes = null;
+
+      string desktopStageParent = null;
+      string desktopCandidate = null;
+      string desktopBackup = null;
+      string desktopVersionWrapper = null;
+      bool createdDesktopVersionWrapper = false;
+      Dictionary<string, string> desktopHashes = null;
+      List<ShortcutSnapshot> matchingShortcuts = new List<ShortcutSnapshot>();
+      List<ShortcutSnapshot> modifiedShortcuts = new List<ShortcutSnapshot>();
+
+      bool pluginMovedOld = false;
+      bool desktopMovedOld = false;
+      bool desktopPlacedNew = false;
+
+      try {
+        // Stage 1: Stage & hash-verify all candidates before touching any live installation.
+        if (NeedsPluginUpdate) {
+          NoReparse(pluginParent);
+          string backups = Path.Combine(pluginParent, "Comfdex更新备份");
+          if (Directory.Exists(backups)) NoReparse(backups);
+          Directory.CreateDirectory(backups);
+          pluginBackup = Path.Combine(backups, OriginalPluginVersion + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + "_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+          pluginCandidate = Path.Combine(pluginParent, ".comfdex-next-" + Guid.NewGuid().ToString("N"));
+          pluginHashes = TreeHashes(package.PluginSource);
+          CopyTree(package.PluginSource, pluginCandidate, true);
+          var stagedPluginHashes = new Dictionary<string, string>(pluginHashes, StringComparer.OrdinalIgnoreCase);
+          stagedPluginHashes["manifest.json.comfdex-staged"] = stagedPluginHashes["manifest.json"];
+          stagedPluginHashes.Remove("manifest.json");
+          SameTree(stagedPluginHashes, pluginCandidate);
+        }
+
+        if (NeedsDesktopUpdate) {
+          if (String.IsNullOrWhiteSpace(package.DesktopSource) || !Directory.Exists(package.DesktopSource))
+            throw new InvalidDataException("更新包缺少桌面版运行文件。");
+          desktopStageParent = DesktopUsesVersionFolder
+            ? Path.GetDirectoryName(Path.GetDirectoryName(DesktopInstallDestination))
+            : Path.GetDirectoryName(DesktopTarget);
+          NoReparse(desktopStageParent);
+          string desktopBackups = Path.Combine(desktopStageParent, "Comfdex更新备份");
+          if (Directory.Exists(desktopBackups)) NoReparse(desktopBackups);
+          Directory.CreateDirectory(desktopBackups);
+          desktopBackup = Path.Combine(desktopBackups, "desktop_" + OriginalDesktopVersion + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + "_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+          desktopCandidate = Path.Combine(desktopStageParent, ".comfdex-desktop-next-" + Guid.NewGuid().ToString("N"));
+          desktopHashes = TreeHashes(package.DesktopSource);
+          CopyTree(package.DesktopSource, desktopCandidate, false);
+          SameTree(desktopHashes, desktopCandidate);
+          if (DesktopUsesVersionFolder)
+            matchingShortcuts = ShortcutHelper.FindMatching(EffectiveShortcutRoots(), Path.Combine(DesktopTarget, DesktopExecutable));
+        }
+
+        // Stage 2: Final pre-commit checks (cancellation, running apps, unchanged versions).
+        token.ThrowIfCancellationRequested();
+        if (NeedsPluginUpdate && PhotoshopRunning())
+          throw new IOException("Photoshop 已重新打开，请退出后重试更新。");
+        if (NeedsDesktopUpdate && DesktopRunning())
+          throw new IOException("Comfdex 桌面版仍在运行，请退出后重试更新。");
+        if (NeedsPluginUpdate && PluginVersion(PluginTarget) != OriginalPluginVersion)
+          throw new IOException("插件版本已变化，请重新检查更新。");
+        if (NeedsDesktopUpdate && DesktopVersion(DesktopTarget, false) != OriginalDesktopVersion)
+          throw new IOException("桌面版版本已变化，请重新检查更新。");
+
+        // Stage 3: Switch Photoshop plugin.
+        if (NeedsPluginUpdate) {
+          string backupManifest = Path.Combine(pluginBackup, "manifest.json");
+          string disabledManifest = Path.Combine(pluginBackup, "manifest.json.comfdex-backup");
+          Directory.Move(PluginTarget, pluginBackup);
+          pluginMovedOld = true;
+          // Backup folders must not be discovered as a second installed UXP plugin.
+          File.Move(backupManifest, disabledManifest);
+          Directory.Move(pluginCandidate, PluginTarget);
+          pluginCandidate = null;
+          File.Move(Path.Combine(PluginTarget, "manifest.json.comfdex-staged"), Path.Combine(PluginTarget, "manifest.json"));
+          AfterPluginSwitch();
+          SameTree(pluginHashes, PluginTarget);
+          if (PluginVersion(PluginTarget) != Request.version)
+            throw new IOException("插件安装后版本核验失败。");
+        }
+
+        // Stage 4: Switch Desktop app (and update shortcuts if versioned layout).
+        if (NeedsDesktopUpdate) {
+          if (DesktopUsesVersionFolder) {
+            desktopVersionWrapper = Path.GetDirectoryName(DesktopInstallDestination);
+            if (!Directory.Exists(desktopVersionWrapper)) {
+              Directory.CreateDirectory(desktopVersionWrapper);
+              createdDesktopVersionWrapper = true;
+            }
+            if (Directory.Exists(DesktopInstallDestination)) {
+              Directory.Move(DesktopInstallDestination, desktopBackup);
+              desktopMovedOld = true;
+            }
+            Directory.Move(desktopCandidate, DesktopInstallDestination);
+            desktopCandidate = null;
+            desktopPlacedNew = true;
+            string oldExe = Path.Combine(DesktopTarget, DesktopExecutable);
+            string newExe = Path.Combine(DesktopInstallDestination, DesktopExecutable);
+            foreach (ShortcutSnapshot snap in matchingShortcuts) {
+              string newIcon = snap.IconLocation;
+              if (!String.IsNullOrEmpty(newIcon) && newIcon.IndexOf(DesktopTarget, StringComparison.OrdinalIgnoreCase) >= 0)
+                newIcon = Regex.Replace(newIcon, Regex.Escape(DesktopTarget), DesktopInstallDestination.Replace("$", "$$"), RegexOptions.IgnoreCase);
+              modifiedShortcuts.Add(snap);
+              ShortcutHelper.Write(snap.Path, newExe, DesktopInstallDestination, snap.Arguments, newIcon);
+            }
+          } else {
+            Directory.Move(DesktopTarget, desktopBackup);
+            desktopMovedOld = true;
+            Directory.Move(desktopCandidate, DesktopTarget);
+            desktopCandidate = null;
+            desktopPlacedNew = true;
+          }
+          AfterDesktopSwitch();
+          SameTree(desktopHashes, DesktopInstallDestination);
+          if (DesktopVersion(DesktopInstallDestination, true) != Request.version)
+            throw new IOException("桌面版安装后版本核验失败。");
+        }
+
+        // Stage 5: Final cross-end verification & hook.
+        AfterSwitch();
+        if (PluginTarget != null && PluginVersion(PluginTarget) != Request.version)
+          throw new IOException("插件最终版本核验失败。");
+        string finalDesktop = NeedsDesktopUpdate ? DesktopInstallDestination : DesktopTarget;
+        if (finalDesktop != null && DesktopVersion(finalDesktop, NeedsDesktopUpdate) != Request.version)
+          throw new IOException("桌面版最终版本核验失败。");
+
+        WriteRegistry(PluginTarget, finalDesktop, DesktopUserDataDir, Request.version);
+        var backupLines = new List<string>();
+        if (pluginBackup != null) backupLines.Add("plugin=" + pluginBackup);
+        if (desktopMovedOld && desktopBackup != null) backupLines.Add("desktop=" + desktopBackup);
+        else if (NeedsDesktopUpdate && DesktopUsesVersionFolder) backupLines.Add("desktop_previous=" + DesktopTarget);
+        File.WriteAllText(Path.Combine(Work, "backup.txt"), String.Join(Environment.NewLine, backupLines), new UTF8Encoding(false));
+
+        return new InstallResult {
+          UpdatedPlugin = NeedsPluginUpdate,
+          UpdatedDesktop = NeedsDesktopUpdate,
+          PluginBackup = pluginBackup,
+          DesktopBackup = desktopMovedOld ? desktopBackup : (NeedsDesktopUpdate && DesktopUsesVersionFolder ? DesktopTarget : null),
+          FinalPluginTarget = PluginTarget,
+          FinalDesktopTarget = finalDesktop,
+          UpdatedShortcuts = modifiedShortcuts.Count,
+        };
+      } catch {
+        // Roll back shortcuts first.
+        for (int i = modifiedShortcuts.Count - 1; i >= 0; i--) {
+          ShortcutSnapshot snap = modifiedShortcuts[i];
+          try { ShortcutHelper.Write(snap.Path, snap.TargetPath, snap.WorkingDirectory, snap.Arguments, snap.IconLocation); } catch { }
+        }
+        // Roll back desktop changes.
+        if (desktopPlacedNew) {
+          TryQuarantine(DesktopInstallDestination, desktopStageParent, ".comfdex-desktop-failed-", false);
+          if (desktopMovedOld && Directory.Exists(desktopBackup)) {
+            string restoreTarget = DesktopUsesVersionFolder ? DesktopInstallDestination : DesktopTarget;
+            try { Directory.Move(desktopBackup, restoreTarget); } catch { }
+          } else if (createdDesktopVersionWrapper && Directory.Exists(desktopVersionWrapper)) {
+            try { if (Directory.GetFileSystemEntries(desktopVersionWrapper).Length == 0) Directory.Delete(desktopVersionWrapper, false); } catch { }
+          }
+        } else if (desktopMovedOld && Directory.Exists(desktopBackup)) {
+          string restoreTarget = DesktopUsesVersionFolder ? DesktopInstallDestination : DesktopTarget;
+          if (!Directory.Exists(restoreTarget)) {
+            try { Directory.Move(desktopBackup, restoreTarget); } catch { }
+          }
+        }
+        // Roll back plugin changes.
+        if (pluginMovedOld) {
+          if (Directory.Exists(PluginTarget))
+            TryQuarantine(PluginTarget, pluginParent, ".comfdex-failed-", true);
+          if (Directory.Exists(pluginBackup)) {
+            Directory.Move(pluginBackup, PluginTarget);
+            if (File.Exists(Path.Combine(PluginTarget, "manifest.json.comfdex-backup")))
+              File.Move(Path.Combine(PluginTarget, "manifest.json.comfdex-backup"), Path.Combine(PluginTarget, "manifest.json"));
+          }
+        }
+        // Clean up any unmoved desktop staging candidate (never leave staged plugin manifest active).
+        if (desktopCandidate != null) TryDeleteDirectory(desktopCandidate);
         throw;
       }
     }
-    internal async Task Run(CancellationToken token) {
+
+    private string WaitingAppsMessage(bool psOpen, bool desktopOpen) {
+      if (psOpen && desktopOpen)
+        return "新版已下载并校验。请保存工作并退出 Photoshop 和 Comfdex 桌面版，随后自动同时更新两端。";
+      if (psOpen)
+        return "新版已下载并校验。请保存工作并退出所有 Photoshop 窗口，随后自动安装。";
+      if (desktopOpen)
+        return "新版已下载并校验。请退出 Comfdex 桌面版，随后自动安装。";
+      return "新版已下载并校验，正在准备安装…";
+    }
+
+    internal async Task<InstallResult> Run(CancellationToken token) {
       ValidateRequest();
-      RememberPhotoshop();
+      RememberApps();
       CheckWritable();
-      byte[] bytes = await (FetchPackage == null ? DownloadRelease(token) : FetchPackage(token)).ConfigureAwait(false);
+      string zipPath;
+      if (FetchPackageFile != null) {
+        zipPath = await FetchPackageFile(token).ConfigureAwait(false);
+      } else if (FetchPackage != null) {
+        byte[] bytes = await FetchPackage(token).ConfigureAwait(false);
+        zipPath = Path.Combine(Work, "package-injected.zip");
+        File.WriteAllBytes(zipPath, bytes);
+      } else {
+        zipPath = await DownloadReleaseToFile(token).ConfigureAwait(false);
+      }
       token.ThrowIfCancellationRequested();
-      string source = Extract(bytes);
-      Report("waiting", "新版已下载并校验。请保存工作并退出所有 Photoshop 窗口，随后自动安装。", 100);
-      while (PhotoshopRunning()) await Task.Delay(1000, token).ConfigureAwait(false);
+      ExtractedPackage extracted = ExtractPackage(zipPath);
+
+      bool psOpen = NeedsPluginUpdate && PhotoshopRunning();
+      bool desktopOpen = NeedsDesktopUpdate && DesktopRunning();
+      Report("waiting", WaitingAppsMessage(psOpen, desktopOpen), 100);
+      while (psOpen || desktopOpen) {
+        await Task.Delay(1000, token).ConfigureAwait(false);
+        bool nextPs = NeedsPluginUpdate && PhotoshopRunning();
+        bool nextDesktop = NeedsDesktopUpdate && DesktopRunning();
+        if (nextPs != psOpen || nextDesktop != desktopOpen) {
+          psOpen = nextPs;
+          desktopOpen = nextDesktop;
+          if (psOpen || desktopOpen) Report("waiting", WaitingAppsMessage(psOpen, desktopOpen), 100);
+        }
+      }
       token.ThrowIfCancellationRequested();
-      Report("installing", "正在备份旧版并安装，请稍候…", 100);
-      Install(source, token);
-      Report("completed", "已更新至 " + Request.version + "。旧版已备份，可以重新打开 Photoshop。", 100);
+      string installingMessage = (NeedsPluginUpdate && NeedsDesktopUpdate)
+        ? "正在备份旧版并同时更新 Photoshop 插件和桌面版，请稍候…"
+        : (NeedsDesktopUpdate ? "正在备份旧版并更新 Comfdex 桌面版，请稍候…" : "正在备份旧版并安装，请稍候…");
+      Report("installing", installingMessage, 100);
+      InstallResult result = InstallAll(extracted, token);
+      string doneMessage;
+      if (result.UpdatedPlugin && result.UpdatedDesktop)
+        doneMessage = "已同时更新 Photoshop 插件和 Comfdex 桌面版至 " + Request.version + "。旧版已备份，数据与快捷方式已保留。";
+      else if (result.UpdatedDesktop)
+        doneMessage = "已更新 Comfdex 桌面版至 " + Request.version + "。旧版已备份，数据与快捷方式已保留。";
+      else
+        doneMessage = "已更新至 " + Request.version + "。旧版已备份，可以重新打开 Photoshop。";
+      Report("completed", doneMessage, 100);
+      return result;
     }
   }
 }

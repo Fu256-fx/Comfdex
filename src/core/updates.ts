@@ -14,6 +14,10 @@ export interface UpdateRelease {
   releaseUrl: string;
   downloadUrl: string | null;
   assetName: string | null;
+  bundleDownloadUrl: string | null;
+  bundleAssetName: string | null;
+  desktopInstallerUrl: string | null;
+  desktopInstallerName: string | null;
   checkedAt: string;
 }
 
@@ -53,6 +57,40 @@ export function repositoryUrl(repository = UPDATE_REPOSITORY): string {
   return `https://github.com/${repository}`;
 }
 
+function verifiedAsset(
+  assets: unknown[],
+  base: string,
+  tag: string,
+  assetName: string,
+): { name: string | null; url: string | null } {
+  const expectedDownload = `${base}/releases/download/${tag}/${assetName}`;
+  const downloadable = assets.some((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    const asset = entry as Record<string, unknown>;
+    return (
+      asset.name === assetName &&
+      asset.state === "uploaded" &&
+      typeof asset.size === "number" &&
+      asset.size > 0 &&
+      asset.browser_download_url === expectedDownload
+    );
+  });
+  return {
+    name: downloadable ? assetName : null,
+    url: downloadable ? expectedDownload : null,
+  };
+}
+
+export function hasAutoUpdatePackage(
+  release: UpdateRelease | undefined,
+  isDesktop: boolean,
+): boolean {
+  if (!release?.updateAvailable) return false;
+  return isDesktop
+    ? Boolean(release.bundleDownloadUrl)
+    : Boolean(release.bundleDownloadUrl || release.downloadUrl);
+}
+
 export function parseUpdateRelease(
   value: unknown,
   repository = UPDATE_REPOSITORY,
@@ -69,18 +107,24 @@ export function parseUpdateRelease(
     throw new AppError("UPDATE_RELEASE", "GitHub 未返回可用的正式版本。");
   const latestVersion = stableVersion(data.tag_name);
   const tag = encodeURIComponent(data.tag_name as string);
-  const assetName = `Comfdex-${latestVersion}-PLUGINS.zip`;
-  const expectedDownload = `${base}/releases/download/${tag}/${assetName}`;
   const assets = Array.isArray(data.assets) ? data.assets : [];
-  const downloadable = assets.some(
-    (asset) =>
-      asset &&
-      typeof asset === "object" &&
-      asset.name === assetName &&
-      asset.state === "uploaded" &&
-      typeof asset.size === "number" &&
-      asset.size > 0 &&
-      asset.browser_download_url === expectedDownload,
+  const pluginAsset = verifiedAsset(
+    assets,
+    base,
+    tag,
+    `Comfdex-${latestVersion}-PLUGINS.zip`,
+  );
+  const bundleAsset = verifiedAsset(
+    assets,
+    base,
+    tag,
+    `Comfdex-${latestVersion}-Windows-Update.zip`,
+  );
+  const desktopAsset = verifiedAsset(
+    assets,
+    base,
+    tag,
+    `Comfdex-Desktop-${latestVersion}-Windows-x64.exe`,
   );
   const published =
     typeof data.published_at === "string" ? Date.parse(data.published_at) : NaN;
@@ -98,8 +142,12 @@ export function parseUpdateRelease(
       ? new Date(published).toISOString()
       : null,
     releaseUrl: `${base}/releases/tag/${tag}`,
-    downloadUrl: downloadable ? expectedDownload : null,
-    assetName: downloadable ? assetName : null,
+    downloadUrl: pluginAsset.url,
+    assetName: pluginAsset.name,
+    bundleDownloadUrl: bundleAsset.url,
+    bundleAssetName: bundleAsset.name,
+    desktopInstallerUrl: desktopAsset.url,
+    desktopInstallerName: desktopAsset.name,
     checkedAt: new Date().toISOString(),
   };
 }
