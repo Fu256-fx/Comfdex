@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { deflateSync } from "node:zlib";
 import { desktopOutput } from "./desktop-paths.mjs";
+import { packWindowsZip } from "./pack-windows-zip.mjs";
 
 const execFileAsync = promisify(execFile);
 const tooling = path.dirname(fileURLToPath(import.meta.url));
@@ -372,35 +373,7 @@ try {
   );
 
   const payloadZip = path.join(stage, "payload.zip");
-  const packPs1 = path.join(stage, "pack.ps1");
-  await writeFile(
-    packPs1,
-    [
-      "param([string]$SourceDir, [string]$ZipPath)",
-      "$ErrorActionPreference = 'Stop'",
-      "Add-Type -AssemblyName System.IO.Compression",
-      "Add-Type -AssemblyName System.IO.Compression.FileSystem",
-      "$root = (Resolve-Path -LiteralPath $SourceDir).Path.TrimEnd('\\') + '\\'",
-      "$fs = [System.IO.File]::Open($ZipPath, [System.IO.FileMode]::Create)",
-      "try {",
-      "  $zip = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)",
-      "  try {",
-      "    foreach ($file in (Get-ChildItem -LiteralPath $SourceDir -Recurse -File | Sort-Object FullName)) {",
-      "      $rel = $file.FullName.Substring($root.Length).Replace('\\', '/')",
-      "      $entry = $zip.CreateEntry($rel, [System.IO.Compression.CompressionLevel]::Optimal)",
-      "      $in = [System.IO.File]::OpenRead($file.FullName)",
-      "      try { $out = $entry.Open(); try { $in.CopyTo($out) } finally { $out.Dispose() } } finally { $in.Dispose() }",
-      "    }",
-      "  } finally { $zip.Dispose() }",
-      "} finally { $fs.Dispose() }",
-    ].join("\r\n"),
-    "utf8",
-  );
-  await execFileAsync(
-    "powershell.exe",
-    ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", packPs1, payloadDir, payloadZip],
-    { windowsHide: true },
-  );
+  await packWindowsZip(payloadDir, payloadZip, "installer");
 
   // 4. Assemble final self-contained EXE = [stubExe] + [payloadZip] + [56-byte footer]
   const stubStat = await stat(stubExe);

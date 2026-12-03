@@ -1,5 +1,6 @@
 ## Comfdex 1.0.14
 
+- 重新构建 Windows 双端联合包和一键安装器。修复 Windows 8.3 短路径导致归档清单被打进多余目录的问题，已安装的旧版可通过「设置 → 更新」获取修复后的 1.0.14 联合包。
 - Windows Photoshop 插件内置 SDPPP 工作流环境，可原样读取有 SDPPP 声明的 ComfyUI 画布。已在 SDPPP 1.9.21 和 2.0.0 上验证，ComfyUI 侧只需已有的 SDPPP 和工作流节点。
 - 同时包含两种声明时，优先使用 Comfdex 声明。首次使用 SDPPP 工作流时，Photoshop 会提示打开配套程序。
 
