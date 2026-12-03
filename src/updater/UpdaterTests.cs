@@ -331,6 +331,32 @@ namespace ComfdexUpdate {
         foreach (string version in new[] { "0.0.2-beta", "1.2", "01.2.3", "1.2.3/evil" })
           Throws(delegate { UpdateEngine.VersionOf(version); }, "Malformed version accepted");
 
+        // 9. Status reporting includes PID + updatedAt heartbeat, and terminal status writes clean recovery markers.
+        var hbEngine = PluginOnlyEngine(root, "heartbeat");
+        hbEngine.Report("downloading", "正在下载…", 25);
+        string statusPath = Path.Combine(hbEngine.Work, "status.json");
+        var ser = new System.Web.Script.Serialization.JavaScriptSerializer();
+        var s1 = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(statusPath, Encoding.UTF8));
+        Check(Convert.ToInt32(s1["pid"]) == System.Diagnostics.Process.GetCurrentProcess().Id, "status.json missing current PID");
+        Check(s1.ContainsKey("updatedAt") && !String.IsNullOrEmpty(s1["updatedAt"] as string), "status.json missing updatedAt");
+        string t1 = s1["updatedAt"] as string;
+        Thread.Sleep(25);
+        hbEngine.TouchStatus();
+        var s2 = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(statusPath, Encoding.UTF8));
+        Check((s2["updatedAt"] as string) != t1, "TouchStatus did not refresh updatedAt");
+        hbEngine.Report("failed", "测试失败", 0);
+        var s3 = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(statusPath, Encoding.UTF8));
+        string t3 = s3["updatedAt"] as string;
+        Thread.Sleep(25);
+        hbEngine.TouchStatus();
+        var s4 = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(statusPath, Encoding.UTF8));
+        Check((s4["updatedAt"] as string) == t3, "TouchStatus must not overwrite terminal status");
+        string mutexWork = Path.Combine(root, "mutex-terminal");
+        Directory.CreateDirectory(mutexWork);
+        UpdateEngine.WriteTerminalStatus(mutexWork, "0.0.2", "failed", "已有另一个更新窗口正在运行");
+        var s5 = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(Path.Combine(mutexWork, "status.json"), Encoding.UTF8));
+        Check("failed".Equals(s5["phase"]) && Convert.ToInt32(s5["pid"]) > 0, "WriteTerminalStatus did not write valid failed status");
+
         if (args.Length > 0 && args[0] == "--live") {
           var live = PluginOnlyEngine(root, "live"); live.Request.version = "0.0.28";
           live.Run(CancellationToken.None).GetAwaiter().GetResult();

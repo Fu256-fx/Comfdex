@@ -8931,7 +8931,7 @@ async function readSkillFiles(files) {
 
 // ../src/release.json
 var release_default = {
-  version: "1.0.14",
+  version: "1.0.15",
   repository: "Fu256-fx/Comfdex"
 };
 
@@ -9102,11 +9102,73 @@ async function checkForUpdate(fetcher = (url, init) => fetch(url, init), timeout
 }
 
 // ../src/host/auto-update.ts
+var VALID_PHASES = /* @__PURE__ */ new Set([
+  "starting",
+  "downloading",
+  "verifying",
+  "waiting",
+  "installing",
+  "completed",
+  "cancelled",
+  "failed"
+]);
+var TERMINAL_PHASES = /* @__PURE__ */ new Set([
+  "completed",
+  "cancelled",
+  "failed"
+]);
+var ACTIVE_DEAD_PID_GRACE_MS = 15e3;
+var STARTING_STALE_MS = 3e4;
+var HEARTBEAT_STALE_MS = 6e4;
+var INSTALLING_STALE_MS = 10 * 6e4;
+var LEGACY_STALE_MS = 15 * 6e4;
+function positivePid(value) {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : void 0;
+}
+function timestampMs(value) {
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string") return Date.parse(value);
+  return NaN;
+}
+function parseStatus(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const data = raw;
+  if (typeof data.phase !== "string" || !VALID_PHASES.has(data.phase) || typeof data.message !== "string")
+    return null;
+  const phase = data.phase;
+  const version = stableVersion(data.version);
+  const percent = typeof data.percent === "number" && Number.isFinite(data.percent) ? Math.max(0, Math.min(100, data.percent)) : void 0;
+  const updatedAtMs = timestampMs(data.updatedAt);
+  return {
+    status: {
+      phase,
+      message: data.message.slice(0, 500),
+      version,
+      ...percent !== void 0 ? { percent } : {}
+    },
+    pid: positivePid(data.pid),
+    updatedAtMs,
+    hasUpdatedAt: typeof data.updatedAt === "string" && Number.isFinite(updatedAtMs)
+  };
+}
+async function readParsedStatus(file) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return parseStatus(JSON.parse(await file.read()));
+    } catch {
+      if (attempt === 0)
+        await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+  return null;
+}
 var AutoUpdater = class {
-  constructor(storage3, shell3, updaterPlatform) {
+  constructor(storage3, shell3, updaterPlatform, now = () => Date.now()) {
     this.storage = storage3;
     this.shell = shell3;
     this.updaterPlatform = updaterPlatform;
+    this.now = now;
     __publicField(this, "launching", false);
   }
   async stagingRoot() {
@@ -9120,8 +9182,16 @@ var AutoUpdater = class {
       (entry) => entry.name === "comfdex-update-active.json"
     );
     if (!active2) return null;
-    const ref = JSON.parse(await active2.read());
-    if (!/^comfdex-update-[a-zA-Z0-9-]{1,80}$/.test(ref.folder)) return null;
+    let ref;
+    try {
+      const parsed2 = JSON.parse(await active2.read());
+      if (!parsed2 || typeof parsed2 !== "object") return null;
+      ref = parsed2;
+    } catch {
+      return null;
+    }
+    if (typeof ref.folder !== "string" || !/^comfdex-update-[a-zA-Z0-9-]{1,80}$/.test(ref.folder))
+      return null;
     const folder = (await data.getEntries()).find(
       (entry) => entry.name === ref.folder && entry.isFolder
     );
@@ -9130,24 +9200,62 @@ var AutoUpdater = class {
       (entry) => entry.name === "status.json"
     );
     if (!file) return null;
-    const status = JSON.parse(await file.read());
-    if (![
-      "starting",
-      "downloading",
-      "verifying",
-      "waiting",
-      "installing",
-      "completed",
-      "cancelled",
-      "failed"
-    ].includes(status.phase) || typeof status.message !== "string")
-      return null;
-    return {
-      phase: status.phase,
-      message: status.message.slice(0, 500),
-      version: stableVersion(status.version),
-      ...Number.isFinite(status.percent) ? { percent: Math.max(0, Math.min(100, status.percent)) } : {}
+    const parsed = await readParsedStatus(file);
+    if (!parsed) return null;
+    if (TERMINAL_PHASES.has(parsed.status.phase)) return parsed.status;
+    const nowMs = this.now();
+    const startedAtMs = timestampMs(ref.startedAt);
+    let lastUpdatedMs = Number.isFinite(parsed.updatedAtMs) ? parsed.updatedAtMs : startedAtMs;
+    if (!Number.isFinite(lastUpdatedMs)) {
+      const metadata = await file.getMetadata?.().catch(() => void 0);
+      lastUpdatedMs = timestampMs(metadata?.dateModified);
+    }
+    const ageMs = Number.isFinite(lastUpdatedMs) ? nowMs - lastUpdatedMs : NaN;
+    const pid = parsed.pid ?? positivePid(ref.pid);
+    const recover = async (message) => {
+      const recovered = {
+        phase: "failed",
+        version: parsed.status.version,
+        message
+      };
+      await file.write(
+        JSON.stringify({
+          ...recovered,
+          percent: 0,
+          updatedAt: new Date(nowMs).toISOString()
+        })
+      ).catch(() => {
+      });
+      return recovered;
     };
+    if (this.updaterPlatform?.isProcessRunning && pid !== void 0 && !this.updaterPlatform.isProcessRunning(pid)) {
+      const fresh = await readParsedStatus(file);
+      if (fresh) {
+        if (TERMINAL_PHASES.has(fresh.status.phase)) return fresh.status;
+        if (fresh.pid !== void 0 && fresh.pid !== pid && this.updaterPlatform.isProcessRunning(fresh.pid))
+          return fresh.status;
+      }
+      const currentPhase = fresh?.status.phase ?? parsed.status.phase;
+      if (currentPhase === "starting")
+        return recover("\u66F4\u65B0\u7A0B\u5E8F\u672A\u80FD\u542F\u52A8\u6216\u5DF2\u9000\u51FA\uFF0C\u8BF7\u70B9\u51FB\u81EA\u52A8\u66F4\u65B0\u91CD\u8BD5\u3002");
+      if (!Number.isFinite(ageMs) || ageMs >= ACTIVE_DEAD_PID_GRACE_MS)
+        return recover("\u66F4\u65B0\u7A0B\u5E8F\u5DF2\u5173\u95ED\u6216\u610F\u5916\u9000\u51FA\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5\u5E76\u91CD\u8BD5\u66F4\u65B0\u3002");
+    }
+    if (Number.isFinite(ageMs)) {
+      if (parsed.status.phase === "starting" && ageMs >= STARTING_STALE_MS)
+        return recover("\u66F4\u65B0\u7A0B\u5E8F\u542F\u52A8\u8D85\u65F6\u6216\u5DF2\u88AB\u53D6\u6D88\uFF0C\u8BF7\u70B9\u51FB\u81EA\u52A8\u66F4\u65B0\u91CD\u8BD5\u3002");
+      if (parsed.hasUpdatedAt) {
+        if (["downloading", "verifying", "waiting"].includes(
+          parsed.status.phase
+        ) && ageMs >= HEARTBEAT_STALE_MS)
+          return recover("\u66F4\u65B0\u7A0B\u5E8F\u957F\u65F6\u95F4\u65E0\u54CD\u5E94\u6216\u5DF2\u9000\u51FA\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5\u5E76\u91CD\u8BD5\u66F4\u65B0\u3002");
+        if (parsed.status.phase === "installing" && ageMs >= INSTALLING_STALE_MS)
+          return recover("\u66F4\u65B0\u7A0B\u5E8F\u5B89\u88C5\u8D85\u65F6\u6216\u5DF2\u9000\u51FA\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5\u5F53\u524D\u7248\u672C\u3002");
+      } else if (pid === void 0 && ageMs >= LEGACY_STALE_MS) {
+        return recover("\u4E0A\u6B21\u66F4\u65B0\u5DF2\u4E2D\u65AD\u6216\u8D85\u65F6\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5\u5E76\u91CD\u8BD5\u66F4\u65B0\u3002");
+      }
+    }
+    return parsed.status;
   }
   async launch(release) {
     const isDesktop = this.updaterPlatform?.initiator === "desktop";
@@ -9163,8 +9271,7 @@ var AutoUpdater = class {
     const nextVersion = stableVersion(release.latestVersion);
     try {
       const existing = await this.status();
-      if (existing && !["completed", "cancelled", "failed"].includes(existing.phase))
-        return existing;
+      if (existing && !TERMINAL_PHASES.has(existing.phase)) return existing;
       let requestPayload;
       let executableBytes;
       let configText;
@@ -9233,23 +9340,36 @@ var AutoUpdater = class {
         overwrite: true
       });
       await request.write(JSON.stringify(requestPayload));
+      const startedAt = new Date(this.now()).toISOString();
       const initial = {
         phase: "starting",
         version: nextVersion,
         message: "\u6B63\u5728\u542F\u52A8\u66F4\u65B0\u7A0B\u5E8F\u2026"
       };
       statusFile = await folder.createFile("status.json", { overwrite: true });
-      await statusFile.write(JSON.stringify(initial));
+      await statusFile.write(
+        JSON.stringify({ ...initial, updatedAt: startedAt })
+      );
       const active2 = await data.createFile("comfdex-update-active.json", {
         overwrite: true
       });
-      await active2.write(JSON.stringify({ folder: folder.name }));
-      const error = await launchExecutable(executable.nativePath, launchReason);
+      await active2.write(JSON.stringify({ folder: folder.name, startedAt }));
+      const launchResult = await launchExecutable(
+        executable.nativePath,
+        launchReason
+      );
+      const error = typeof launchResult === "string" ? launchResult : launchResult.error;
+      const pid = typeof launchResult === "string" ? void 0 : positivePid(launchResult.pid);
       if (error)
         throw new AppError(
           "UPDATE_LAUNCH",
           "\u66F4\u65B0\u7A0B\u5E8F\u672A\u80FD\u542F\u52A8\uFF0C\u6216\u542F\u52A8\u6388\u6743\u88AB\u53D6\u6D88\u3002\u53EF\u70B9\u51FB\u81EA\u52A8\u66F4\u65B0\u91CD\u8BD5\u3002"
         );
+      if (pid !== void 0) {
+        await active2.write(
+          JSON.stringify({ folder: folder.name, pid, startedAt })
+        );
+      }
       return initial;
     } catch (error) {
       if (statusFile)
@@ -9257,7 +9377,8 @@ var AutoUpdater = class {
           JSON.stringify({
             phase: "failed",
             version: nextVersion,
-            message: "\u66F4\u65B0\u7A0B\u5E8F\u672A\u542F\u52A8\uFF0C\u8BF7\u91CD\u8BD5\u3002"
+            message: "\u66F4\u65B0\u7A0B\u5E8F\u672A\u542F\u52A8\uFF0C\u8BF7\u91CD\u8BD5\u3002",
+            updatedAt: new Date(this.now()).toISOString()
           })
         ).catch(() => {
         });

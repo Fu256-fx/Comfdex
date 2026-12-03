@@ -4008,86 +4008,6 @@ function decodeBase64(value2, maxBytes = 100 * 1024 * 1024) {
   return output;
 }
 
-// ../src/core/prompt-chat.ts
-var MAX_SKILL_BYTES = 512 * 1024;
-
-// ../src/services/grsai.ts
-var grsGptModels = [
-  "gpt-image-2.5",
-  "gpt-image-2.5-sunburst",
-  "gpt-image-2.5-flare",
-  "gpt-image-2.6",
-  "gpt-image-2.6-sunburst",
-  "gpt-image-2.6-flare"
-].map((id) => ({
-  id,
-  label: /^gpt-image-2\.6-(sunburst|flare)$/.test(id) ? `${id} \xB7 GIF` : id,
-  capabilities: ["image-generate"]
-}));
-var grsModels = [
-  "nano-banana-2",
-  "nano-banana-pro",
-  "nano-banana",
-  "nano-banana-fast",
-  "nano-banana-2-cl",
-  "nano-banana-2-2k-cl",
-  "nano-banana-2-4k-cl",
-  "nano-banana-2.1",
-  "nano-banana-pro-vt",
-  "nano-banana-pro-cl",
-  "nano-banana-pro-vip",
-  "nano-banana-pro-4k-vip"
-].map((id) => ({ id, label: id, capabilities: ["image-generate"] })).concat(grsGptModels);
-
-// ../src/core/natural-color.ts
-var DEFAULT_NATURAL_COLOR_SETTINGS = {
-  mode: "precisionCurves",
-  colorStrength: 100,
-  toneStrength: 100,
-  atmosphere: 0,
-  selectAdjustment: false
-};
-
-// ../src/core/config.ts
-var DEFAULT_COMPLETION_SOUND_VOLUME = 100;
-var DEFAULT_CONFIG = {
-  schemaVersion: 1,
-  comfyUrl: "http://localhost:8188",
-  localOnly: true,
-  theme: "ps-blue",
-  grsDefaultAdded: true,
-  grsImageCatalogVersion: 1,
-  repairGrid: true,
-  completionSound: true,
-  completionSoundVolume: DEFAULT_COMPLETION_SOUND_VOLUME,
-  naturalColor: true,
-  naturalColorSettings: { ...DEFAULT_NATURAL_COLOR_SETTINGS }
-};
-function normalizeComfyUrl(value2) {
-  let url2;
-  try {
-    url2 = new URL(value2.trim());
-  } catch {
-    throw new AppError(
-      "URL_INVALID",
-      "\u8BF7\u8F93\u5165\u5B8C\u6574\u7684 ComfyUI \u5730\u5740\uFF0C\u4F8B\u5982 http://localhost:8188\u3002"
-    );
-  }
-  if (url2.protocol !== "http:" || url2.username || url2.password || url2.search || url2.hash || !["", "/"].includes(url2.pathname)) {
-    throw new AppError(
-      "URL_INVALID",
-      "\u5730\u5740\u53EA\u5305\u542B\u534F\u8BAE\u3001\u4E3B\u673A\u548C\u7AEF\u53E3\uFF0C\u8BF7\u79FB\u9664\u8DEF\u5F84\u3001\u5BC6\u7801\u53CA\u67E5\u8BE2\u53C2\u6570\u3002"
-    );
-  }
-  if (!["127.0.0.1", "localhost"].includes(url2.hostname) || !["8188", "8189"].includes(url2.port)) {
-    throw new AppError(
-      "URL_PERMISSION",
-      "\u672C\u9996\u7248\u4EC5\u652F\u6301\u672C\u673A 8188 / 8189 \u7AEF\u53E3\uFF1B\u5176\u4ED6\u670D\u52A1\u5668\u5C06\u5728\u540E\u7EED\u7248\u672C\u63A5\u5165\u3002"
-    );
-  }
-  return `http://localhost:${url2.port}`;
-}
-
 // ../src/core/image-result.ts
 function decodePng(bytes, expectedSize) {
   const invalid = () => new AppError("PNG_OUTPUT", "\u8F93\u51FA\u9700\u8981\u6709\u6548\u7684\u975E\u4EA4\u9519 PNG \u56FE\u7247\u3002");
@@ -4222,8 +4142,9 @@ function unwire(value2) {
   return value2;
 }
 function connectSdppp(url2, requestNative, onError) {
-  const endpoint = new URL(normalizeComfyUrl(url2));
-  endpoint.hostname = new URL(url2).hostname;
+  const endpoint = new URL(url2);
+  if (endpoint.protocol !== "http:" || !["127.0.0.1", "localhost"].includes(endpoint.hostname))
+    throw new AppError("SDPPP_RUNTIME", "SDPPP \u5DE5\u4F5C\u6D41\u73AF\u5883\u9700\u8981\u8FDE\u63A5\u672C\u673A ComfyUI\u3002");
   const socket = lookup2(endpoint.origin, {
     path: "/sd-ppp/",
     transports: ["websocket"],
@@ -4318,9 +4239,25 @@ function connectSdppp(url2, requestNative, onError) {
 
 // ../src/comfy/sdppp-runtime.ts
 import { api } from "../../scripts/api.js";
-function installSdpppRuntime(app2) {
+function frameTransport() {
   const token = new URLSearchParams(location.search).get("comfdex_sdppp");
   if (!token || window.parent === window) return;
+  let parentOrigin = "*";
+  return {
+    token,
+    send: (message) => window.parent.postMessage(message, parentOrigin),
+    listen(receiver) {
+      window.addEventListener("message", (event) => {
+        if (event.source !== window.parent || event.data?.token !== token) return;
+        parentOrigin = event.origin === "null" ? "*" : event.origin;
+        receiver(event.data);
+      });
+    }
+  };
+}
+function installSdpppRuntime(app2, transport = frameTransport()) {
+  if (!transport) return;
+  const { token, send, listen } = transport;
   const adapters = [];
   let loaded = false;
   let serial = Promise.resolve();
@@ -4332,7 +4269,6 @@ function installSdpppRuntime(app2) {
   api.queuePrompt = blockedQueue;
   let prepared;
   let disconnect;
-  let parentOrigin = "*";
   const nativeCalls = /* @__PURE__ */ new Map();
   function native(op, payload, timeout = 6e4) {
     return new Promise((resolve, reject) => {
@@ -4342,17 +4278,14 @@ function installSdpppRuntime(app2) {
         reject(new Error("Photoshop \u7684 SDPPP \u64CD\u4F5C\u8D85\u65F6\u3002"));
       }, timeout);
       nativeCalls.set(id, { resolve, reject, timer });
-      window.parent.postMessage(
-        {
-          channel: SDPPP_RUNTIME_CHANNEL,
-          token,
-          id,
-          nativeRequest: true,
-          op,
-          payload
-        },
-        parentOrigin
-      );
+      send({
+        channel: SDPPP_RUNTIME_CHANNEL,
+        token,
+        id,
+        nativeRequest: true,
+        op,
+        payload
+      });
     });
   }
   const title = (node) => globalThis.sdpppX.getNodeTitle(node);
@@ -4415,7 +4348,8 @@ function installSdpppRuntime(app2) {
             let values = widget.options?.values;
             if (typeof values === "function") values = values();
             if (values && !Array.isArray(values)) values = Object.keys(values);
-            if (widget.value !== null && !["string", "number", "boolean"].includes(typeof widget.value))
+            const value2 = widget.outputType === "video" ? widget.value ?? null : widget.value;
+            if (value2 !== null && !["string", "number", "boolean"].includes(typeof value2))
               throw new Error(
                 `\u63A7\u4EF6 ${widget.name ?? index} \u7684\u7C7B\u578B ${widget.outputType} \u5C1A\u672A\u63A5\u5165`
               );
@@ -4423,6 +4357,7 @@ function installSdpppRuntime(app2) {
               JSON.stringify({
                 ...widget,
                 index,
+                value: value2,
                 options: {
                   ...widget.options,
                   values,
@@ -4478,10 +4413,7 @@ function installSdpppRuntime(app2) {
       disconnect ??= connectSdppp(
         location.origin,
         native,
-        (error) => window.parent.postMessage(
-          { channel: SDPPP_RUNTIME_CHANNEL, token, errorNotice: error },
-          parentOrigin
-        )
+        (error) => send({ channel: SDPPP_RUNTIME_CHANNEL, token, errorNotice: error })
       );
       return {};
     }
@@ -4489,7 +4421,13 @@ function installSdpppRuntime(app2) {
     if (action === "load") {
       if (queued) throw new Error("\u8BF7\u7B49\u5F85\u5F53\u524D\u4EFB\u52A1\u63D0\u4EA4\u786E\u8BA4\u540E\uFF0C\u518D\u5207\u6362\u5DE5\u4F5C\u6D41\u3002");
       const canvas = JSON.parse(payload.text);
-      await app2.loadGraphData(canvas);
+      const result = await app2.loadGraphData(canvas, true, false, null, {
+        deferWarnings: true,
+        skipAssetScans: true,
+        silentAssetErrors: true
+      });
+      if (result === false)
+        throw new Error("ComfyUI \u65E0\u6CD5\u8F7D\u5165\u8FD9\u4EFD\u5DE5\u4F5C\u6D41\uFF0C\u8BF7\u68C0\u67E5\u8282\u70B9\u4F9D\u8D56\u548C\u753B\u5E03\u683C\u5F0F\u3002");
       await new Promise((resolve) => setTimeout(resolve, 250));
       revision++;
       prepared = void 0;
@@ -4590,11 +4528,9 @@ function installSdpppRuntime(app2) {
     }
     throw new Error("\u672A\u77E5\u7684\u5DE5\u4F5C\u6D41\u64CD\u4F5C\u3002");
   }
-  window.addEventListener("message", (event) => {
-    const data = event.data;
-    if (event.source !== window.parent || data?.channel !== SDPPP_RUNTIME_CHANNEL || data.token !== token || typeof data.id !== "string")
+  listen((data) => {
+    if (data?.channel !== SDPPP_RUNTIME_CHANNEL || data.token !== token || typeof data.id !== "string")
       return;
-    parentOrigin = event.origin === "null" ? "*" : event.origin;
     if (data.nativeResult) {
       const operation = nativeCalls.get(data.id);
       if (operation) {
@@ -4604,15 +4540,7 @@ function installSdpppRuntime(app2) {
       }
       return;
     }
-    const respond = (value2) => window.parent.postMessage(
-      {
-        channel: SDPPP_RUNTIME_CHANNEL,
-        token,
-        id: data.id,
-        ...value2
-      },
-      event.origin === "null" ? "*" : event.origin
-    );
+    const respond = (value2) => send({ channel: SDPPP_RUNTIME_CHANNEL, token, id: data.id, ...value2 });
     serial = serial.then(async () => {
       try {
         respond({

@@ -18,8 +18,18 @@ namespace ComfdexUpdate {
     private readonly Button cancel = new Button();
     private readonly CancellationTokenSource cancellation = new CancellationTokenSource();
     private readonly UpdateEngine engine;
-    private bool finished, installing, handedOff;
+    private readonly Mutex updateMutex;
+    private readonly System.Windows.Forms.Timer heartbeatTimer = new System.Windows.Forms.Timer();
+    private bool finished, installing, handedOff, mutexReleased;
     private string actionKind;
+
+    internal bool MutexReleased { get { return mutexReleased; } }
+
+    private void ReleaseMutexIfOwned() {
+      if (mutexReleased || updateMutex == null) return;
+      mutexReleased = true;
+      try { updateMutex.ReleaseMutex(); } catch { }
+    }
 
     [STAThread]
     private static void Main() {
@@ -36,22 +46,20 @@ namespace ComfdexUpdate {
         using (var mutex = new Mutex(false, name)) {
           bool owns;
           try { owns = mutex.WaitOne(5000); } catch (AbandonedMutexException) { owns = true; }
-          if (!owns) { MessageBox.Show("自动更新已在进行，请查看已打开的更新窗口。", "Comfdex 更新"); return; }
-          try { Application.Run(new UpdaterWindow(engine, mutex)); } finally { mutex.ReleaseMutex(); }
+          if (!owns) {
+            UpdateEngine.WriteTerminalStatus(work, request.version, "failed", "已有另一个更新窗口正在运行，请先查看或关闭原窗口后重试。");
+            MessageBox.Show("自动更新已在进行，请查看已打开的更新窗口。", "Comfdex 更新", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+          }
+          var window = new UpdaterWindow(engine, mutex);
+          try { Application.Run(window); }
+          finally { if (!window.MutexReleased) { try { mutex.ReleaseMutex(); } catch { } } }
         }
       } catch (Exception error) {
         try {
           if (request != null && File.Exists(Path.Combine(work, "request.json"))) {
             UpdateEngine.VersionOf(request.version);
-            File.WriteAllText(
-              Path.Combine(work, "status.json"),
-              new JavaScriptSerializer().Serialize(new UpdateStatus {
-                phase = "failed",
-                version = request.version,
-                message = "更新未完成：" + error.Message,
-                percent = 0,
-              }),
-              new UTF8Encoding(false));
+            UpdateEngine.WriteTerminalStatus(work, request.version, "failed", "更新未完成：" + error.Message);
           }
         } catch { }
         MessageBox.Show(error.Message, "Comfdex 更新未完成", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -60,6 +68,7 @@ namespace ComfdexUpdate {
 
     private UpdaterWindow(UpdateEngine value, Mutex updateMutex) {
       engine = value;
+      this.updateMutex = updateMutex;
       Text = "Comfdex 自动更新";
       ClientSize = new Size(500, 236);
       FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -89,9 +98,14 @@ namespace ComfdexUpdate {
       action.Click += delegate {
         if (actionKind == "elevate") {
           try {
+            heartbeatTimer.Stop();
+            ReleaseMutexIfOwned();
             Process.Start(new ProcessStartInfo(Application.ExecutablePath) { UseShellExecute = true, Verb = "runas", WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory });
             handedOff = true; finished = true; Close();
-          } catch { message.Text = "管理员授权未完成，可重试或取消。"; }
+          } catch {
+            message.Text = "管理员授权未完成，可重试或取消。";
+            heartbeatTimer.Start();
+          }
         } else if (actionKind == "restart-desktop") {
           try {
             var info = new ProcessStartInfo(engine.RestartDesktopPath) {
@@ -118,12 +132,26 @@ namespace ComfdexUpdate {
           cancel.Enabled = !installing;
         });
       };
+      heartbeatTimer.Interval = 5000;
+      heartbeatTimer.Tick += delegate {
+        if (!finished || (actionKind == "elevate" && !handedOff)) engine.TouchStatus();
+        else heartbeatTimer.Stop();
+      };
       FormClosing += delegate(object sender, FormClosingEventArgs args) {
         if (installing) { args.Cancel = true; return; }
         if (finished && actionKind == "elevate" && !handedOff) engine.Report("cancelled", "管理员授权已取消，原有安装未改动。", 0);
         if (!finished) { cancellation.Cancel(); args.Cancel = true; }
       };
-      Shown += async delegate { await RunUpdate(); };
+      FormClosed += delegate {
+        heartbeatTimer.Stop();
+        heartbeatTimer.Dispose();
+        ReleaseMutexIfOwned();
+      };
+      Shown += async delegate {
+        try { TopMost = true; TopMost = false; BringToFront(); Activate(); } catch { }
+        heartbeatTimer.Start();
+        await RunUpdate();
+      };
     }
 
     private async Task RunUpdate() {
@@ -160,6 +188,10 @@ namespace ComfdexUpdate {
         installing = false;
         cancel.Enabled = true;
         cancel.Text = "关闭";
+        if (actionKind != "elevate") {
+          heartbeatTimer.Stop();
+          ReleaseMutexIfOwned();
+        }
       }
     }
   }

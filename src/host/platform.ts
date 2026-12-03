@@ -1,13 +1,16 @@
 import type { CloudOutput } from "./cloud-jobs";
 import type { HostInfo } from "../types";
 
+export type UpdaterLaunchResult = string | { error: string; pid?: number };
+
 export interface UpdaterPlatform {
   initiator: "plugin" | "desktop";
   desktopTarget?: string;
   desktopUserDataDir?: string;
   getStagingFolder?(): Promise<any>;
   readHelper(): Promise<{ executable: Uint8Array; config: string }>;
-  launch(executablePath: string, reason: string): Promise<string>;
+  launch(executablePath: string, reason: string): Promise<UpdaterLaunchResult>;
+  isProcessRunning?(pid: number): boolean;
 }
 
 export interface HostPlatform {

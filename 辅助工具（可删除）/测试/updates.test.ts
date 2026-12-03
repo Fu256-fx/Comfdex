@@ -10,6 +10,8 @@ import {
   stableVersion,
   UPDATE_REPOSITORY,
 } from "../../src/core/updates";
+import { AutoUpdater } from "../../src/host/auto-update";
+import { memoryFolder } from "./memory-storage";
 
 const versionParts = PLUGIN_VERSION.split(".").map(Number);
 const nextVersion = `${versionParts[0]}.${versionParts[1]}.${versionParts[2] + 1}`;
@@ -161,4 +163,132 @@ test("updates time out even if the runtime cannot abort a request or response bo
     ),
     { code: "UPDATE_TIMEOUT" },
   );
+});
+
+test("auto updater recovers from dead desktop process, stale starting/heartbeat status, and legacy stuck files", async () => {
+  let clock = Date.parse("2026-12-03T10:00:00.000Z");
+  const alivePids = new Set<number>();
+  let nextPid = 4100;
+  let launchCount = 0;
+  const staging = memoryFolder("comfdex-updates");
+  const storage = {
+    formats: { binary: "binary" },
+    localFileSystem: { getDataFolder: async () => staging },
+  };
+  const updater = new AutoUpdater(
+    storage,
+    {},
+    {
+      initiator: "desktop",
+      desktopTarget: "D:\\Comfyui\\Comfdex\\win-unpacked",
+      desktopUserDataDir: "D:\\Comfyui\\Comfdex\\data",
+      getStagingFolder: async () => staging,
+      readHelper: async () => ({
+        executable: new Uint8Array([77, 90, 1, 2]),
+        config: "<configuration/>",
+      }),
+      launch: async () => {
+        launchCount++;
+        const pid = nextPid++;
+        alivePids.add(pid);
+        return { error: "", pid };
+      },
+      isProcessRunning: (pid) => alivePids.has(pid),
+    },
+    () => clock,
+  );
+  const parsed = parseUpdateRelease(release());
+
+  // 1. Live process in starting phase deduplicates launches.
+  const first = await updater.launch(parsed);
+  assert.equal(first.phase, "starting");
+  assert.equal(launchCount, 1);
+  await updater.launch(parsed);
+  assert.equal(launchCount, 1);
+
+  // 2. If spawned updater dies before updating status.json, status() recovers immediately and allows relaunch.
+  alivePids.delete(4100);
+  const recovered = await updater.status();
+  assert.equal(recovered?.phase, "failed");
+  await updater.launch(parsed);
+  assert.equal(launchCount, 2);
+
+  // 3. Elevated UAC handoff: old PID exits during waiting -> stays active during grace period, switches to new live PID.
+  const active2 = JSON.parse(
+    await (await staging.getEntry("comfdex-update-active.json")).read(),
+  );
+  const statusFile2 = await staging.getEntry(`${active2.folder}/status.json`);
+  await statusFile2.write(
+    JSON.stringify({
+      phase: "waiting",
+      version: nextVersion,
+      message: "请授权安装",
+      percent: 0,
+      pid: 4101,
+      updatedAt: new Date(clock).toISOString(),
+    }),
+  );
+  alivePids.delete(4101);
+  clock += 5_000;
+  assert.equal((await updater.status())?.phase, "waiting");
+  // Simulate elevated child writing its new live PID.
+  alivePids.add(9001);
+  await statusFile2.write(
+    JSON.stringify({
+      phase: "downloading",
+      version: nextVersion,
+      message: "正在下载…",
+      percent: 10,
+      pid: 9001,
+      updatedAt: new Date(clock).toISOString(),
+    }),
+  );
+  assert.equal((await updater.status())?.phase, "downloading");
+  // If elevated process also dies and grace period expires, recover to failed.
+  alivePids.delete(9001);
+  clock += 20_000;
+  assert.equal((await updater.status())?.phase, "failed");
+
+  // 4. UXP / legacy stuck starting file (no PID, only file mtime or old startedAt) recovers after 30s.
+  const legacyDir = await staging.createFolder("comfdex-update-legacy-1011");
+  const legacyStatus = await legacyDir.createFile("status.json");
+  await legacyStatus.write(
+    JSON.stringify({
+      phase: "starting",
+      version: nextVersion,
+      message: "正在启动更新程序…",
+    }),
+  );
+  const activeFile = await staging.createFile("comfdex-update-active.json");
+  await activeFile.write(
+    JSON.stringify({
+      folder: "comfdex-update-legacy-1011",
+      startedAt: new Date(clock - 35_000).toISOString(),
+    }),
+  );
+  assert.equal((await updater.status())?.phase, "failed");
+
+  // 5. Heartbeat-bearing active status with no updates for >= 60s recovers even without process probe (UXP).
+  const uxpUpdater = new AutoUpdater(
+    storage,
+    { openPath: async () => "" },
+    undefined,
+    () => clock,
+  );
+  await legacyStatus.write(
+    JSON.stringify({
+      phase: "waiting",
+      version: nextVersion,
+      message: "请退出 Photoshop",
+      percent: 100,
+      updatedAt: new Date(clock - 65_000).toISOString(),
+    }),
+  );
+  assert.equal((await uxpUpdater.status())?.phase, "failed");
+
+  // 6. Corrupt active pointer does not crash status() or block relaunch.
+  await activeFile.write("{broken json");
+  assert.equal(await updater.status(), null);
+  await updater.launch(parsed);
+  assert.equal(launchCount, 3);
 });

@@ -31,6 +31,8 @@ namespace ComfdexUpdate {
     public string message { get; set; }
     public string version { get; set; }
     public int percent { get; set; }
+    public int pid { get; set; }
+    public string updatedAt { get; set; }
   }
 
   internal sealed class ExtractedPackage {
@@ -283,6 +285,8 @@ namespace ComfdexUpdate {
     internal Func<CancellationToken, Task<byte[]>> FetchPackage = null;
     internal Func<CancellationToken, Task<string>> FetchPackageFile = null;
     private readonly JavaScriptSerializer json = new JavaScriptSerializer();
+    private readonly object statusLock = new object();
+    private UpdateStatus lastStatus;
 
     internal UpdateEngine(string work, UpdateRequest request) {
       Work = Path.GetFullPath(work);
@@ -645,11 +649,48 @@ namespace ComfdexUpdate {
       }
     }
 
+    internal static void WriteStatusFile(string work, UpdateStatus status) {
+      string output = Path.Combine(work, "status.json");
+      try {
+        File.WriteAllText(output, new JavaScriptSerializer().Serialize(status), new UTF8Encoding(false));
+      } catch (IOException) { }
+    }
+
+    internal static void WriteTerminalStatus(string work, string version, string phase, string message) {
+      WriteStatusFile(work, new UpdateStatus {
+        phase = phase,
+        message = message,
+        version = version,
+        percent = 0,
+        pid = Process.GetCurrentProcess().Id,
+        updatedAt = DateTime.UtcNow.ToString("o"),
+      });
+    }
+
     internal void Report(string phase, string message, int percent) {
-      var status = new UpdateStatus { phase = phase, message = message, version = Request.version, percent = percent };
-      string output = Path.Combine(Work, "status.json");
-      try { File.WriteAllText(output, json.Serialize(status), new UTF8Encoding(false)); } catch (IOException) { }
+      var status = new UpdateStatus {
+        phase = phase,
+        message = message,
+        version = Request.version,
+        percent = percent,
+        pid = Process.GetCurrentProcess().Id,
+        updatedAt = DateTime.UtcNow.ToString("o"),
+      };
+      lock (statusLock) {
+        lastStatus = status;
+        WriteStatusFile(Work, status);
+      }
       OnStatus(status);
+    }
+
+    internal void TouchStatus() {
+      lock (statusLock) {
+        if (lastStatus == null) return;
+        if (lastStatus.phase == "completed" || lastStatus.phase == "cancelled" || lastStatus.phase == "failed") return;
+        lastStatus.pid = Process.GetCurrentProcess().Id;
+        lastStatus.updatedAt = DateTime.UtcNow.ToString("o");
+        WriteStatusFile(Work, lastStatus);
+      }
     }
 
     internal static bool AllowedNetworkUri(Uri uri) {
@@ -697,6 +738,7 @@ namespace ComfdexUpdate {
                 int read;
                 long total = 0;
                 int lastPercent = -1;
+                DateTime lastTouch = DateTime.UtcNow;
                 while ((read = await input.ReadAsync(buffer, 0, buffer.Length, linked.Token).ConfigureAwait(false)) > 0) {
                   total += read;
                   if (total > limit) throw new InvalidDataException("更新文件超过大小限制。");
@@ -704,7 +746,17 @@ namespace ComfdexUpdate {
                   sha.TransformBlock(buffer, 0, read, null, 0);
                   if (progress != null && response.ContentLength > 0) {
                     int percent = (int)(total * 100L / response.ContentLength);
-                    if (percent != lastPercent) { lastPercent = percent; progress(percent); }
+                    if (percent != lastPercent) {
+                      lastPercent = percent;
+                      lastTouch = DateTime.UtcNow;
+                      progress(percent);
+                    } else if ((DateTime.UtcNow - lastTouch).TotalSeconds >= 5) {
+                      lastTouch = DateTime.UtcNow;
+                      TouchStatus();
+                    }
+                  } else if ((DateTime.UtcNow - lastTouch).TotalSeconds >= 5) {
+                    lastTouch = DateTime.UtcNow;
+                    TouchStatus();
                   }
                 }
                 linked.Token.ThrowIfCancellationRequested();
@@ -715,8 +767,11 @@ namespace ComfdexUpdate {
           } catch (OperationCanceledException) {
             token.ThrowIfCancellationRequested();
             throw new IOException("下载更新超时，请检查网络后重试。");
-          } catch (WebException) {
+          } catch (WebException ex) {
             token.ThrowIfCancellationRequested();
+            var http = ex.Response as HttpWebResponse;
+            if (http != null && ((int)http.StatusCode == 403 || (int)http.StatusCode == 429))
+              throw new IOException("GitHub 暂时限制了访问（HTTP " + (int)http.StatusCode + "），请切换网络节点或稍后重试。");
             throw new IOException("无法从 GitHub 下载更新，请检查网络后重试。");
           }
         }
@@ -1269,14 +1324,21 @@ namespace ComfdexUpdate {
       bool psOpen = NeedsPluginUpdate && PhotoshopRunning();
       bool desktopOpen = NeedsDesktopUpdate && DesktopRunning();
       Report("waiting", WaitingAppsMessage(psOpen, desktopOpen), 100);
+      int waitTicks = 0;
       while (psOpen || desktopOpen) {
         await Task.Delay(1000, token).ConfigureAwait(false);
+        waitTicks++;
         bool nextPs = NeedsPluginUpdate && PhotoshopRunning();
         bool nextDesktop = NeedsDesktopUpdate && DesktopRunning();
         if (nextPs != psOpen || nextDesktop != desktopOpen) {
           psOpen = nextPs;
           desktopOpen = nextDesktop;
-          if (psOpen || desktopOpen) Report("waiting", WaitingAppsMessage(psOpen, desktopOpen), 100);
+          if (psOpen || desktopOpen) {
+            waitTicks = 0;
+            Report("waiting", WaitingAppsMessage(psOpen, desktopOpen), 100);
+          }
+        } else if (waitTicks % 5 == 0) {
+          TouchStatus();
         }
       }
       token.ThrowIfCancellationRequested();

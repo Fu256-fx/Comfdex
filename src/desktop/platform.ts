@@ -15,7 +15,9 @@ const updaterFolder = app.isPackaged
   : path.join(__dirname, "updater");
 const photoshop = new DesktopPhotoshop(nativeFolder);
 
-function launchDetached(executablePath: string): Promise<string> {
+function launchDetached(
+  executablePath: string,
+): Promise<{ error: string; pid?: number }> {
   return new Promise((resolve) => {
     try {
       const child = spawn(executablePath, [], {
@@ -28,18 +30,36 @@ function launchDetached(executablePath: string): Promise<string> {
       child.once("error", (error) => {
         if (settled) return;
         settled = true;
-        resolve(error.message || "无法启动更新程序");
+        resolve({ error: error.message || "无法启动更新程序" });
       });
       child.once("spawn", () => {
         if (settled) return;
         settled = true;
+        const pid = child.pid;
         child.unref();
-        resolve("");
+        resolve({
+          error: "",
+          ...(typeof pid === "number" && Number.isInteger(pid) && pid > 0
+            ? { pid }
+            : {}),
+        });
       });
     } catch (error) {
-      resolve(error instanceof Error ? error.message : "无法启动更新程序");
+      resolve({
+        error: error instanceof Error ? error.message : "无法启动更新程序",
+      });
     }
   });
+}
+
+function isProcessRunning(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error: any) {
+    return error?.code === "EPERM";
+  }
 }
 
 export const platform: HostPlatform = {
@@ -71,6 +91,7 @@ export const platform: HostPlatform = {
       return { executable: new Uint8Array(executable), config };
     },
     launch: (executablePath) => launchDetached(executablePath),
+    isProcessRunning,
   },
   inspect: (sessionId) => photoshop.inspect(sessionId),
   cloudOutput: (sessionId) => photoshop.cloudOutput(sessionId),
