@@ -106,7 +106,7 @@ test("other ComfyUI 405 responses identify the failed request without query para
   });
 });
 
-test("the Windows client opens one runtime per backend and relays editor and Photoshop messages", async () => {
+test("the Windows client isolates workflow views and relays editor and Photoshop messages", async () => {
   const plugin = memoryFolder("plugin");
   const temp = memoryFolder("temp");
   const runtime = await plugin.createFolder("runtime");
@@ -134,7 +134,7 @@ test("the Windows client opens one runtime per backend and relays editor and Pho
     async openPath(path: string) {
       assert.match(path, /ComfdexSdpppRuntime\.exe$/);
       starts++;
-      [folder] = await temp.getEntries();
+      folder = (await temp.getEntries()).find((entry: any) => path.startsWith(`${entry.nativePath}\\`));
       mail = await folder.getEntry("messages");
       const request = JSON.parse(await (await folder.getEntry("request.json")).read());
       assert.equal(request.origin, "http://127.0.0.1:8188");
@@ -148,7 +148,7 @@ test("the Windows client opens one runtime per backend and relays editor and Pho
   const sessions = new SdpppClientRuntimes(storage, shell, async (op) => {
     psCalls.push(op);
     return { documents: {} };
-  }, (_url, message) => reports.push(message));
+  }, (_url, _scope, message) => reports.push(message));
   const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
   const waitFor = async <T,>(check: () => Promise<T | undefined>): Promise<T> => {
     const deadline = Date.now() + 2000;
@@ -166,11 +166,11 @@ test("the Windows client opens one runtime per backend and relays editor and Pho
   };
   try {
     assert.deepEqual(await Promise.all([
-      sessions.open("http://127.0.0.1:8188"),
-      sessions.open("http://localhost:8188"),
+      sessions.open("http://127.0.0.1:8188", "workflow"),
+      sessions.open("http://localhost:8188", "workflow"),
     ]), [true, true]);
     assert.equal(starts, 1);
-    const response = sessions.call("http://localhost:8188", "hello", {}, 2000);
+    const response = sessions.call("http://localhost:8188", "workflow", "hello", {}, 2000);
     const command = await waitFor(() => readCommand("in-000000000001"));
     assert.equal(command.action, "hello");
     assert.equal(command.token, token!);
@@ -194,6 +194,14 @@ test("the Windows client opens one runtime per backend and relays editor and Pho
     assert.deepEqual(await response, { ready: true });
     assert.deepEqual(psCalls, ["sdppp.inspect"]);
     assert.deepEqual(reports, []);
+    const workflowToken = token!;
+    await sessions.open("http://localhost:8188", "basic");
+    assert.equal(starts, 2);
+    assert.notEqual(token!, workflowToken);
+    const basicToken = token!;
+    await sessions.open("http://localhost:8188", "basic", true);
+    assert.equal(starts, 3);
+    assert.notEqual(token!, basicToken);
   } finally {
     sessions.close();
   }

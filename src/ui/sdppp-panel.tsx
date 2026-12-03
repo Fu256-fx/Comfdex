@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   SdpppNode,
+  SdpppScope,
   SdpppSnapshot,
   SdpppWidget,
 } from "../core/sdppp-runtime";
@@ -71,6 +72,7 @@ export function SdpppPanel({
   text,
   serverUrl,
   name,
+  scope = "workflow",
   presetId,
   host,
   job,
@@ -82,14 +84,15 @@ export function SdpppPanel({
   text: string;
   serverUrl: string;
   name: string;
+  scope?: SdpppScope;
   presetId: string;
   host?: HostInfo | null;
   job: BasicJob | null;
   onJob: (job: BasicJob) => void;
-  onSave: (preset: WorkflowPreset) => Promise<void>;
+  onSave?: (preset: WorkflowPreset) => Promise<void>;
   notify: (message: string) => void;
 }) {
-  const runtime = useMemo(() => getSdpppRuntime(serverUrl), [serverUrl]);
+  const runtime = useMemo(() => getSdpppRuntime(serverUrl, scope), [serverUrl, scope]);
   const alive = useRef(true);
   const loadVersion = useRef(0);
   const [state, setState] = useState<SdpppSnapshot & { revision: number }>();
@@ -133,14 +136,14 @@ export function SdpppPanel({
     }, 2000);
     return () => clearInterval(timer);
   }, [state?.revision, url, visible]);
-  async function load() {
+  async function load(restart = false) {
     const version = ++loadVersion.current;
     setLoading(true);
     setError("");
     setState(undefined);
     try {
       setLoadStage("正在打开工作流环境…");
-      await runtime.reload();
+      await runtime.reload(restart);
       const deadline = Date.now() + 30000;
       while (alive.current && version === loadVersion.current) {
         try {
@@ -150,12 +153,12 @@ export function SdpppPanel({
         }
         if (Date.now() > deadline)
           throw new Error(
-            "ComfyUI 兼容环境未能初始化，请检查桥接扩展并重新读取。",
+            "ComfyUI 工作流环境未能初始化，请确认当前 ComfyUI 已加载 sd-ppp 节点，再重新读取。",
           );
         await new Promise((resolve) => setTimeout(resolve, 300));
       }
       if (!alive.current || version !== loadVersion.current) return;
-      if (isPhotoshopHost()) {
+      if (isPhotoshopHost() && !window.comfdexDesktop) {
         setLoadStage("正在连接 Photoshop…");
         await call("connect", {}, 10000);
       }
@@ -227,7 +230,7 @@ export function SdpppPanel({
           </p>
         )}
         {!loading && !state && (
-          <button className="secondary-button" onClick={() => void load()}>
+          <button className="secondary-button" onClick={() => void load(true)}>
             重新读取
           </button>
         )}
@@ -519,6 +522,7 @@ export function SdpppPanel({
             {busy ? "正在处理…" : "运行工作流"}
           </button>
           <p className="field-note">输出尺寸与回传位置跟随主图入口</p>
+          {onSave && <>
           <Field label="预设名称">
             <input
               aria-label="SDPPP 预设名称"
@@ -560,6 +564,7 @@ export function SdpppPanel({
           >
             保存本地预设
           </button>
+          </>}
         </div>
       )}
     </>

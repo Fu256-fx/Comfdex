@@ -1,11 +1,11 @@
 import { app, dialog, shell as electronShell } from "electron";
 import { spawn } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { readFile, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { HostPlatform } from "../host/platform";
 import { DesktopPhotoshop } from "./photoshop";
-import { atomicWrite, openFolder, storage } from "./storage";
+import { atomicWrite, desktopRuntimeTemp, openFolder, storage } from "./storage";
 
 const nativeFolder = app.isPackaged
   ? path.join(process.resourcesPath, "native")
@@ -14,6 +14,7 @@ const updaterFolder = app.isPackaged
   ? path.join(process.resourcesPath, "updater")
   : path.join(__dirname, "updater");
 const photoshop = new DesktopPhotoshop(nativeFolder);
+const runtimeExits = new Set<Promise<void>>();
 
 function launchDetached(
   executablePath: string,
@@ -52,6 +53,46 @@ function launchDetached(
   });
 }
 
+async function launchWorkflowRuntime(executablePath: string): Promise<string> {
+  const directory = await realpath(path.dirname(executablePath));
+  const temp = await realpath(desktopRuntimeTemp());
+  if (path.dirname(directory) !== temp ||
+      !/^comfdex-sdppp-[0-9a-f-]{36}$/.test(path.basename(directory)))
+    return "工作流环境目录无效。";
+  const child = spawn(executablePath, [], {
+    cwd: directory,
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  const exit = new Promise<void>((resolve) => {
+    child.once("close", () => {
+      void rm(directory, { recursive: true, force: true, maxRetries: 3 })
+        .catch(() => {})
+        .then(resolve);
+    });
+  });
+  runtimeExits.add(exit);
+  void exit.then(() => runtimeExits.delete(exit));
+  return new Promise((resolve) => {
+    child.once("error", (error) => resolve(error.message));
+    child.once("spawn", () => {
+      child.unref();
+      resolve("");
+    });
+  });
+}
+
+export async function waitForWorkflowRuntimes() {
+  if (!runtimeExits.size) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    Promise.all(runtimeExits),
+    new Promise<void>((resolve) => { timer = setTimeout(resolve, 3000); }),
+  ]);
+  clearTimeout(timer);
+}
+
 function isProcessRunning(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -66,6 +107,7 @@ export const platform: HostPlatform = {
   photoshop: { external: photoshop },
   storage,
   shell: {
+    openPath: launchWorkflowRuntime,
     openExternal: (url: string) =>
       electronShell.openExternal(url).then(
         () => "",

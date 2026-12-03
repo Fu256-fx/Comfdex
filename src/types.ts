@@ -233,6 +233,17 @@ export interface PromptFavorite {
   name: string;
   text: string;
 }
+export interface BasicWorkflowSource {
+  name: string;
+  text: string;
+}
+export interface CustomBasicTool {
+  id: string;
+  name: string;
+  note: string;
+  icon: string;
+  source: BasicWorkflowSource;
+}
 export interface StoredState {
   schemaVersion: 1;
   config: AppConfig;
@@ -240,7 +251,8 @@ export interface StoredState {
   favorites: PromptFavorite[];
   promptSkills: import("./core/prompt-chat").PromptSkill[];
   apiServices: import("./services/api-center").ApiService[];
-  basicWorkflows: Record<string, { name: string; text: string }>;
+  basicWorkflows: Record<string, BasicWorkflowSource>;
+  basicTools: CustomBasicTool[];
 }
 export interface HostInfo {
   connected: boolean;

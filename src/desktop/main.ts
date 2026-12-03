@@ -5,7 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { PLUGIN_VERSION } from "../core/updates";
-import { handleHostMessage } from "../host/index";
+import { closeSdpppRuntimes, handleHostMessage } from "../host/index";
+import { waitForWorkflowRuntimes } from "./platform";
 import { atomicWrite } from "./storage";
 
 app.setName("Comfdex Desktop");
@@ -173,6 +174,18 @@ if (app.requestSingleInstanceLock()) {
     main.focus();
   });
   app.on("window-all-closed", () => app.quit());
+  let quitting = false;
+  let runtimesClosed = false;
+  app.on("before-quit", (event) => {
+    if (runtimesClosed) return;
+    event.preventDefault();
+    if (quitting) return;
+    quitting = true;
+    void closeSdpppRuntimes().then(waitForWorkflowRuntimes).finally(() => {
+      runtimesClosed = true;
+      app.quit();
+    });
+  });
   app
     .whenReady()
     .then(openWindow)

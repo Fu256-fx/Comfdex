@@ -2,6 +2,13 @@ import { AppError } from "./errors";
 import type { AppConfig, StoredState, ThemeId } from "../types";
 import { validateApiService } from "../services/api-center";
 import { parseWorkflowJson } from "./workflows";
+import {
+  BASIC_TOOL_ICON,
+  BASIC_TOOL_NOTE_LIMIT,
+  BASIC_TOOL_TITLE_LIMIT,
+  basicToolIcons,
+  validateBasicToolSource,
+} from "./basic-tools";
 import { defaultGrsService, grsGptModels } from "../services/grsai";
 import { defaultDeepSeekService } from "../services/deepseek";
 import { restorePromptSkills } from "./prompt-chat";
@@ -42,6 +49,7 @@ export const defaultState = (): StoredState => ({
   promptSkills: [],
   apiServices: [defaultDeepSeekService(), defaultGrsService()],
   basicWorkflows: {},
+  basicTools: [],
 });
 
 export type StatePatch = Partial<
@@ -67,6 +75,7 @@ export function patchState(
     promptSkills: change.promptSkills ?? state.promptSkills,
     apiServices: change.apiServices ?? state.apiServices,
     basicWorkflows: change.basicWorkflows ?? state.basicWorkflows,
+    basicTools: change.basicTools ?? state.basicTools,
   });
 }
 // Native Photoshop can reject numeric loopback permissions while localhost
@@ -215,6 +224,25 @@ export function restoreState(value: unknown): StoredState {
       name: binding.name.slice(0, 200),
       text: binding.text,
     };
+  }
+  const toolIds = new Set<string>();
+  for (const item of data.basicTools ?? []) {
+    if (
+      !item || typeof item.id !== "string" ||
+      !/^custom-[0-9a-f-]{36}$/.test(item.id) || toolIds.has(item.id) ||
+      typeof item.name !== "string" || !item.name.trim() ||
+      typeof item.source?.name !== "string" || !item.source.name.trim() ||
+      typeof item.source.text !== "string"
+    ) throw new AppError("STORAGE_BASIC_TOOL", "自定义功能配置格式不正确。");
+    validateBasicToolSource(item.source);
+    toolIds.add(item.id);
+    state.basicTools.push({
+      id: item.id,
+      name: item.name.trim().slice(0, BASIC_TOOL_TITLE_LIMIT),
+      note: typeof item.note === "string" ? item.note.trim().slice(0, BASIC_TOOL_NOTE_LIMIT) : "",
+      icon: Object.prototype.hasOwnProperty.call(basicToolIcons, item.icon) ? item.icon : BASIC_TOOL_ICON,
+      source: { name: item.source.name.slice(0, 200), text: item.source.text },
+    });
   }
   return state;
 }

@@ -1,4 +1,5 @@
 import { SDPPP_RUNTIME_CHANNEL } from "../core/sdppp-runtime";
+import type { SdpppScope } from "../core/sdppp-runtime";
 import { normalizeComfyUrl } from "../core/config";
 import { createUuid } from "../core/id";
 import { isPhotoshopHost, requestHost } from "./bridge";
@@ -10,6 +11,7 @@ class SdpppRuntime {
   private token = createUuid();
   private useClient = false;
   revision = 0;
+  generation = 0;
   pendingRequest = "";
   // Uploaded names are unique; retain geometry when the visible panel unmounts.
   readonly captures = new Map<string, CapturedInput>();
@@ -22,7 +24,7 @@ class SdpppRuntime {
     }
   >();
   private errors = new Set<(message: string) => void>();
-  constructor(readonly url: string) {
+  constructor(readonly url: string, readonly scope: SdpppScope) {
     this.frame.className = "sdppp-runtime-frame";
     this.frame.title = "ComfyUI 工作流运行环境";
     this.frame.tabIndex = -1;
@@ -35,6 +37,7 @@ class SdpppRuntime {
         !event.source &&
         data?.channel === "comfdex:sdppp:host" &&
         data.url === normalizeComfyUrl(url) &&
+        data.scope === scope &&
         typeof data.message === "string"
       ) {
         this.errors.forEach((listener) => listener(data.message));
@@ -94,7 +97,7 @@ class SdpppRuntime {
       this.errors.delete(listener);
     };
   }
-  async reload() {
+  async reload(restart = false) {
     for (const operation of this.pending.values()) {
       clearTimeout(operation.timer);
       operation.reject(new Error("正在重新加载工作流兼容环境。"));
@@ -103,11 +106,12 @@ class SdpppRuntime {
     // The previous document may still answer while iframe navigation starts.
     // Give each load its own identity so an old hello cannot release a new load.
     this.token = createUuid();
+    this.generation++;
     const token = this.token;
     if (isPhotoshopHost()) {
       const useClient = await requestHost<boolean>(
         "comfy.runtime.open",
-        { url: this.url },
+        { url: this.url, scope: this.scope, restart },
         45000,
       );
       if (token !== this.token) throw new Error("工作流环境已重新加载。");
@@ -129,7 +133,7 @@ class SdpppRuntime {
     if (this.useClient) {
       return requestHost<any>(
         "comfy.runtime.call",
-        { url: this.url, action, data: payload, timeout },
+        { url: this.url, scope: this.scope, action, data: payload, timeout },
         timeout + 3000,
       ).then((result) => {
         if (typeof result?.revision === "number") this.revision = result.revision;
@@ -162,16 +166,17 @@ class SdpppRuntime {
 const runtimes = new Map<string, SdpppRuntime>();
 const jobs = new Map<
   string,
-  { runtime: SdpppRuntime; revision: number; settled: boolean; output: boolean }
+  { runtime: SdpppRuntime; revision: number; generation: number; settled: boolean; output: boolean }
 >();
-export function getSdpppRuntime(serverUrl: string) {
+export function getSdpppRuntime(serverUrl: string, scope: SdpppScope) {
   const endpoint = new URL(normalizeComfyUrl(serverUrl));
   endpoint.hostname = "127.0.0.1";
   const url = endpoint.origin;
-  let runtime = runtimes.get(url);
+  const key = `${url}/${scope}`;
+  let runtime = runtimes.get(key);
   if (!runtime) {
-    runtime = new SdpppRuntime(url);
-    runtimes.set(url, runtime);
+    runtime = new SdpppRuntime(url, scope);
+    runtimes.set(key, runtime);
   }
   return runtime;
 }
@@ -180,6 +185,7 @@ export function trackSdpppJob(runtime: SdpppRuntime, id: string) {
     jobs.set(id, {
       runtime,
       revision: runtime.revision,
+      generation: runtime.generation,
       settled: false,
       output: false,
     });
@@ -206,7 +212,7 @@ export async function updateSdpppJob(job: BasicJob) {
     }
     if (job.status === "completed" && job.workflowOutputs && !tracked.output) {
       tracked.output = true;
-      if (tracked.runtime.revision === tracked.revision)
+      if (tracked.runtime.generation === tracked.generation && tracked.runtime.revision === tracked.revision)
         await tracked.runtime.call("result", { outputs: job.workflowOutputs });
     }
     if (["completed", "failed", "cancelled"].includes(job.status))

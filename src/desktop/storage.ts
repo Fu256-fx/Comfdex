@@ -73,6 +73,12 @@ class DesktopFolder {
       },
     );
   }
+  async getEntry(name: string) {
+    const relative = name.split("/").reduce(child, this.nativePath);
+    return (await stat(relative)).isDirectory()
+      ? new DesktopFolder(relative)
+      : new DesktopFile(relative);
+  }
   async createFolder(name: string) {
     const directory = child(this.nativePath, name);
     await mkdir(directory, { recursive: true });
@@ -89,6 +95,8 @@ export async function openFolder(directory: string) {
   await mkdir(directory, { recursive: true });
   return new DesktopFolder(directory);
 }
+export const desktopRuntimeTemp = () =>
+  path.resolve(app.getPath("temp"), "comfdex-desktop-runtime");
 
 async function dataFolder() {
   return openFolder(app.getPath("userData"));
@@ -106,6 +114,8 @@ export const storage = {
   formats: { binary },
   localFileSystem: {
     getDataFolder: dataFolder,
+    getTemporaryFolder: () => openFolder(desktopRuntimeTemp()),
+    getPluginFolder: () => new DesktopFolder(app.isPackaged ? process.resourcesPath : __dirname),
     async getFolder() {
       const selection = await dialog.showOpenDialog({
         properties: ["openDirectory"],

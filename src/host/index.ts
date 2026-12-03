@@ -43,8 +43,9 @@ const sdpppRuntimes = new SdpppClientRuntimes(
   storage,
   shell,
   (op, payload) => dispatch(op, payload, () => {}),
-  (url, message) => view?.postMessage({ channel: "comfdex:sdppp:host", url, message }, "*"),
+  (url, scope, message) => view?.postMessage({ channel: "comfdex:sdppp:host", url, scope, message }, "*"),
 );
+export const closeSdpppRuntimes = () => sdpppRuntimes.close();
 const sdppp = new SdpppPhotoshop(
   photoshop,
   async () => ({
@@ -952,12 +953,17 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
     case "comfy.workflows":
       return new ComfyClient(payload?.url, sessionId).listWorkflows();
     case "comfy.runtime.open":
-      return !platform.inspect && sdpppRuntimes.open(payload?.url);
+      return sdpppRuntimes.open(
+        payload?.url,
+        payload?.scope === "basic" ? "basic" : "workflow",
+        payload?.restart === true,
+      );
     case "comfy.runtime.call":
       if (!["hello", "connect", "load", "snapshot", "set", "prepare", "result", "committed", "rejected"].includes(payload?.action))
         throw new AppError("SDPPP_RUNTIME", "无效的 SDPPP 工作流操作。");
       return sdpppRuntimes.call(
         payload.url,
+        payload.scope === "basic" ? "basic" : "workflow",
         payload.action,
         payload.data,
         Math.max(1000, Math.min(60000, Number(payload.timeout) || 12000)),
@@ -1181,7 +1187,7 @@ entrypoints?.setup({
         window.removeEventListener("message", onMessage);
         for (const request of chatRequests.values()) request.abort();
         chatRequests.clear();
-        sdpppRuntimes.close();
+        closeSdpppRuntimes();
         if (relightModal) {
           try {
             relightModal.dialog?.close();

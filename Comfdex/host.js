@@ -3240,6 +3240,48 @@ function validateWorkflow(workflow, catalog, validationOptions) {
   };
 }
 
+// ../src/core/basic-tools.ts
+var basicToolIcons = {
+  workflow: "\u5DE5\u4F5C\u6D41",
+  spark: "\u9B54\u6CD5",
+  image: "\u56FE\u50CF",
+  camera: "\u6444\u5F71",
+  cutout: "\u4E3B\u4F53",
+  mask: "\u8499\u7248",
+  expand: "\u6269\u56FE",
+  crop: "\u88C1\u526A",
+  erase: "\u64E6\u9664",
+  upscale: "\u653E\u5927",
+  edit: "\u4FEE\u56FE",
+  relight: "\u5149\u7167",
+  outfit: "\u670D\u88C5",
+  layers: "\u56FE\u5C42",
+  focus: "\u5BF9\u7126",
+  style: "\u98CE\u683C",
+  palette: "\u8272\u76D8",
+  droplet: "\u8272\u5F69",
+  sliders: "\u53C2\u6570",
+  brush: "\u753B\u7B14",
+  wand: "\u7279\u6548",
+  landscape: "\u80CC\u666F",
+  moon: "\u591C\u666F",
+  film: "\u80F6\u7247",
+  grid: "\u7F51\u683C",
+  cloud: "\u4E91\u7AEF"
+};
+var BASIC_TOOL_ICON = "workflow";
+var BASIC_TOOL_TITLE_LIMIT = 80;
+var BASIC_TOOL_NOTE_LIMIT = 120;
+function validateBasicToolSource(source) {
+  const graph = parseWorkflowJson(source.text);
+  if (!Array.isArray(graph?.nodes)) {
+    parseWorkflow(source.text);
+    return;
+  }
+  if (!graph.nodes.length || !Array.isArray(graph.links))
+    throw new AppError("WORKFLOW_UI_FORMAT", "\u8282\u70B9\u753B\u5E03\u683C\u5F0F\u4E3A\u7A7A\u6216\u7F3A\u5C11\u8FDE\u7EBF\u3002");
+}
+
 // ../src/core/natural-color.ts
 var DEFAULT_NATURAL_COLOR_SETTINGS = {
   mode: "precisionCurves",
@@ -3329,7 +3371,8 @@ var defaultState = () => ({
   favorites: [],
   promptSkills: [],
   apiServices: [defaultDeepSeekService(), defaultGrsService()],
-  basicWorkflows: {}
+  basicWorkflows: {},
+  basicTools: []
 });
 function patchState(state, change) {
   if (!change || typeof change !== "object" || Array.isArray(change))
@@ -3341,7 +3384,8 @@ function patchState(state, change) {
     favorites: change.favorites ?? state.favorites,
     promptSkills: change.promptSkills ?? state.promptSkills,
     apiServices: change.apiServices ?? state.apiServices,
-    basicWorkflows: change.basicWorkflows ?? state.basicWorkflows
+    basicWorkflows: change.basicWorkflows ?? state.basicWorkflows,
+    basicTools: change.basicTools ?? state.basicTools
   });
 }
 function normalizeComfyUrl(value) {
@@ -3445,6 +3489,19 @@ function restoreState(value) {
       name: binding.name.slice(0, 200),
       text: binding.text
     };
+  }
+  const toolIds = /* @__PURE__ */ new Set();
+  for (const item of data.basicTools ?? []) {
+    if (!item || typeof item.id !== "string" || !/^custom-[0-9a-f-]{36}$/.test(item.id) || toolIds.has(item.id) || typeof item.name !== "string" || !item.name.trim() || typeof item.source?.name !== "string" || !item.source.name.trim() || typeof item.source.text !== "string") throw new AppError("STORAGE_BASIC_TOOL", "\u81EA\u5B9A\u4E49\u529F\u80FD\u914D\u7F6E\u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
+    validateBasicToolSource(item.source);
+    toolIds.add(item.id);
+    state.basicTools.push({
+      id: item.id,
+      name: item.name.trim().slice(0, BASIC_TOOL_TITLE_LIMIT),
+      note: typeof item.note === "string" ? item.note.trim().slice(0, BASIC_TOOL_NOTE_LIMIT) : "",
+      icon: Object.prototype.hasOwnProperty.call(basicToolIcons, item.icon) ? item.icon : BASIC_TOOL_ICON,
+      source: { name: item.source.name.slice(0, 200), text: item.source.text }
+    });
   }
   return state;
 }
@@ -5416,7 +5473,7 @@ var ClientSession = class {
     if (failure)
       throw new AppError(
         "SDPPP_RUNTIME_LAUNCH",
-        "Comfdex \u5DE5\u4F5C\u6D41\u73AF\u5883\u672A\u542F\u52A8\uFF0C\u8BF7\u5141\u8BB8 Photoshop \u6253\u5F00\u914D\u5957\u7A0B\u5E8F\u3002"
+        "Comfdex \u5DE5\u4F5C\u6D41\u73AF\u5883\u672A\u542F\u52A8\uFF0C\u65E0\u6CD5\u6253\u5F00\u914D\u5957\u7A0B\u5E8F\u3002"
       );
     const deadline = Date.now() + 35e3;
     while (!this.closed && Date.now() < deadline) {
@@ -5461,7 +5518,7 @@ var ClientSession = class {
           ...message
         })
       );
-      const marker = await this.messages.createFile(`${name}.ready`);
+      const marker = await this.messages.createFile(`${name}.ready`, { overwrite: true });
       await marker.write("ready");
     });
     this.writing = operation.catch(() => {
@@ -5540,7 +5597,7 @@ var ClientSession = class {
       });
     });
   }
-  close() {
+  async close() {
     this.closed = true;
     clearTimeout(this.timer);
     for (const pending of this.pending.values()) {
@@ -5549,7 +5606,7 @@ var ClientSession = class {
     }
     this.pending.clear();
     if (this.directory)
-      void this.directory.createFile("stop", { overwrite: true }).then((file) => file.write("stop")).catch(() => {
+      await this.directory.createFile("stop", { overwrite: true }).then((file) => file.write("stop")).catch(() => {
       });
   }
 };
@@ -5561,32 +5618,38 @@ var SdpppClientRuntimes = class {
     this.notice = notice;
     __publicField(this, "sessions", /* @__PURE__ */ new Map());
   }
-  async open(target) {
+  async open(target, scope, restart = false) {
     const url = normalizeComfyUrl(target);
     const plugin = await this.storage.localFileSystem.getPluginFolder();
     if (!/^[a-z]:\\/i.test(plugin.nativePath)) return false;
-    let entry = this.sessions.get(url);
+    const key = `${url}/${scope}`;
+    let entry = this.sessions.get(key);
+    if (entry && restart) {
+      entry.session.close();
+      this.sessions.delete(key);
+      entry = void 0;
+    }
     if (!entry) {
       const session = new ClientSession(
         url,
         this.invoke,
-        (message) => this.notice(url, message)
+        (message) => this.notice(url, scope, message)
       );
       const started = session.start(this.storage, this.shell, plugin).catch((error) => {
         session.close();
-        if (this.sessions.get(url)?.session === session)
-          this.sessions.delete(url);
+        if (this.sessions.get(key)?.session === session)
+          this.sessions.delete(key);
         throw error;
       });
       entry = { session, started };
-      this.sessions.set(url, entry);
+      this.sessions.set(key, entry);
     }
     await entry.started;
     return true;
   }
-  async call(target, action, payload, timeout) {
-    const url = normalizeComfyUrl(target);
-    const entry = this.sessions.get(url);
+  async call(target, scope, action, payload, timeout) {
+    const key = `${normalizeComfyUrl(target)}/${scope}`;
+    const entry = this.sessions.get(key);
     if (!entry) throw new AppError("SDPPP_RUNTIME", "\u8BF7\u5148\u6253\u5F00\u5DE5\u4F5C\u6D41\u73AF\u5883\u3002");
     await entry.started;
     try {
@@ -5594,14 +5657,15 @@ var SdpppClientRuntimes = class {
     } catch (error) {
       if (action !== "hello" && error instanceof AppError && error.code === "SDPPP_RUNTIME_TIMEOUT") {
         entry.session.close();
-        if (this.sessions.get(url) === entry) this.sessions.delete(url);
+        if (this.sessions.get(key) === entry) this.sessions.delete(key);
       }
       throw error;
     }
   }
-  close() {
-    for (const { session } of this.sessions.values()) session.close();
+  async close() {
+    const closing = Array.from(this.sessions.values(), ({ session }) => session.close());
     this.sessions.clear();
+    await Promise.all(closing);
   }
 };
 
@@ -8931,7 +8995,7 @@ async function readSkillFiles(files) {
 
 // ../src/release.json
 var release_default = {
-  version: "1.0.15",
+  version: "1.0.18",
   repository: "Fu256-fx/Comfdex"
 };
 
@@ -9410,8 +9474,9 @@ var sdpppRuntimes = new SdpppClientRuntimes(
   shell2,
   (op, payload) => dispatch(op, payload, () => {
   }),
-  (url, message) => view?.postMessage({ channel: "comfdex:sdppp:host", url, message }, "*")
+  (url, scope, message) => view?.postMessage({ channel: "comfdex:sdppp:host", url, scope, message }, "*")
 );
+var closeSdpppRuntimes = () => sdpppRuntimes.close();
 var sdppp = new SdpppPhotoshop(
   photoshop,
   async () => ({
@@ -10228,12 +10293,17 @@ async function dispatch(op, payload, progress, signal) {
     case "comfy.workflows":
       return new ComfyClient(payload?.url, sessionId).listWorkflows();
     case "comfy.runtime.open":
-      return !platform.inspect && sdpppRuntimes.open(payload?.url);
+      return sdpppRuntimes.open(
+        payload?.url,
+        payload?.scope === "basic" ? "basic" : "workflow",
+        payload?.restart === true
+      );
     case "comfy.runtime.call":
       if (!["hello", "connect", "load", "snapshot", "set", "prepare", "result", "committed", "rejected"].includes(payload?.action))
         throw new AppError("SDPPP_RUNTIME", "\u65E0\u6548\u7684 SDPPP \u5DE5\u4F5C\u6D41\u64CD\u4F5C\u3002");
       return sdpppRuntimes.call(
         payload.url,
+        payload.scope === "basic" ? "basic" : "workflow",
         payload.action,
         payload.data,
         Math.max(1e3, Math.min(6e4, Number(payload.timeout) || 12e3))
@@ -10422,7 +10492,7 @@ entrypoints2?.setup({
         window.removeEventListener("message", onMessage);
         for (const request of chatRequests.values()) request.abort();
         chatRequests.clear();
-        sdpppRuntimes.close();
+        closeSdpppRuntimes();
         if (relightModal) {
           try {
             relightModal.dialog?.close();

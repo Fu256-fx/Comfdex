@@ -1,7 +1,7 @@
 import { build } from "esbuild";
 import { spawn, execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { access, copyFile, cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -13,6 +13,7 @@ const staging = path.join(output, "app");
 const webview = path.join(staging, "webview");
 const nativeFolder = path.join(staging, "native");
 const updaterFolder = path.join(staging, "updater");
+const runtimeFolder = path.join(staging, "runtime");
 const dependencies = path.join(here, "node_modules");
 const plugin = path.join(root, "Comfdex");
 const { version } = JSON.parse(await readFile(path.join(root, "src/release.json"), "utf8"));
@@ -89,6 +90,7 @@ if (mode === "start") {
     copyFile(path.join(nativeSource, "photoshop.jsx"), path.join(nativeFolder, "photoshop.jsx")),
     copyFile(path.join(plugin, "updater", "ComfdexUpdater.exe"), path.join(updaterFolder, "ComfdexUpdater.exe")),
     copyFile(path.join(plugin, "updater", "ComfdexUpdater.exe.config"), path.join(updaterFolder, "ComfdexUpdater.exe.config")),
+    cp(path.join(plugin, "runtime"), runtimeFolder, { recursive: true }),
     copyFile(path.join(root, "desktop", "index.html"), path.join(webview, "index.html")),
     copyFile(path.join(plugin, "icons", "comfdex-48.png"), path.join(webview, "icon.png")),
     copyFile(path.join(root, "LICENSE"), path.join(staging, "LICENSE")),
@@ -127,10 +129,11 @@ if (mode === "start") {
         electronVersion: development.devDependencies.electron,
         electronDist: path.dirname(await electronExecutable()),
         directories: { app: staging, output },
-        files: ["**/*", "!native/**", "!updater/**", "!comfdex-desktop.json"],
+        files: ["**/*", "!native/**", "!updater/**", "!runtime/**", "!comfdex-desktop.json"],
         extraResources: [
           { from: nativeFolder, to: "native" },
           { from: updaterFolder, to: "updater" },
+          { from: runtimeFolder, to: "runtime" },
           { from: path.join(staging, "comfdex-desktop.json"), to: "comfdex-desktop.json" },
         ],
         npmRebuild: false,

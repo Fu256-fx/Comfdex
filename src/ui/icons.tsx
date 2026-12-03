@@ -15,6 +15,7 @@ const paths: Record<string, React.ReactNode> = {
   send: <path d="M12 19V5m-6 6 6-6 6 6" />,
   chevron: <path d="m6 9 6 6 6-6" />,
   next: <path d="m9 6 6 6-6 6" />,
+  more: <path d="M4 12h.01M12 12h.01M20 12h.01" strokeWidth={3} />,
   palette: (
     <>
       <circle cx="12" cy="12" r="9" />
@@ -138,6 +139,16 @@ const paths: Record<string, React.ReactNode> = {
     </>
   ),
   plus: <path d="M12 4v16M4 12h16" />,
+  image: <><rect x="3" y="3" width="18" height="18" rx="3" /><circle cx="8.5" cy="8.5" r="1.5" /><path d="m3 18 5-5 3 3 4-5 6 7" /></>,
+  camera: <><path d="M3 7h4l2-3h6l2 3h4v13H3Z" /><circle cx="12" cy="13" r="4" /></>,
+  droplet: <path d="M12 3c3.6 4.3 6 7 6 11a6 6 0 0 1-12 0c0-4 2.4-6.7 6-11Zm-3 11a3 3 0 0 0 3 3" />,
+  sliders: <path d="M4 6h5m4 0h7M4 12h10m4 0h2M4 18h3m4 0h9M9 3v6m5 0v6M7 15v6" />,
+  brush: <path d="M9 16c-3-1-5 1-5 3a3 3 0 0 1-1 2c4 1 8 0 7-4m-1-1L19 4a1.5 1.5 0 0 1 2 2L11 18Z" />,
+  wand: <path d="m4 20 13-13 3 3L7 23Zm9-9 3 3M6 3v6M3 6h6m10-4v4m-2-2h4m0 12v4m-2-2h4" />,
+  landscape: <><path d="m2 19 7-11 4 6 3-4 6 9Z" /><circle cx="17" cy="5" r="2" /></>,
+  moon: <path d="M20 15a8.5 8.5 0 0 1-11-11A8.5 8.5 0 1 0 20 15Z" />,
+  film: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M7 4v16M17 4v16M3 9h4m-4 6h4m10-6h4m-4 6h4" /></>,
+  grid: <path d="M4 4h6v6H4Zm10 0h6v6h-6ZM4 14h6v6H4Zm10 0h6v6h-6Z" />,
   crop: (
     <>
       <path d="M6 3v15h15M3 6h15v15" />

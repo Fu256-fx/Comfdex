@@ -2,6 +2,7 @@ import { normalizeComfyUrl } from "../core/config";
 import { AppError, readableError } from "../core/errors";
 import { createUuid } from "../core/id";
 import { SDPPP_RUNTIME_CHANNEL } from "../core/sdppp-runtime";
+import type { SdpppScope } from "../core/sdppp-runtime";
 
 const helper = "ComfdexSdpppRuntime.exe";
 const assets = [
@@ -69,7 +70,7 @@ class ClientSession {
     if (failure)
       throw new AppError(
         "SDPPP_RUNTIME_LAUNCH",
-        "Comfdex 工作流环境未启动，请允许 Photoshop 打开配套程序。",
+        "Comfdex 工作流环境未启动，无法打开配套程序。",
       );
 
     const deadline = Date.now() + 35000;
@@ -118,7 +119,7 @@ class ClientSession {
           ...message,
         }),
       );
-      const marker = await this.messages.createFile(`${name}.ready`);
+      const marker = await this.messages.createFile(`${name}.ready`, { overwrite: true });
       await marker.write("ready");
     });
     this.writing = operation.catch(() => {});
@@ -214,7 +215,7 @@ class ClientSession {
     });
   }
 
-  close() {
+  async close() {
     this.closed = true;
     clearTimeout(this.timer);
     for (const pending of this.pending.values()) {
@@ -223,7 +224,7 @@ class ClientSession {
     }
     this.pending.clear();
     if (this.directory)
-      void this.directory
+      await this.directory
         .createFile("stop", { overwrite: true })
         .then((file: any) => file.write("stop"))
         .catch(() => {});
@@ -240,28 +241,34 @@ export class SdpppClientRuntimes {
     private readonly storage: any,
     private readonly shell: any,
     private readonly invoke: NativeCall,
-    private readonly notice: (url: string, message: string) => void,
+    private readonly notice: (url: string, scope: SdpppScope, message: string) => void,
   ) {}
 
-  async open(target: string): Promise<boolean> {
+  async open(target: string, scope: SdpppScope, restart = false): Promise<boolean> {
     const url = normalizeComfyUrl(target);
     const plugin = await this.storage.localFileSystem.getPluginFolder();
     if (!/^[a-z]:\\/i.test(plugin.nativePath)) return false;
-    let entry = this.sessions.get(url);
+    const key = `${url}/${scope}`;
+    let entry = this.sessions.get(key);
+    if (entry && restart) {
+      entry.session.close();
+      this.sessions.delete(key);
+      entry = undefined;
+    }
     if (!entry) {
       const session = new ClientSession(url, this.invoke, (message) =>
-        this.notice(url, message),
+        this.notice(url, scope, message),
       );
       const started = session
         .start(this.storage, this.shell, plugin)
         .catch((error) => {
           session.close();
-          if (this.sessions.get(url)?.session === session)
-            this.sessions.delete(url);
+          if (this.sessions.get(key)?.session === session)
+            this.sessions.delete(key);
           throw error;
         });
       entry = { session, started };
-      this.sessions.set(url, entry);
+      this.sessions.set(key, entry);
     }
     await entry.started;
     return true;
@@ -269,12 +276,13 @@ export class SdpppClientRuntimes {
 
   async call(
     target: string,
+    scope: SdpppScope,
     action: string,
     payload: unknown,
     timeout: number,
   ) {
-    const url = normalizeComfyUrl(target);
-    const entry = this.sessions.get(url);
+    const key = `${normalizeComfyUrl(target)}/${scope}`;
+    const entry = this.sessions.get(key);
     if (!entry) throw new AppError("SDPPP_RUNTIME", "请先打开工作流环境。");
     await entry.started;
     try {
@@ -286,14 +294,15 @@ export class SdpppClientRuntimes {
         error.code === "SDPPP_RUNTIME_TIMEOUT"
       ) {
         entry.session.close();
-        if (this.sessions.get(url) === entry) this.sessions.delete(url);
+        if (this.sessions.get(key) === entry) this.sessions.delete(key);
       }
       throw error;
     }
   }
 
-  close() {
-    for (const { session } of this.sessions.values()) session.close();
+  async close() {
+    const closing = Array.from(this.sessions.values(), ({ session }) => session.close());
     this.sessions.clear();
+    await Promise.all(closing);
   }
 }

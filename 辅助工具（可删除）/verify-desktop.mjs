@@ -12,11 +12,14 @@ const nextVersion = `${parts[0]}.${parts[1]}.${parts[2] + 1}`;
 const stage = await mkdtemp(path.join(os.tmpdir(), "comfdex-desktop-ui-"));
 const local = path.join(stage, "reference.png");
 const saved = path.join(stage, "output.png");
+const workflowFile = path.join(stage, "test-workflow.json");
+const workflowText = JSON.stringify({ "1": { class_type: "LoadImage", inputs: { image: "" } } });
 const bytes = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0YUAAAAASUVORK5CYII=",
   "base64",
 );
 await writeFile(local, bytes);
+await writeFile(workflowFile, workflowText);
 const launch = () =>
   _electron.launch({
     executablePath: path.join(output, "win-unpacked", "Comfdex Desktop.exe"),
@@ -85,6 +88,55 @@ try {
   await app.evaluate(({ BrowserWindow }) => {
     BrowserWindow.getAllWindows()[0].setContentSize(1000, 800);
   });
+
+  await app.evaluate(({ dialog }, file) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] });
+  }, workflowFile);
+  await page.getByRole("button", { name: "添加功能", exact: true }).click();
+  const editor = page.getByRole("form", { name: "添加功能" });
+  await editor.getByRole("button", { name: "导入本地 JSON" }).click();
+  await editor.getByText("test-workflow.json", { exact: true }).waitFor();
+  await editor.getByRole("textbox", { name: "功能标题" }).fill("测试功能");
+  await editor.getByRole("button", { name: "添加到基础编辑" }).click();
+  const moreActions = page.getByRole("button", { name: "测试功能的更多操作", exact: true });
+  const actions = page.getByRole("group", { name: "测试功能的功能操作" });
+  const confirmation = page.getByRole("dialog", { name: "删除自定义功能" });
+  await moreActions.waitFor();
+  async function assertBasicToolAlignment() {
+    const positions = await page.evaluate(() => {
+      const builtIn = document.querySelector('[data-tool-id="outfit"]');
+      const custom = document.querySelector('[data-tool-id^="custom-"]');
+      const right = (element) => element.getBoundingClientRect().right;
+      return {
+        widthDifference: right(builtIn) - right(custom),
+        statusDifference: right(builtIn.querySelector(".pending-badge")) - right(custom.querySelector(".pending-badge")),
+        controlDifference: right(builtIn.querySelector(":scope > svg")) - right(custom.parentElement.querySelector(".basic-tool-more svg")),
+        heightDifference: builtIn.offsetHeight - custom.offsetHeight,
+      };
+    });
+    for (const difference of Object.values(positions)) assert.ok(Math.abs(difference) <= 1, JSON.stringify(positions));
+  }
+  await assertBasicToolAlignment();
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(480, 720));
+  await page.waitForFunction(() => window.innerWidth <= 500);
+  await assertBasicToolAlignment();
+  await moreActions.click();
+  await actions.getByRole("button", { name: "删除功能", exact: true }).click();
+  await confirmation.getByRole("button", { name: "取消", exact: true }).click();
+  await moreActions.click();
+  await actions.getByRole("button", { name: "编辑功能", exact: true }).click();
+  await page.getByRole("form", { name: "编辑功能" }).waitFor();
+  await page.getByRole("button", { name: "删除功能", exact: true }).click();
+  await confirmation.getByRole("button", { name: "取消", exact: true }).click();
+  await page.getByRole("button", { name: "返回基础编辑" }).click();
+  await moreActions.click();
+  await actions.getByRole("button", { name: "删除功能", exact: true }).click();
+  await confirmation.getByRole("button", { name: "确认删除", exact: true }).click();
+  await moreActions.waitFor({ state: "detached" });
+  await page.locator(".tool-card").filter({ hasText: "智能抠图" }).waitFor();
+  assert.equal(await readFile(workflowFile, "utf8"), workflowText);
+  console.log("Custom Basic Editing cards align with built-in cards at both widths, with working edit and delete menu actions.");
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1000, 800));
 
   await app.evaluate(({ dialog }, { local, saved, image, repo, nextVer }) => {
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [local] });
@@ -179,6 +231,8 @@ try {
   app = undefined;
   app = await launch();
   const reopened = await app.firstWindow();
+  await reopened.getByRole("button", { name: "添加功能", exact: true }).waitFor();
+  assert.equal(await reopened.locator(".tool-card").filter({ hasText: "测试功能" }).count(), 0);
   const pin = reopened.getByRole("button", { name: "始终置顶", pressed: true });
   await pin.waitFor();
   assert.equal(await app.evaluate(windowPinned), true);

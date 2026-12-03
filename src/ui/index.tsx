@@ -6,6 +6,7 @@ import { ConnectionSettings } from "./connection-settings";
 import type { ServiceMutation, SettingsTab } from "./connection-settings";
 import { CloudPanel } from "./cloud-panel";
 import { BasicToolDetail } from "./basic-tool";
+import { BasicToolActions, BasicToolEditor, DeleteBasicToolDialog } from "./basic-tool-editor";
 import { RelightFullscreenApp } from "./relight-studio";
 import { NaturalColorControl } from "./natural-color-control";
 import { createUuid } from "../core/id";
@@ -30,6 +31,8 @@ import type {
   WorkflowDescriptor,
   ServerWorkflow,
   BasicJob,
+  BasicWorkflowSource,
+  CustomBasicTool,
 } from "../types";
 import { defaultState, normalizeComfyUrl } from "../core/config";
 import type { StateUpdate } from "../core/config";
@@ -76,10 +79,13 @@ const statusLabels: Record<ConnectionStatus, string> = {
 function App() {
   const [section, setSection] = useState<SectionId>("basic");
   const [tool, setTool] = useState<Tool | null>(null);
+  const [toolEditor, setToolEditor] = useState(false);
+  const [toolToDelete, setToolToDelete] = useState<Pick<CustomBasicTool, "id" | "name">>();
   const [navMotion, setNavMotion] = useState<
     "right" | "left" | "detail" | "back"
   >("right");
   const [state, setState] = useState<StoredState>(defaultState);
+  const customTool = state.basicTools.find((item) => item.id === tool?.id);
   const [loaded, setLoaded] = useState(false);
   const [colorSaving, setColorSaving] = useState(false);
   const colorWriteActive = useRef(false);
@@ -271,6 +277,14 @@ function App() {
       if (patch) acceptState(await stateStore.patch(patch));
     });
   }
+  async function saveBasicTool(item: CustomBasicTool) {
+    await save((latest) => ({
+      basicTools: latest.basicTools.some((entry) => entry.id === item.id)
+        ? latest.basicTools.map((entry) => entry.id === item.id ? item : entry)
+        : [...latest.basicTools, item],
+    }));
+    setToolEditor(false);
+  }
   const editService: ServiceMutation = (op, payload, timeout) =>
     queueWrite(async () => {
       const result = await requestHost<Awaited<ReturnType<ServiceMutation>>>(
@@ -320,6 +334,7 @@ function App() {
     );
     setSection(next);
     setTool(nextTool);
+    setToolEditor(false);
   }
   useLayoutEffect(() => {
     const container = scroll.current;
@@ -417,6 +432,32 @@ function App() {
       }}
     />
   );
+  function renderWorkflowPanel(active: boolean, boundWorkflow?: BasicWorkflowSource) {
+    return <WorkflowPanel
+      active={active}
+      boundWorkflow={boundWorkflow}
+      job={job}
+      onJob={setJob}
+      prompt={workflowPrompt}
+      setPrompt={setWorkflowPrompt}
+      presets={state.presets}
+      catalog={catalog}
+      host={host}
+      serverWorkflows={serverWorkflows}
+      serverUrl={workflowSourceUrl}
+      scanBusy={workflowScanBusy}
+      scanError={workflowScanError}
+      refreshWorkflows={() => refreshWorkflows(workflowSourceUrl || state.config.comfyUrl)}
+      onSave={(preset) => save((latest) => ({
+        presets: [preset, ...latest.presets.filter((p) => p.id !== preset.id)].slice(0, 100),
+      }))}
+      onDelete={(id) => save((latest) => ({
+        presets: latest.presets.filter((p) => p.id !== id),
+      }))}
+      openComfy={openComfy}
+      notify={setNotice}
+    />;
+  }
   return (
     <div className="app-shell">
       <header className="app-header">
@@ -535,7 +576,37 @@ function App() {
               hidden={current.id !== section}
               className={`page-content ${current.id === "prompt" ? "prompt-page" : ""} ${current.id === section ? `page-enter page-enter-${navMotion}` : ""}`}
             >
-              {current.id === "basic" && tool ? (
+              {current.id === "basic" && customTool ? (
+                <>
+                  <button className="back-button" onClick={() => navigate("basic")}>
+                    <Icon name="back" size={16} />返回基础编辑
+                  </button>
+                  <div className="detail-heading">
+                    <div className="tool-icon large"><Icon name={customTool.icon} size={22} /></div>
+                    <h1>{customTool.name}</h1>
+                  </div>
+                  {customTool.note && <p className="detail-description">{customTool.note}</p>}
+                  <div className="bound-workflow-readout">
+                    <Icon name="folder" size={16} />
+                    <span>{customTool.source.name.replace(/\.json$/i, "")}</span>
+                    <button className="text-button" aria-expanded={toolEditor}
+                      onClick={() => setToolEditor((open) => !open)}>编辑功能</button>
+                    <button className="text-button remove-basic-tool"
+                      onClick={() => setToolToDelete(customTool)}>
+                      <Icon name="trash" size={14} />删除功能
+                    </button>
+                  </div>
+                  {toolEditor && <BasicToolEditor
+                    tool={customTool}
+                    serverUrl={workflowSourceUrl}
+                    serverWorkflows={serverWorkflows}
+                    onSave={saveBasicTool}
+                    onCancel={() => setToolEditor(false)}
+                  />}
+                  {returnOptions}
+                  {renderWorkflowPanel(section === "basic", customTool.source)}
+                </>
+              ) : current.id === "basic" && tool ? (
                 <BasicToolDetail
                   binding={state.basicWorkflows[tool.id]}
                   onBind={async (binding) => {
@@ -570,20 +641,39 @@ function App() {
                   <div className="section-heading">
                     <h1>{current.label}</h1>
                     {current.id === "basic" && (
-                      <button className="secondary-button open-comfy" onClick={openComfy}>
-                        打开 ComfyUI
-                        <Icon name="arrow" size={13} />
-                      </button>
+                      <div className="basic-actions">
+                        <button className="secondary-button add-basic-tool" aria-expanded={toolEditor}
+                          disabled={!loaded || !!storageError} onClick={() => setToolEditor((open) => !open)}>
+                          <Icon name="plus" size={14} />添加功能
+                        </button>
+                        <button className="secondary-button open-comfy" onClick={openComfy}>
+                          打开 ComfyUI
+                          <Icon name="arrow" size={13} />
+                        </button>
+                      </div>
                     )}
                   </div>
                   {current.id === "basic" && (
                     <>
                       {returnOptions}
+                      {toolEditor && <BasicToolEditor
+                        serverUrl={workflowSourceUrl}
+                        serverWorkflows={serverWorkflows}
+                        onSave={saveBasicTool}
+                        onCancel={() => setToolEditor(false)}
+                      />}
                       <ul className="tool-grid">
-                        {tools
-                          .filter((t) => t.section === current.id)
+                        {[
+                          ...tools.filter((item) => item.section === current.id),
+                          ...state.basicTools.map((item): Tool => ({
+                            id: item.id, section: "basic", name: item.name,
+                            note: item.note, description: item.note, icon: item.icon,
+                          })),
+                        ]
                           .map((item, index) => {
+                            const custom = item.id.startsWith("custom-");
                             const matched =
+                              custom ||
                               !!state.basicWorkflows[item.id] ||
                               !!resolveToolWorkflow(item, serverWorkflows);
                             return (
@@ -607,8 +697,18 @@ function App() {
                                     {matched && <Icon name="check" size={12} />}
                                     {matched ? "已匹配" : "待匹配"}
                                   </span>
-                                  <Icon name="next" size={14} />
+                                  {custom ? <span className="tool-card-tail" aria-hidden="true" /> : <Icon name="next" size={14} />}
                                 </button>
+                                {custom && (
+                                  <BasicToolActions
+                                    name={item.name}
+                                    onEdit={() => {
+                                      navigate(current.id, item);
+                                      setToolEditor(true);
+                                    }}
+                                    onDelete={() => setToolToDelete(item)}
+                                  />
+                                )}
                               </li>
                             );
                           })}
@@ -669,42 +769,7 @@ function App() {
                   {current.id === "workflow" && (
                     <>
                       {returnOptions}
-                      <WorkflowPanel
-                        active={section === "workflow"}
-                        job={job}
-                        onJob={setJob}
-                        prompt={workflowPrompt}
-                        setPrompt={setWorkflowPrompt}
-                        presets={state.presets}
-                        catalog={catalog}
-                        host={host}
-                        serverWorkflows={serverWorkflows}
-                        serverUrl={workflowSourceUrl}
-                        scanBusy={workflowScanBusy}
-                        scanError={workflowScanError}
-                        refreshWorkflows={() =>
-                          refreshWorkflows(
-                            workflowSourceUrl || state.config.comfyUrl,
-                          )
-                        }
-                        onSave={async (preset) => {
-                          await save((latest) => ({
-                            presets: [
-                              preset,
-                              ...latest.presets.filter(
-                                (p) => p.id !== preset.id,
-                              ),
-                            ].slice(0, 100),
-                          }));
-                        }}
-                        onDelete={async (id) => {
-                          await save((latest) => ({
-                            presets: latest.presets.filter((p) => p.id !== id),
-                          }));
-                        }}
-                        openComfy={openComfy}
-                        notify={setNotice}
-                      />
+                      {renderWorkflowPanel(section === "workflow")}
                     </>
                   )}
                 </>
@@ -743,6 +808,21 @@ function App() {
         />
         <span className="comfdex-signature">Crafted by Wenzi.</span>
       </footer>
+      {toolToDelete && (
+        <DeleteBasicToolDialog
+          name={toolToDelete.name}
+          onCancel={() => setToolToDelete(undefined)}
+          onConfirm={async () => {
+            await save((latest) => ({
+              basicTools: latest.basicTools.filter((item) => item.id !== toolToDelete.id),
+            }));
+            setToolToDelete(undefined);
+            if (tool?.id === toolToDelete.id) navigate("basic");
+            requestAnimationFrame(() => scroll.current
+              ?.querySelector<HTMLButtonElement>(".add-basic-tool")?.focus({ preventScroll: true }));
+          }}
+        />
+      )}
       {settings && (
         <ConnectionSettings
           initialTab={settingsTab}
@@ -762,6 +842,7 @@ function App() {
 }
 function WorkflowPanel({
   active,
+  boundWorkflow,
   job,
   onJob,
   prompt,
@@ -780,6 +861,7 @@ function WorkflowPanel({
   notify,
 }: {
   active: boolean;
+  boundWorkflow?: BasicWorkflowSource;
   job: BasicJob | null;
   onJob: (job: BasicJob) => void;
   prompt: string;
@@ -941,6 +1023,16 @@ function WorkflowPanel({
     setPromptTarget("");
     setImportError("");
   }
+  useEffect(() => {
+    if (!boundWorkflow) return;
+    try {
+      openDocument(boundWorkflow.text, boundWorkflow.name.replace(/\.json$/i, ""));
+    } catch (error) {
+      setWorkflow(undefined);
+      setSdpppCanvas(undefined);
+      setImportError(readableError(error));
+    }
+  }, [boundWorkflow?.text, boundWorkflow?.name, catalog]);
   function changeControl(
     nodeId: string,
     field: string,
@@ -974,7 +1066,7 @@ function WorkflowPanel({
   }
   return (
     <>
-      <div className="workflow-actions">
+      {!boundWorkflow && <div className="workflow-actions">
         <button
           className="primary-button"
           onClick={() => fileInput.current?.click()}
@@ -1013,16 +1105,19 @@ function WorkflowPanel({
             }
           }}
         />
-      </div>
-      {!sdpppCanvas && !workflow && (
+      </div>}
+      {!boundWorkflow && !sdpppCanvas && !workflow && (
         <p className="field-note">支持画布 / API JSON（≤ 2 MB）</p>
+      )}
+      {boundWorkflow && !serverUrl && !importError && (
+        <p className="field-note">连接 ComfyUI 后可读取参数并运行工作流。</p>
       )}
       {importError && (
         <div className="error-banner inline" role="alert">
           {importError}
         </div>
       )}
-      <div className="form-panel server-workflows">
+      {!boundWorkflow && <div className="form-panel server-workflows">
         <div className="panel-heading">
           <h2>
             服务器工作流 <span className="count">{serverWorkflows.length}</span>
@@ -1079,8 +1174,8 @@ function WorkflowPanel({
             </button>
           ))}
         </div>
-      </div>
-      {prompt.trim() && (
+      </div>}
+      {!boundWorkflow && prompt.trim() && (
         <div className="form-panel">
           <div className="panel-heading">
             <h2>提示词草稿</h2>
@@ -1152,12 +1247,13 @@ function WorkflowPanel({
           visible={active}
           text={sdpppCanvas}
           serverUrl={serverUrl}
+          scope={boundWorkflow ? "basic" : "workflow"}
           name={name}
           presetId={presetId}
           host={host}
           job={job}
           onJob={onJob}
-          onSave={onSave}
+          onSave={boundWorkflow ? undefined : onSave}
           notify={notify}
         />
       )}
@@ -1354,7 +1450,7 @@ function WorkflowPanel({
           )}
           <div className="form-panel">
             <div className="panel-heading">
-              <h2>{declared ? "保存常用设置（可选）" : "工作流预设"}</h2>
+              <h2>{boundWorkflow ? "工作流检查" : declared ? "保存常用设置（可选）" : "工作流预设"}</h2>
               <span
                 className={`soft-badge ${validation.valid ? "" : "warning"}`}
               >
@@ -1367,13 +1463,13 @@ function WorkflowPanel({
                   : "已检查结构"}
               </span>
             </div>
-            <Field label="预设名称">
+            {!boundWorkflow && <Field label="预设名称">
               <input
                 maxLength={80}
                 value={name}
                 onChange={(event) => setName(event.target.value)}
               />
-            </Field>
+            </Field>}
             {descriptor.sdppp && !profile && (
               <p className="field-note">
                 SDPPP 声明已识别，参数按原工作流导入。
@@ -1555,7 +1651,7 @@ function WorkflowPanel({
               </div>
             </details>
           )}
-          <button
+          {!boundWorkflow && <button
             className="primary-button full"
             disabled={!name.trim() || saving}
             onClick={async () => {
@@ -1600,9 +1696,10 @@ function WorkflowPanel({
           >
             <Icon name="check" size={16} />
             {saving ? "保存中…" : "保存本地预设"}
-          </button>
+          </button>}
         </>
       )}
+      {!boundWorkflow && <>
       <div className="section-toolbar saved-heading">
         <span className="micro-label">
           我的预设{" "}
@@ -1690,6 +1787,7 @@ function WorkflowPanel({
           ))}
         </div>
       )}
+      </>}
     </>
   );
 }

@@ -30,6 +30,7 @@ export interface SdpppSnapshot {
   canvasText: string;
 }
 export const SDPPP_RUNTIME_CHANNEL = "comfdex:sdppp:v1";
+export type SdpppScope = "workflow" | "basic";
 
 export function hasComfdexDeclaration(value: any): boolean {
   const descriptor = value?.extra?.comfdex;
