@@ -238,7 +238,18 @@ export interface ValidationResult {
   missingNodes: string[];
   outputs: string[];
 }
+export type CliEngineId = "codex" | "agy" | "claude";
+export type CliEffort = "default" | "low" | "medium" | "high" | "xhigh" | "max";
+export interface CliBridgeConfig {
+  enabled: boolean;
+  engine: CliEngineId;
+  model?: string;
+  effort?: CliEffort;
+  commands?: Partial<Record<CliEngineId, string>>;
+  workingDirectory?: string;
+}
 export interface AppConfig {
+  cliBridge?: CliBridgeConfig;
   updateSource?: "auto" | "mirror" | "github";
   updateMirrorUrl?: string;
   schemaVersion: 1;

@@ -499,7 +499,7 @@ function selectWorkflowProfile(workflow, profile, options) {
   const copy = parseWorkflow(JSON.stringify(workflow));
   for (const [nodeId, node] of Object.entries(copy)) {
     const mask = node._meta?.comfdex_mask;
-    if (!mask || node.class_type !== "LoadImage") continue;
+    if (!mask || !["LoadImage", "ComfdexLoadImage16"].includes(node.class_type)) continue;
     let used = false;
     const maskId = `comfdex_mask_${nodeId}`;
     for (const target of Object.values(copy))
@@ -561,7 +561,7 @@ function selectWorkflowProfile(workflow, profile, options) {
       delete node.inputs[selected ? "on_false" : "on_true"];
   }
   const outputIds = Object.entries(copy).filter(
-    ([, node]) => ["SaveImage", "PreviewImage"].includes(node.class_type)
+    ([, node]) => ["SaveImage", "ComfdexSaveImage16", "PreviewImage"].includes(node.class_type)
   ).map(([id]) => id);
   if (!profile || !outputIds.length) return copy;
   const needed = /* @__PURE__ */ new Set();
@@ -4392,14 +4392,14 @@ function installSdpppRuntime(app2, transport = frameTransport()) {
       nodes,
       errors,
       imageNodes: all.filter(
-        (n) => n.mode === 0 && ["LoadImage", "LoadImageMask"].includes(n.type) && !title(n).startsWith(".")
+        (n) => n.mode === 0 && ["LoadImage", "ComfdexLoadImage16", "LoadImageMask"].includes(n.type) && !title(n).startsWith(".")
       ).map((n) => ({
         id: String(n.id),
         title: title(n),
         mask: n.type === "LoadImageMask"
       })),
       outputs: all.filter(
-        (n) => n.mode === 0 && ["SaveImage", "PreviewImage"].includes(n.type)
+        (n) => n.mode === 0 && ["SaveImage", "ComfdexSaveImage16", "PreviewImage"].includes(n.type)
       ).map((n) => ({ id: String(n.id), title: title(n), type: n.type })),
       canvasText: JSON.stringify(app2.graph.serialize())
     };

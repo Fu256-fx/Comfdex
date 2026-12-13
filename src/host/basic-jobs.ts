@@ -81,9 +81,16 @@ export class BasicJobs {
       )
     );
   }
-  clearCompleted(keep = 0) {
+  clearFailed() {
+    for (const [id, entry] of this.entries) {
+      if (entry.job.status !== "failed" || entry.capturing) continue;
+      this.entries.delete(id);
+      if (entry === this.latest) this.latest = undefined;
+    }
+  }
+  private trimHistory(keep: number) {
     const done = [...this.entries.values()].filter(
-      (entry) => !entry.capturing && finished(entry.job),
+      (entry) => !entry.capturing && finished(entry.job) && entry.job.status !== "failed",
     );
     for (const entry of done.slice(0, Math.max(0, done.length - keep))) {
       this.entries.delete(entry.job.id);
@@ -123,7 +130,7 @@ export class BasicJobs {
     this.drain();
     void entry.ready.then(() => {
       if (finished(entry.job)) this.removePending(entry);
-      this.clearCompleted(20);
+      this.trimHistory(20);
     });
     return entry;
   }
@@ -152,7 +159,7 @@ export class BasicJobs {
     if (entry !== this.active) return;
     this.active = undefined;
     this.latest = entry;
-    this.clearCompleted(20);
+    this.trimHistory(20);
     this.drain();
   }
   interrupt(id: string) {
@@ -167,7 +174,7 @@ export class BasicJobs {
     ) {
       entry.cancelPending();
       this.removePending(entry);
-      this.clearCompleted(20);
+      this.trimHistory(20);
       return entry.get();
     }
     const result = await entry.interrupt(id);
@@ -292,7 +299,7 @@ export class LocalJob {
       values: request.values.map((value) => ({ ...value })),
       workflowInputNodes: request.workflowInputNodes?.slice(),
     };
-    const preparedWorkflow = ["workflow", "relight"].includes(request.toolId);
+    const preparedWorkflow = ["workflow", "relight", "glow"].includes(request.toolId);
     if (request.workflowText !== undefined && !preparedWorkflow)
       parseWorkflowJson(request.workflowText);
     this.losslessWorkflow =
@@ -323,7 +330,7 @@ export class LocalJob {
       });
   }
   private async snapshot(request: BasicJobRequest) {
-    if (["workflow", "relight"].includes(request.toolId)) {
+    if (["workflow", "relight", "glow"].includes(request.toolId)) {
       await this.prepareCustom(request);
     } else {
       const captured = await readInput(this.photoshop, this.sessionId, {
@@ -524,15 +531,20 @@ export class LocalJob {
             ([, node]) => node.class_type === "LMSelectionOutpaintPrepare",
           )
         : undefined;
-    if (!Object.values(active).some((node) => node.class_type === "SaveImage"))
+    if (
+      !Object.values(active).some((node) =>
+        ["SaveImage", "ComfdexSaveImage16"].includes(node.class_type),
+      )
+    )
       throw new AppError(
         "OUTPUT_FORMAT",
         "基础编辑需要 SaveImage 输出节点，请调整工作流后重新读取。",
       );
     const primary = controls.find(
       (control) =>
-        active[control.nodeId]?.class_type === "LoadImage" &&
-        control.field === "image",
+        ["LoadImage", "ComfdexLoadImage16"].includes(
+          active[control.nodeId]?.class_type,
+        ) && control.field === "image",
     );
     if (!primary)
       throw new AppError(
@@ -662,7 +674,8 @@ export class LocalJob {
           "选区输出节点未加载，请重启本地 ComfyUI 服务。",
         );
       for (const [id, node] of Object.entries(graph)) {
-        if (node.class_type !== "SaveImage") continue;
+        if (!["SaveImage", "ComfdexSaveImage16"].includes(node.class_type))
+          continue;
         let output = node.inputs.images;
         if (selectionOutpaint) {
           if (
@@ -739,7 +752,7 @@ export class LocalJob {
       this.croppedOutput = true;
     }
     for (const node of Object.values(graph))
-      if (node.class_type === "SaveImage")
+      if (["SaveImage", "ComfdexSaveImage16"].includes(node.class_type))
         node.inputs.filename_prefix = `Comfdex/${tool.id}`;
     await this.submit(graph, catalog, client, tool.name);
   }
@@ -761,7 +774,9 @@ export class LocalJob {
       !Array.isArray(inputNodes) ||
       inputNodes.length > 16 ||
       inputNodes.some(
-        (id) => typeof id !== "string" || graph[id]?.class_type !== "LoadImage",
+        (id) =>
+          typeof id !== "string" ||
+          !["LoadImage", "ComfdexLoadImage16"].includes(graph[id]?.class_type),
       )
     )
       throw new AppError(
@@ -773,6 +788,7 @@ export class LocalJob {
         !request.workflowOutputNode ||
         ![
           "SaveImage",
+          "ComfdexSaveImage16",
           ...(this.losslessWorkflow ? ["PreviewImage"] : []),
         ].includes(graph[request.workflowOutputNode]?.class_type)
       )
@@ -781,7 +797,9 @@ export class LocalJob {
     this.outputNode = request.workflowOutputNode;
     if (
       request.workflowPrimaryInputNode &&
-      graph[request.workflowPrimaryInputNode]?.class_type !== "LoadImage"
+      !["LoadImage", "ComfdexLoadImage16"].includes(
+        graph[request.workflowPrimaryInputNode]?.class_type,
+      )
     )
       throw new AppError(
         "TASK_IMAGE",
@@ -789,7 +807,9 @@ export class LocalJob {
       );
     const primary =
       request.workflowPrimaryInputNode ??
-      Object.keys(graph).find((id) => graph[id].class_type === "LoadImage");
+      Object.keys(graph).find((id) =>
+        ["LoadImage", "ComfdexLoadImage16"].includes(graph[id].class_type),
+      );
     this.action = () => this.runCustom(request, graph, inputNodes, primary);
     if (this.losslessWorkflow && !this.outputNode) return;
     this.wholeDocumentOutput = request.workflowOutputRange === "document";
@@ -880,7 +900,10 @@ export class LocalJob {
     await this.checkpoint();
     if (this.losslessWorkflow && !this.outputNode)
       return this.submit(graph, catalog, client, "自定义工作流");
-    const label = request.toolId === "relight" ? this.job.label! : "自定义编辑";
+    const label =
+      request.toolId === "relight" || request.toolId === "glow"
+        ? this.job.label!
+        : "自定义编辑";
     this.state("uploading", "正在准备已读取的图片…");
     const captured = this.captured!;
     // Decide the server transfer depth after capture, without re-reading PS.
@@ -919,10 +942,13 @@ export class LocalJob {
         this.outputNode,
         catalog,
         this.wholeDocumentOutput || request.workflowPreserveAlpha === true,
-        this.wholeDocumentOutput || request.toolId === "relight",
+        this.wholeDocumentOutput ||
+          request.toolId === "relight" ||
+          request.toolId === "glow",
       );
     if (
-      (request.toolId === "relight" && request.preserve16Bit) ||
+      ((request.toolId === "relight" || request.toolId === "glow") &&
+        request.preserve16Bit) ||
       (this.wholeDocumentOutput && received16Bit)
     )
       graph = upgradeRelightGraphTo16Bit(

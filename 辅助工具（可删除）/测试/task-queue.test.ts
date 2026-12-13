@@ -1,12 +1,47 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { BasicJobs } from "../../src/host/basic-jobs";
 import { CloudJobs, type CloudRequest } from "../../src/host/cloud-jobs";
 import { ComfyClient } from "../../src/services/comfy-client";
 import { AppError } from "../../src/core/errors";
 import { encodePng } from "../../src/core/image-input";
 import { decodePng } from "../../src/core/image-result";
-import type { Bounds, DocumentRef, ApiWorkflow } from "../../src/types";
+import type { BasicJob, Bounds, DocumentRef, ApiWorkflow, TaskList, TaskStatus } from "../../src/types";
+
+test("queue summary ignores completed and cancelled history and prioritizes active, pending and failed messages", async () => {
+  // The UI bridge registers a window message listener when first loaded.
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { addEventListener() {} } });
+  try {
+    const { TaskProgress } = await import("../../src/ui/task-progress");
+    const local = (status: TaskStatus): BasicJob => ({
+      id: status, toolId: "workflow", engine: "local", status, message: "status-" + status,
+    });
+    const history: TaskList = {
+      local: [{ ...local("cancelled"), queuePosition: 1 }],
+      cloud: [{ ...local("completed"), engine: "cloud", hasImage: true }],
+    };
+    function render(...jobs: BasicJob[]) {
+      return renderToStaticMarkup(createElement(TaskProgress, {
+        tasks: { ...history, local: [...history.local, ...jobs] }, error: "", writing: [],
+        notify() {}, async refresh() {}, viewCloud() {}, async writeCloud() { throw Error(); },
+      }));
+    }
+    assert.doesNotMatch(render(), /queue-caption|排队|并行|status-/);
+    const failed = local("failed"), pending = local("write-pending");
+    assert.match(render(failed), /status-failed/);
+    assert.match(render(failed, pending), /status-write-pending/);
+    const summary = render(failed, pending, { ...local("queued"), queuePosition: 1 }, local("running"));
+    for (const text of ["本地 1", "排队 1", "1 失败", "1 待处理", "status-running"])
+      assert.ok(summary.includes(text), summary);
+    assert.doesNotMatch(summary, /status-completed|status-cancelled/);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "window", previous);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});
 
 function gate() {
   let release!: () => void;
@@ -166,8 +201,8 @@ test("local enqueue freezes pixels, document and selection before FIFO execution
       .list()
       .every((item) => item.status === "completed" && !item.queuePosition),
   );
-  f.jobs.clearCompleted();
-  assert.equal(f.jobs.get(), null);
+  f.jobs.clearFailed();
+  assert.equal(f.jobs.get()?.id, third.id);
 });
 
 test("pending cancellation skips backend and active interruption drains before advancing", async (t) => {
@@ -210,9 +245,9 @@ test("a held write survives later jobs and clearing history, retries without res
   f.first.release();
   await until(() => f.jobs.get()?.status === "completed");
   assert.deepEqual(f.writes, [2]);
-  f.jobs.clearCompleted();
+  f.jobs.clearFailed();
   assert.equal(f.jobs.hasActive(), true);
-  assert.equal(f.jobs.get()?.status, "write-pending");
+  assert.equal(f.jobs.list().find(job => job.id === first.id)?.status, "write-pending");
   changed = false;
   await f.jobs.retry(first.id);
   await until(() => !f.jobs.hasActive());
@@ -245,6 +280,7 @@ function cloudPool(ps: object, limit?: number) {
     baseUrl: "https://example.invalid",
     async startImage(input: CloudRequest) {
       const n = Number(input.prompt);
+      if (n === -1) throw new AppError("API_CONFIG", "测试失败");
       started.push(n);
       peak = Math.max(peak, ++current);
       await gates[n].wait;
@@ -294,6 +330,20 @@ function cloudPool(ps: object, limit?: number) {
   };
 }
 
+test("clearing cloud failures preserves queued, running and completed results", async (t) => {
+  const c = cloudPool(fixture(t).ps, 1);
+  const done = c.add(1);
+  c.gates[1].release();
+  c.add(-1);
+  const running = c.add(2), queued = c.add(3);
+  await until(() => c.pool.list()[1].status === "failed");
+  c.pool.clearFailed();
+  assert.deepEqual(c.pool.list().map(job => job.id), [done.id, running.id, queued.id]);
+  assert.equal(c.pool.preview(done.id).dataUrl, url(1));
+  c.gates.forEach(g => g.release());
+  await until(() => !c.pool.hasActive());
+});
+
 test("four parallel cloud slots run beside local FIFO, end drains only its own slot", async (t) => {
   const f = fixture(t);
   await f.add(1);
@@ -327,9 +377,10 @@ test("four parallel cloud slots run beside local FIFO, end drains only its own s
   assert.deepEqual(f.writes, []);
   f.first.release();
   await until(() => !f.jobs.hasActive());
-  c.pool.clearCompleted();
-  assert.deepEqual(c.pool.list(), []);
-  assert.equal(await c.pool.restoreLatest(), null);
+  c.pool.clearFailed();
+  assert.equal(c.pool.preview(all[2].id).dataUrl, url(3));
+  c.writeGate.release();
+  assert.equal((await c.pool.writeSelection(all[2].id, "paste", "session")).layerId, 3);
 });
 
 test("local and cloud writes share one Photoshop lane and per-image receipts", async (t) => {
@@ -350,7 +401,7 @@ test("local and cloud writes share one Photoshop lane and per-image receipts", a
   await until(() => f.jobs.get()?.status === "writing");
   await tick();
   assert.equal(c.pool.hasActive(), true);
-  c.pool.clearCompleted();
+  c.pool.clearFailed();
   assert.equal(c.pool.list().length, 2);
   assert.deepEqual(f.writes, []);
   assert.deepEqual(c.written, [1]);
@@ -403,6 +454,8 @@ test("invalid queued snapshot fails immediately, frees its place and leaves the 
   });
   assert.equal(broken.status, "failed");
   assert.equal(broken.queuePosition, undefined);
+  f.jobs.clearFailed();
+  assert.deepEqual(f.jobs.list().map(job => job.id), [active.id]);
   assert.equal((await f.add(3)).queuePosition, 1);
   assert.equal(f.jobs.get()?.id, active.id);
   f.first.release();

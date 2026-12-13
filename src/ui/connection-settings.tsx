@@ -1,8 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
-import type { ConnectionStatus, StoredState } from "../types";
+import type { CliBridgeConfig, CliEffort, CliEngineId, ConnectionStatus, StoredState } from "../types";
+import {
+  CLI_ENGINES, CLI_LABELS, CLI_EFFORTS, normalizeCliConfig, validateCliConfig,
+  type CliDetection,
+} from "../core/cli-config";
 import type { StateUpdate } from "../core/config";
 import type { ApiModel, ApiService } from "../services/api-center";
-import { isPhotoshopHost, requestHost } from "../services/bridge";
+import { isPhotoshopHost, requestHost, type HostOperation } from "../services/bridge";
 import { miniMaxRegion } from "../services/minimax";
 import {
   defaultDeepSeekService,
@@ -53,10 +57,11 @@ type SettingsProps = {
   serviceId?: string;
   initialTab?: SettingsTab;
 };
-export type SettingsTab = "services" | "comfy" | "preferences" | "updates";
+export type SettingsTab = "services" | "cli" | "comfy" | "preferences" | "updates";
 type Tab = SettingsTab;
 const tabs: { id: Tab; label: string }[] = [
   { id: "services", label: "模型服务" },
+  { id: "cli", label: "本地 CLI" },
   { id: "comfy", label: "ComfyUI" },
   { id: "preferences", label: "偏好" },
   { id: "updates", label: "更新" },
@@ -140,6 +145,15 @@ export function ConnectionSettings(props: SettingsProps) {
           />
         </section>
         <section
+          id="settings-cli"
+          role="tabpanel"
+          aria-labelledby="settings-cli-tab"
+          hidden={tab !== "cli"}
+          className={tab === "cli" ? `settings-enter-${tabDir}` : undefined}
+        >
+          <CliSettings state={props.state} save={props.save} />
+        </section>
+        <section
           id="settings-comfy"
           role="tabpanel"
           aria-labelledby="settings-comfy-tab"
@@ -175,6 +189,95 @@ export function ConnectionSettings(props: SettingsProps) {
       </div>
     </PanelDialog>
   );
+}
+
+function CliSettings({state, save}: Pick<SettingsProps, "state" | "save">) {
+  const saved = normalizeCliConfig(state.config.cliBridge);
+  const [draft, setDraft] = useState(saved);
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<{text:string; error?:boolean}>();
+  const [results, setResults] = useState<CliDetection>();
+  function edit(change: Partial<CliBridgeConfig>) {
+    setDraft(previous => ({...previous, ...change}));
+    setFeedback(undefined);
+    if (change.commands) setResults(undefined);
+  }
+  async function apply(action: "save" | "detect" | Partial<CliBridgeConfig>) {
+    setBusy(true);
+    setFeedback(undefined);
+    try {
+      if (typeof action === "object") {
+        await save({config:{cliBridge:{...saved, ...action}}});
+        edit(action);
+        setResults(undefined);
+        return;
+      }
+      const config = normalizeCliConfig(draft);
+      validateCliConfig(config);
+      await save({config:{cliBridge:config}});
+      setDraft(config);
+      if (action === "detect") {
+        setResults(await requestHost<CliDetection>("cli.detect" as HostOperation, undefined, 30000));
+      } else setFeedback({text:"设置已保存。"});
+    } catch (error) {
+      setFeedback({text:readableError(error), error:true});
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <div className="settings-pane">
+    <div className="settings-form-scroll">
+      <fieldset className="cli-settings" disabled={busy}>
+        <label className="checkbox-row">
+          <input type="checkbox" checked={saved.enabled}
+            onChange={event => void apply({enabled:event.target.checked})} />
+          启用本地 CLI（Codex / AGY / Claude）
+        </label>
+        <div className="cli-options">
+          <Field label="默认 CLI">
+            <select value={draft.engine} onChange={event => edit({engine:event.target.value as CliEngineId})}>
+              {CLI_ENGINES.map(id => <option key={id} value={id}>{CLI_LABELS[id]}</option>)}
+            </select>
+          </Field>
+          <Field label="思考强度">
+            <select value={draft.effort} onChange={event => edit({effort:event.target.value as CliEffort})}>
+              {Object.entries(CLI_EFFORTS).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </select>
+          </Field>
+        </div>
+        <Field label="模型名">
+          <input value={draft.model} placeholder="留空使用 CLI 默认模型"
+            onChange={event => edit({model:event.target.value})} />
+        </Field>
+        <details className="settings-advanced">
+          <summary>高级路径</summary>
+          {CLI_ENGINES.map(id => <Field key={id} label={CLI_LABELS[id] + " 路径"}>
+            <input value={draft.commands?.[id] ?? ""} placeholder="留空从 PATH 查找"
+              onChange={event => edit({commands:{...draft.commands, [id]:event.target.value}})} />
+          </Field>)}
+          <Field label="工作目录">
+            <input value={draft.workingDirectory} placeholder="留空使用临时目录"
+              onChange={event => edit({workingDirectory:event.target.value})} />
+          </Field>
+        </details>
+        {results && <div className="cli-results" role="status">
+          {results.map(({engine,path}) => <div key={engine}>
+            <strong>{CLI_LABELS[engine]}</strong><span>{path || "未找到"}</span>
+          </div>)}
+        </div>}
+      </fieldset>
+    </div>
+    <footer className="settings-actions">
+      {feedback && <p className={`settings-feedback ${feedback.error ? "error" : ""}`}
+        role={feedback.error ? "alert" : "status"}>{feedback.text}</p>}
+      <div>
+        <button className="secondary-button" disabled={busy || !saved.enabled || !isPhotoshopHost()}
+          title={saved.enabled ? "保存并检测 CLI" : "请先启用本地 CLI"}
+          onClick={() => void apply("detect")}>检测本机 CLI</button>
+        <button className="primary-button" disabled={busy} onClick={() => void apply("save")}>保存设置</button>
+      </div>
+    </footer>
+  </div>;
 }
 
 function ServiceSettings({
@@ -1322,7 +1425,7 @@ function Preferences({
             />
             暂停云端请求
           </label>
-          <p className="settings-caption">暂停后仅使用本地 ComfyUI</p>
+          <p className="settings-caption">暂停云端 API 和联网搜索，仍可使用本地 CLI。</p>
         </details>
         {feedback && (
           <p

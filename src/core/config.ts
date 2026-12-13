@@ -1,4 +1,5 @@
 import { AppError } from "./errors";
+import { normalizeCliConfig } from "./cli-config";
 import { normalizeMirrorUrl } from "./updates";
 import type { AppConfig, StoredState, ThemeId } from "../types";
 import { validateApiService } from "../services/api-center";
@@ -27,6 +28,7 @@ export function normalizeCompletionSoundVolume(value: unknown): number {
 }
 
 export const DEFAULT_CONFIG: AppConfig = {
+  cliBridge: normalizeCliConfig(),
   updateSource: "auto",
   schemaVersion: 1,
   comfyUrl: "http://localhost:8188",
@@ -44,6 +46,7 @@ export const defaultState = (): StoredState => ({
   schemaVersion: 1,
   config: {
     ...DEFAULT_CONFIG,
+    cliBridge: normalizeCliConfig(),
     naturalColorSettings: { ...DEFAULT_NATURAL_COLOR_SETTINGS },
   },
   presets: [],
@@ -139,6 +142,7 @@ export function restoreState(value: unknown): StoredState {
       ...(updateMirrorUrl ? { updateMirrorUrl } : {}),
       comfyUrl: normalizeComfyUrl(data.config.comfyUrl),
       localOnly: data.config.localOnly !== false,
+      cliBridge: normalizeCliConfig(data.config.cliBridge),
       grsDefaultAdded: true,
       grsImageCatalogVersion: 1,
       repairGrid: true,
@@ -226,7 +230,7 @@ export function restoreState(value: unknown): StoredState {
   }
   for (const [id, binding] of Object.entries(data.basicWorkflows ?? {})) {
     if (
-      !["cutout", "outpaint", "remove", "upscale", "image-edit", "relight", "outfit"].includes(id) ||
+      !["cutout", "outpaint", "remove", "upscale", "image-edit", "relight", "glow", "outfit"].includes(id) ||
       typeof binding?.name !== "string" ||
       typeof binding.text !== "string"
     )

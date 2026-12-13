@@ -8,6 +8,7 @@ const root = path.dirname(here);
 await import("./version.mjs");
 execFileSync(process.execPath, [path.join(here, "build-updater.mjs")], { stdio: "inherit" });
 await import("./build-sdppp-runtime.mjs");
+await import("./build-cli-bridge.mjs");
 const plugin = path.join(root, "Comfdex");
 await import("./make-icons.mjs");
 await mkdir(path.join(plugin, "licenses"), { recursive: true });

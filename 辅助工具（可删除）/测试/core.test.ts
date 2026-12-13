@@ -5,6 +5,7 @@ import "./document-pixels.test";
 import "./basic-run.test";
 import "./cache-cloud.test";
 import "./agent.test";
+import "./cli-bridge.test";
 import "./task-progress.test";
 import "./task-queue.test";
 import "./workflow-canvas.test";

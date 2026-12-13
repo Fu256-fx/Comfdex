@@ -48,6 +48,7 @@ Socket.IO client, Socket.IO parser, Engine.IO client/parser and @socket.io/compo
 
 Tool licenses and copyright statements remain in their npm packages. `package-lock.json` pins the complete dependency tree. No third-party font is bundled. All brand geometry and UI icons are original code-native SVGs.
 
-## 内置提示词模板
+## 内置提示词模板与审美库 SKILL
 
-九个内置 SKILL 模板源自夏三七 Photoshop 插件的 AI 助手。原始模板与来源标注见 `src/data/prompt-skills.json`。模板保留原作者归属，其许可独立于 Comfdex 源码许可。
+- 九个修图提示词模板源自夏三七 Photoshop 插件的 AI 助手。原始模板与来源标注见 `src/data/prompt-skills.json`。模板保留原作者归属，其许可独立于 Comfdex 源码许可。
+- 六个内置「审美库 SKILL」（`src/data/aesthetic-skills.ts`）为 Comfdex 面向 Photoshop / Camera Raw 与平面排版工作流原创编写，方法论部分汲取并致谢社区 MIT / MIT-0 开源项目思路：`yanliudesign/mono-color-skill`（MIT）、`GZ-L/photo-to-poster-skills`（MIT）、`lovstudio/professional-portrait-skill`（MIT）及 `konanok/photo-skills`（MIT-0）。

@@ -90,6 +90,15 @@ export const tools: Tool[] = [
     workflowNames: ["Comfdex_Qwen2.1二次打光"],
   },
   {
+    id: "glow",
+    section: "basic",
+    name: "影视辉光",
+    description: "实时预览电影柔光与前景遮挡，按原图 16-bit 回贴到新图层。",
+    note: "实时预览 / 景深遮挡 / 原图 16-bit",
+    icon: "spark",
+    workflowNames: ["Comfdex_影视辉光"],
+  },
+  {
     id: "outfit",
     section: "basic",
     name: "一键换衣",

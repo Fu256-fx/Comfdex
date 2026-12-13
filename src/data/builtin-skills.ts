@@ -1,5 +1,7 @@
 import sources from "./prompt-skills.json";
-import { parsePromptSkill } from "../core/prompt-chat";
+import { aestheticSkillSources } from "./aesthetic-skills";
+import { parsePromptSkill, type PromptSkill } from "../core/prompt-chat";
+
 const labels: Record<string, [string, string]> = {
   "xsq-general": ["通用修图", "把修图想法整理成清楚、可执行的提示词。"],
   "xsq-beauty": ["美颜修饰", "调整人像、肤质与妆容，保留人物特征。"],
@@ -11,8 +13,22 @@ const labels: Record<string, [string, string]> = {
   "xsq-style-master": ["风格转换", "调整画面风格、材质和艺术表现。"],
   "xsq-xiasanqi": ["专业提示词", "生成严谨的编辑指令，支持参数与多图要求。"],
 };
-export const builtinSkills = sources.map((source) => ({
+
+export const aestheticSkills: PromptSkill[] = aestheticSkillSources.map((source) => ({
+  ...parsePromptSkill(source.raw, source.filename, source.id),
+  name: source.name,
+  description: source.description,
+  category: "aesthetic",
+}));
+
+export const promptBuiltinSkills: PromptSkill[] = sources.map((source) => ({
   ...parsePromptSkill(source.raw, source.filename, source.id),
   name: labels[source.id][0],
   description: labels[source.id][1],
+  category: "prompt",
 }));
+
+export const builtinSkills: PromptSkill[] = [
+  ...aestheticSkills,
+  ...promptBuiltinSkills,
+];

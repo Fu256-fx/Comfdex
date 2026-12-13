@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { StoredState } from "../types";
+import { CLI_ENGINES, CLI_LABELS } from "../core/cli-config";
 import { createUuid } from "../core/id";
 import { AppError, readableError } from "../core/errors";
 import {
@@ -23,7 +24,7 @@ import type {
 } from "../core/prompt-chat";
 import { builtinSkills } from "../data/builtin-skills";
 import { promptChatStore } from "../services/prompt-chat-store";
-import { ApiCenter } from "../services/api-center";
+import { ApiCenter, type ApiModel } from "../services/api-center";
 import { chatThinkingOptions } from "../services/chat-thinking";
 import { isPhotoshopHost, requestHost } from "../services/bridge";
 import {
@@ -157,6 +158,7 @@ export function PromptPanel({
   const [store, setStore] = useState(promptChatStore.get);
   const [acting,setActing] = useState(false);
   const [drawer, setDrawer] = useState<"history" | "skills" | null>(null);
+  const [skillTab, setSkillTab] = useState<"all" | "aesthetic" | "prompt" | "custom">("all");
   const [search, setSearch] = useState("");
   const [error, setError] = useState("");
   const [liveReply, setLiveReply] = useState<{
@@ -202,33 +204,45 @@ export function PromptPanel({
     (conversation.draftSkillRef
       ? skillSnapshots?.[conversation.draftSkillRef]
       : undefined) ?? allSkills.find((s) => s.id === conversation.skillId);
-  const models = new ApiCenter(state.apiServices).modelsFor("chat");
+  const cli = state.config.cliBridge;
+  const cloudPaused = state.config.localOnly;
+  const localModels = cli?.enabled ? CLI_ENGINES.map(id => ({
+    service: {id:"cli", name:"本地 CLI"},
+    model: {id, label:CLI_LABELS[id], capabilities:["chat","vision"]} as ApiModel,
+  })) : [];
+  const cloudModels = new ApiCenter(state.apiServices.filter(s => s.id !== "cli")).modelsFor("chat");
+  const models = [...localModels, ...cloudModels];
+  const preferred = localModels.find(item => item.model.id === cli?.engine);
+  const previousCli = conversation.modelKey?.startsWith("cli:");
   const selected =
     models.find(
       ({ service, model }) =>
+        (!cloudPaused || !preferred || service.id === "cli") &&
         `${service.id}:${model.id}` === conversation.modelKey,
-    ) ?? models[0];
+    ) || preferred || (!previousCli ? models[0] : undefined);
+  const usingCli = selected?.service.id === "cli" && cli?.enabled === true;
+  const modelReady = !!selected && (usingCli || !cloudPaused);
   const modelKey = selected
     ? `${selected.service.id}:${selected.model.id}`
     : "";
   const thinkingLevel =
     conversation.thinkingLevel ?? DEFAULT_CHAT_THINKING_LEVEL;
-  const thinking =
-    selected &&
-    chatThinkingOptions(selected.service, selected.model.id, thinkingLevel);
+  const cloudService = state.apiServices.find(s => s.id === selected?.service.id);
+  const thinking = selected && cloudService
+    ? chatThinkingOptions(cloudService, selected.model.id, thinkingLevel) : undefined;
   const context = chatContext(conversation.messages);
   const hasImages =
     conversation.images.length > 0 || context.some((m) => m.images.length > 0);
   const vision = selected?.model.capabilities.includes("vision") ?? false;
   const photoshopHost = isPhotoshopHost();
   const work = photoshopHost && conversation.mode === "work";
+  const webEnabled = work && !cloudPaused && conversation.webSearch === true;
   const lastBaseline = [...conversation.messages].reverse().find(m => m.baseline && !m.baseline.rolledBack)?.baseline;
   const busy = !!sendingId || capturing || acting;
   const canSend =
     !!data &&
-    !!selected &&
+    modelReady &&
     photoshopHost &&
-    !state.config.localOnly &&
     !busy &&
     (!!conversation.draft.trim() || !!conversation.images.length) &&
     (!hasImages || vision);
@@ -382,8 +396,16 @@ export function PromptPanel({
     } catch (e) { setError(readableError(e)); }
     finally { setActing(false); }
   }
-  async function send() {
-    if (!canSend || !selected || !data || promptChatStore.get().pendingId)
+  async function send(overrideDraft?: string) {
+    const draftText = overrideDraft ?? conversation.draft;
+    const sendingNow =
+      !!data &&
+      modelReady &&
+      photoshopHost &&
+      !busy &&
+      (!!draftText.trim() || (!overrideDraft && !!conversation.images.length)) &&
+      (!hasImages || vision);
+    if (!sendingNow || !selected || !data || promptChatStore.get().pendingId)
       return;
     const id = conversation.id;
     const mode = work ? "work" : "chat";
@@ -400,10 +422,10 @@ export function PromptPanel({
       id: createUuid(),
       role: "user",
       mode,
-      text: conversation.draft.trim() || (work ? "请分析这张图片，先给我修图建议。" : "请根据这张图片帮我整理修图提示词。"),
-      images: conversation.images,
+      text: draftText.trim() || (work ? "请分析这张图片，先给我修图建议。" : "请根据这张图片帮我整理修图提示词。"),
+      images: overrideDraft ? [] : conversation.images,
       skillRef,
-      thinkingLevel,
+      thinkingLevel: usingCli ? undefined : thinkingLevel,
     };
     if (conversation.messages.length >= 298) {
       setError("这个对话已达 300 条消息，请新建对话继续。");
@@ -423,6 +445,7 @@ export function PromptPanel({
     let frame: number | undefined;
     let completed = false;
     let baseline: TurnBaseline | undefined;
+    let limitReached = false;
     let logs: ToolLog[] = [];
     let running: Step | undefined;
     function storeReply(reply: string, incomplete = false) {
@@ -434,7 +457,7 @@ export function PromptPanel({
             id: answerId,
             role: "assistant",
             mode,
-            ...(work && {toolLogs:logs,baseline}),
+            ...(work && { toolLogs: logs, baseline, ...(limitReached ? { limitReached: true } : {}) }),
             text: reply,
             images: [],
             ...(incomplete ? { incomplete: true as const } : {}),
@@ -452,8 +475,8 @@ export function PromptPanel({
       (c) => ({
         ...c,
         messages: nextMessages,
-        draft: "",
-        images: [],
+        draft: overrideDraft ? c.draft : "",
+        images: overrideDraft ? c.images : [],
         thinkingLevel: undefined,
         modelKey,
         updatedAt: Date.now(),
@@ -470,12 +493,13 @@ export function PromptPanel({
     try {
       await promptChatStore.flush();
       const recent = chatContext(nextMessages);
-      const result = await requestHost<{ kind: "text"; text: string; baseline?: TurnBaseline; toolLogs?: ToolLog[] }>(
+      const result = await requestHost<{ kind: "text"; text: string; baseline?: TurnBaseline; toolLogs?: ToolLog[]; limitReached?: boolean }>(
         work ? "agent.run" : "api.chat",
         {
           id: selected.service.id,
           modelId: selected.model.id,
           thinkingLevel,
+          ...(work ? { webEnabled } : {}),
           messages: [
             ...(!work || chosenSkill ? [{
               role: "system" as const,
@@ -519,6 +543,7 @@ export function PromptPanel({
       );
       baseline = result.baseline ?? baseline;
       logs = result.toolLogs ?? logs;
+      limitReached = result.limitReached === true;
       storeReply(result.text);
       completed = true;
       await promptChatStore.flush();
@@ -739,11 +764,18 @@ export function PromptPanel({
       notify("剪贴板不可用，请选中文本后手动复制。");
     }
   }
-  const library = allSkills.filter((item) =>
-    `${item.name} ${item.description}`
+  const aestheticCount = builtinSkills.filter((s) => s.category === "aesthetic").length;
+  const promptBuiltinCount = builtinSkills.filter((s) => s.category !== "aesthetic").length;
+  const customCount = state.promptSkills.length;
+  const library = allSkills.filter((item) => {
+    const isCustom = state.promptSkills.some((s) => s.id === item.id);
+    if (skillTab === "aesthetic" && item.category !== "aesthetic") return false;
+    if (skillTab === "prompt" && (isCustom || item.category === "aesthetic")) return false;
+    if (skillTab === "custom" && !isCustom) return false;
+    return `${item.name} ${item.description}`
       .toLowerCase()
-      .includes(search.toLowerCase()),
-  );
+      .includes(search.toLowerCase());
+  });
   const retryMessage =
     completeRetry?.id === conversation.id && error
       ? completeRetry.message
@@ -821,6 +853,25 @@ export function PromptPanel({
           {conversation.title}
         </span>
         {photoshopHost && <>
+          {work && (
+            <button
+              type="button"
+              className="agent-web-toggle"
+              aria-pressed={webEnabled}
+              disabled={!data || busy || cloudPaused}
+              title={
+                cloudPaused
+                  ? "仅本地模式下已禁用联网搜索"
+                  : webEnabled
+                    ? "已开启免 Key 联网搜索与网页读取（点击关闭）"
+                    : "已关闭联网搜索（点击开启）"
+              }
+              onClick={() => patch({ webSearch: !webEnabled })}
+            >
+              <Icon name="globe" size={13} />
+              联网
+            </button>
+          )}
           <button className="agent-rollback" disabled={busy || !lastBaseline}
             title={lastBaseline?.documentName ?? "尚无可用的 Work 基线"}
             onClick={() => lastBaseline && void rollback(lastBaseline)}>返回上一轮基线</button>
@@ -839,7 +890,12 @@ export function PromptPanel({
           <Icon name="plus" size={18} />
         </button>
       </div>
-      {work && <div className="agent-note">Work 可修改 PS 文档，向所选模型发送图层信息{vision ? "和预览" : ""}。云端生图可能计费。</div>}
+      {work && (
+        <div className="agent-note">
+          Work 可操作 PS（含 ACR / 滤镜 / 动作 / 蒙版）并发送图层信息{vision ? "与预览" : ""}
+          {webEnabled ? " · 已开启联网" : " · 联网已关"} · 可在 SKILL 栏选用审美库。
+        </div>
+      )}
       <div
         className={`chat-messages ${conversation.messages.length ? "" : "is-empty"}`}
         role="log"
@@ -873,10 +929,10 @@ export function PromptPanel({
             <p>{work ? "首次修改前自动创建本轮历史快照。" : "写下想法、拖入图片，或加入 PS 选区。"}</p>
             <div className="chat-starters">
               {work ? [
-                ["自动追色","将当前图层与下方画面自动追色，保留可编辑剪贴调整层。"],
-                ["氛围调色","检查画面，用可编辑调整层做自然氛围调色，保留肤色。"],
-                ["调用修脸","调用 Comfdex 本地修脸工具精修选区，保留五官和皮肤纹理。"],
-                ["改海报排版文字","检查海报文字图层，优化标题层级与对齐，文案改为"],
+                ["ACR 电影调色","检查画面，用 Camera Raw 智能滤镜做自然电影感调色，保留肤色与高光层次。"],
+                ["主体蒙版光影","选择主体建羽化蒙版，用可编辑曲线分离主体与背景光影，压暗杂乱边缘。"],
+                ["调用 PS 动作/插件","先查看我 PS 动作面板里有哪些动作或插件流程，告诉我可用的列表。"],
+                ["联网考据改海报","检查海报文字层，可联网查参考风格后优化标题层级、对齐与投影，文案改为"],
               ].map(([label,draft]) => <button key={label} onClick={() => fillDraft(draft)}>{label}</button>) : <>
               <button onClick={() => fillDraft("帮我把修图想法整理成提示词：")}>
                 整理修图想法
@@ -923,6 +979,19 @@ export function PromptPanel({
                       onClick={() => void rollback(message.baseline!)}>回退到此轮前</button>}
                   {message.baseline.documentName}
                 </div>}
+                {work && message.role === "assistant" && message.limitReached && (
+                  <div className="agent-continue-bar">
+                    <span>本轮已达工具调用上限</span>
+                    <button
+                      type="button"
+                      className="agent-continue-btn"
+                      disabled={busy || !modelReady}
+                      onClick={() => void send("请接续上一步，继续完成剩余操作。")}
+                    >
+                      继续执行
+                    </button>
+                  </div>
+                )}
                 {message.role === "user" &&
                   (sentSkill ? (
                     <details className="chat-message-skill">
@@ -1151,18 +1220,19 @@ export function PromptPanel({
             disabled={!data || !!sendingId}
             onChange={(event) => patch({ modelKey: event.target.value })}
           >
-            {!models.length && <option value="">选择模型</option>}
+            {!selected && <option value="">选择模型</option>}
             {models.map(({ service, model }) => (
               <option
                 key={`${service.id}:${model.id}`}
                 value={`${service.id}:${model.id}`}
+                disabled={cloudPaused && service.id !== "cli"}
               >
                 {service.name} / {model.label}
                 {model.capabilities.includes("vision") ? " · 看图" : ""}
               </option>
             ))}
           </select>
-          <label className="chat-thinking-level">
+          {!usingCli && <label className="chat-thinking-level">
             <span>思考</span>
             <select
               aria-label="思考强度"
@@ -1186,7 +1256,7 @@ export function PromptPanel({
                 </option>
               ))}
             </select>
-          </label>
+          </label>}
           {sendingId ? (
             <button
               type="button"
@@ -1210,11 +1280,11 @@ export function PromptPanel({
           )}
         </div>
       </div>
-      {(!models.length || state.config.localOnly || (hasImages && !vision)) && (
+      {(!modelReady || (hasImages && !vision)) && (
         <div className="chat-footnote">
-          {!models.length || state.config.localOnly ? (
+          {!modelReady ? (
             <button onClick={openSettings}>
-              {!models.length
+              {previousCli ? "本地 CLI 已关闭，请选择模型" : !models.length
                 ? "在设置中添加 LLM 模型"
                 : "在设置中启用云端对话"}
               <Icon name="arrow" size={11} />
@@ -1322,10 +1392,50 @@ export function PromptPanel({
               <input
                 className="chat-skill-search"
                 aria-label="搜索 SKILL"
-                placeholder="搜索用途…"
+                placeholder="搜索审美库或用途…"
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
               />
+              <div
+                className="chat-skill-tabs"
+                role="tablist"
+                aria-label="SKILL 分类"
+              >
+                {(
+                  [
+                    ["all", "全部", allSkills.length],
+                    ["aesthetic", "审美库", aestheticCount],
+                    ["prompt", "提示词", promptBuiltinCount],
+                    ["custom", "自定义", customCount],
+                  ] as const
+                ).map(([id, label, count], idx, arr) => (
+                  <button
+                    key={id}
+                    type="button"
+                    role="tab"
+                    aria-selected={skillTab === id}
+                    tabIndex={skillTab === id ? 0 : -1}
+                    onClick={() => setSkillTab(id)}
+                    onKeyDown={(event) => {
+                      const next =
+                        event.key === "ArrowRight"
+                          ? (idx + 1) % arr.length
+                          : event.key === "ArrowLeft"
+                            ? (idx - 1 + arr.length) % arr.length
+                            : -1;
+                      if (next >= 0) {
+                        event.preventDefault();
+                        setSkillTab(arr[next][0]);
+                        const buttons = event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+                        buttons?.[next]?.focus();
+                      }
+                    }}
+                  >
+                    {label}
+                    <span>{count}</span>
+                  </button>
+                ))}
+              </div>
               <div className="chat-library-toolbar">
                 <button
                   className="secondary-button"
@@ -1356,12 +1466,21 @@ export function PromptPanel({
                     {importError}
                   </p>
                 )}
-                <p className="chat-library-label">助手模板</p>
+                <p className="chat-library-label">
+                  {skillTab === "aesthetic"
+                    ? "预装审美库 · 适配 Work 调色/排版与 Chat 生图"
+                    : skillTab === "prompt"
+                      ? "修图提示词模板"
+                      : skillTab === "custom"
+                        ? "自定义 SKILL"
+                        : "审美库与助手模板"}
+                </p>
                 {library.map((item) => {
                   const builtin = builtinSkills.some((s) => s.id === item.id);
+                  const isAesthetic = item.category === "aesthetic";
                   return (
                     <div
-                      className={`chat-skill-card ${skill?.id === item.id ? "selected" : ""}`}
+                      className={`chat-skill-card ${skill?.id === item.id ? "selected" : ""} ${isAesthetic ? "is-aesthetic" : ""}`}
                       key={item.id}
                     >
                       <button
@@ -1375,7 +1494,9 @@ export function PromptPanel({
                       >
                         <div>
                           <strong>{item.name}</strong>
-                          <small>{builtin ? "内置" : "自定义"}</small>
+                          <small className={isAesthetic ? "skill-badge-aesthetic" : undefined}>
+                            {isAesthetic ? "审美库" : builtin ? "内置" : "自定义"}
+                          </small>
                         </div>
                         <p>{item.description || item.content.slice(0, 80)}</p>
                       </button>

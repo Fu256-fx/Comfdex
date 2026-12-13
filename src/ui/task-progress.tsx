@@ -1,4 +1,4 @@
-import { useState } from "react";
+import React, { useState } from "react";
 import type { BasicJob, CloudJob, TaskList, TaskStatus } from "../types";
 import { requestHost } from "../services/bridge";
 import { naturalColorMessage } from "../core/natural-color";
@@ -18,6 +18,8 @@ const labels: Record<TaskStatus, string> = {
   cancelled: "已取消",
   "write-pending": "待处理",
 };
+export const inTaskQueue = (job: BasicJob) =>
+  job.status !== "completed" && job.status !== "cancelled";
 const finished = (job: BasicJob) =>
   ["completed", "failed", "cancelled"].includes(job.status);
 const running = (job: BasicJob) =>
@@ -50,18 +52,14 @@ export function TaskProgress({
 }) {
   const [expanded, setExpanded] = useState(false);
   const [busy, setBusy] = useState<string[]>([]);
-  const items = [...tasks.local, ...tasks.cloud];
+  const items = [...tasks.local, ...tasks.cloud].filter(inTaskQueue);
   const local = tasks.local.filter(running);
   const cloud = tasks.cloud.filter(running);
   const waiting = (jobs: BasicJob[]) =>
-    jobs.filter((job) => job.queuePosition).length;
+    jobs.filter((job) => job.queuePosition && !finished(job)).length;
   const active = local[0] ?? cloud[0];
   const pending = items.filter((job) => job.status === "write-pending");
-  const latest = items.reduce<BasicJob | undefined>(
-    (last, job) => ((last?.createdAt ?? 0) > (job.createdAt ?? 0) ? last : job),
-    undefined,
-  );
-  const current = active ?? pending[0] ?? latest;
+  const failures = items.filter((job) => job.status === "failed");
   const progress = Math.max(
     0,
     Math.min(100, Math.round(active?.progress ?? 0)),
@@ -95,6 +93,7 @@ export function TaskProgress({
         ? (b.createdAt ?? 0) - (a.createdAt ?? 0)
         : (a.createdAt ?? 0) - (b.createdAt ?? 0)),
   );
+  const current = active ?? items[0];
   return (
     <div className={"task-monitor " + (active ? "is-active" : "is-terminal")}>
       <button
@@ -113,6 +112,9 @@ export function TaskProgress({
               云端 {cloud.length} 并行
               {waiting(tasks.cloud) ? " · 排队 " + waiting(tasks.cloud) : ""}
             </span>
+            {!!failures.length && (
+              <span className="queue-warning">{failures.length} 失败</span>
+            )}
             {!!pending.length && (
               <span className="queue-warning">{pending.length} 待处理</span>
             )}
@@ -127,13 +129,14 @@ export function TaskProgress({
             </span>
             <button
               className="text-button"
-              disabled={busy.includes("clear") || !items.some(finished)}
-              title="移除已完成、失败和取消的任务，保留缓存文件"
+              disabled={busy.includes("clear") || !failures.length}
+              aria-label="清理日志"
+              title="清理本地和云端的失败日志，保留缓存文件"
               onClick={() =>
                 void control("clear", () => requestHost("tasks.clear"))
               }
             >
-              清理已完成
+              清理日志
             </button>
           </div>
           <div className="queue-scroll">

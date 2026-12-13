@@ -81,9 +81,13 @@ export class CloudJobs {
       [...this.entries.values()].some((entry) => !entry.finished())
     );
   }
-  clearCompleted(keep = 0) {
+  clearFailed() {
+    for (const [id, entry] of this.entries)
+      if (entry.finished() && entry.get()?.status === "failed") this.entries.delete(id);
+  }
+  private trimHistory(keep: number) {
     const done = [...this.entries.entries()].filter(([, entry]) =>
-      entry.finished(),
+      entry.finished() && entry.get()?.status !== "failed",
     );
     for (const [id] of done.slice(0, Math.max(0, done.length - keep)))
       this.entries.delete(id);
@@ -130,7 +134,7 @@ export class CloudJobs {
       this.running.add(entry);
       void entry.execute().finally(() => {
         this.running.delete(entry);
-        this.clearCompleted(20);
+        this.trimHistory(20);
         this.drain();
       });
     }
@@ -147,7 +151,7 @@ export class CloudJobs {
     const entry = this.entry(id);
     const result = entry.end(id);
     this.pending = this.pending.filter((item) => item !== entry);
-    this.clearCompleted(20);
+    this.trimHistory(20);
     this.drain();
     return result;
   }
@@ -161,7 +165,7 @@ export class CloudJobs {
     try {
       return await this.entry(id).open(id);
     } finally {
-      this.clearCompleted(20);
+      this.trimHistory(20);
     }
   }
   async writeSelection(
@@ -178,7 +182,7 @@ export class CloudJobs {
         naturalColor,
       );
     } finally {
-      this.clearCompleted(20);
+      this.trimHistory(20);
     }
   }
 }

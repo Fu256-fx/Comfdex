@@ -26,3 +26,23 @@ def attach_region_progress(engine):
 
     engine.on_progress = report
     get_progress_state().register_handler(RegionProgress(engine, context))
+
+
+def glow_progress_callback(node_id=None):
+    """Direct tile progress without installing a persistent progress handler.
+
+    Captures the executing context before model inference changes thread state.
+    Every tile still performs its interruption check in the optical engine.
+    """
+    context = get_executing_context()
+    server = PromptServer.instance
+    prompt_id = context.prompt_id if context is not None else None
+    node_id = node_id if node_id is not None else (context.node_id if context is not None else None)
+
+    def report(fraction, phase):
+        if server is not None:
+            server.send_sync('comfdex_progress', {'prompt_id': prompt_id,
+                'fraction': max(0., min(1., float(fraction))), 'phase': phase,
+                'node': node_id}, server.client_id)
+
+    return report

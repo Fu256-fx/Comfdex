@@ -16,7 +16,7 @@
 .connection-tabs {
   position: relative;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: var(--tabs-gap);
   margin: 0 16px 12px;
   padding: var(--tabs-pad);
@@ -26,7 +26,12 @@
   flex-shrink: 0;
 }
 
+.connection-tabs .tab-slider {
+  width: calc((100% - 2 * var(--tabs-pad) - 4 * var(--tabs-gap)) / 5);
+}
+
 .connection-tabs > button {
+  min-width: 0;
   position: relative;
   z-index: 1;
   font-size: var(--cd-text-xs);
@@ -145,6 +150,48 @@
 .connection-settings .checkbox-row {
   font-size: var(--cd-text-sm);
   gap: 8px;
+}
+
+.cli-settings {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.cli-settings .checkbox-row {
+  min-height: 30px;
+  white-space: normal;
+}
+
+.cli-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.cli-results {
+  background: var(--cd-control-bg);
+  border-radius: var(--cd-radius-sm);
+  padding: 8px 10px;
+  margin-top: 12px;
+  font-size: var(--cd-text-xs);
+}
+
+.cli-results > div {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr);
+  padding: 4px 0;
+  color: var(--cd-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 360px) {
+  .connection-tabs > button {
+    font-size: 11px;
+    padding-inline: 0;
+  }
 }
 
 .connection-settings .icon-button {

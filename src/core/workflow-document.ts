@@ -11,6 +11,8 @@ import type {
   WorkflowControl,
   CapturedInput,
 } from "../types";
+const IMAGE_LOADERS = new Set(["LoadImage", "ComfdexLoadImage16"]);
+const IMAGE_SAVERS = new Set(["SaveImage", "ComfdexSaveImage16", "PreviewImage"]);
 export function updateWorkflowInput(
   workflow: ApiWorkflow,
   nodeId: string,
@@ -21,7 +23,7 @@ export function updateWorkflowInput(
   if (!node || !(field in node.inputs))
     throw new AppError("WORKFLOW_FIELD", "工作流参数已更新，请重新读取。");
   const meta = { ...node._meta };
-  if (node.class_type === "LoadImage" && field === "image") {
+  if (IMAGE_LOADERS.has(node.class_type) && field === "image") {
     delete meta.comfdex_mask;
     delete meta.comfdex_source;
   }
@@ -41,7 +43,7 @@ export function bindCapturedInput(
   input: CapturedInput,
 ): ApiWorkflow {
   const node = workflow[nodeId];
-  if (!node || node.class_type !== "LoadImage" || field !== "image")
+  if (!node || !IMAGE_LOADERS.has(node.class_type) || field !== "image")
     throw new AppError(
       "WORKFLOW_IMAGE",
       "此图片入口已更新，请重新读取工作流。",
@@ -346,9 +348,13 @@ export function readWorkflowDescriptor(
   if (
     photoshopSelection !== undefined &&
     (typeof photoshopSelection?.inputNode !== "string" ||
-      workflow[photoshopSelection.inputNode]?.class_type !== "LoadImage" ||
+      !["LoadImage", "ComfdexLoadImage16"].includes(
+        workflow[photoshopSelection.inputNode]?.class_type,
+      ) ||
       typeof photoshopSelection?.outputNode !== "string" ||
-      workflow[photoshopSelection.outputNode]?.class_type !== "SaveImage" ||
+      !["SaveImage", "ComfdexSaveImage16"].includes(
+        workflow[photoshopSelection.outputNode]?.class_type,
+      ) ||
       (photoshopSelection.outputRange !== undefined &&
         photoshopSelection.outputRange !== "selection" &&
         photoshopSelection.outputRange !== "document"))
@@ -724,7 +730,7 @@ export function selectWorkflowProfile(
   const copy = parseWorkflow(JSON.stringify(workflow));
   for (const [nodeId, node] of Object.entries(copy)) {
     const mask = node._meta?.comfdex_mask;
-    if (!mask || node.class_type !== "LoadImage") continue;
+    if (!mask || !["LoadImage", "ComfdexLoadImage16"].includes(node.class_type)) continue;
     let used = false;
     const maskId = `comfdex_mask_${nodeId}`;
     for (const target of Object.values(copy))
@@ -797,7 +803,7 @@ export function selectWorkflowProfile(
   }
   const outputIds = Object.entries(copy)
     .filter(([, node]) =>
-      ["SaveImage", "PreviewImage"].includes(node.class_type),
+      ["SaveImage", "ComfdexSaveImage16", "PreviewImage"].includes(node.class_type),
     )
     .map(([id]) => id);
   // Generic imports with other output types keep their complete graph.

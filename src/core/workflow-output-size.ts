@@ -14,8 +14,10 @@ export function restoreWorkflowOutputSize(
   const source = workflow[primary];
   const destination = workflow[output];
   if (
-    source?.class_type !== "LoadImage" ||
-    !["SaveImage", "PreviewImage"].includes(destination?.class_type)
+    !["LoadImage", "ComfdexLoadImage16"].includes(source?.class_type) ||
+    !["SaveImage", "ComfdexSaveImage16", "PreviewImage"].includes(
+      destination?.class_type,
+    )
   )
     throw new AppError(
       "OUTPUT_SIZE",
@@ -118,26 +120,32 @@ export function upgradeRelightGraphTo16Bit(
   const source = workflow[primary];
   const destination = workflow[output];
   if (
-    source?.class_type !== "LoadImage" ||
-    destination?.class_type !== "SaveImage"
+    !["LoadImage", "ComfdexLoadImage16"].includes(source?.class_type) ||
+    !["SaveImage", "ComfdexSaveImage16"].includes(destination?.class_type)
   )
     return workflow;
   return {
     ...workflow,
-    [primary]: {
-      ...source,
-      class_type: "ComfdexLoadImage16",
-      inputs: { image: source.inputs.image },
-    },
-    [output]: {
-      ...destination,
-      class_type: "ComfdexSaveImage16",
-      inputs: {
-        images: destination.inputs.images,
-        ...(destination.inputs.filename_prefix !== undefined
-          ? { filename_prefix: destination.inputs.filename_prefix }
-          : {}),
-      },
-    },
+    [primary]:
+      source.class_type === "ComfdexLoadImage16"
+        ? source
+        : {
+            ...source,
+            class_type: "ComfdexLoadImage16",
+            inputs: { image: source.inputs.image },
+          },
+    [output]:
+      destination.class_type === "ComfdexSaveImage16"
+        ? destination
+        : {
+            ...destination,
+            class_type: "ComfdexSaveImage16",
+            inputs: {
+              images: destination.inputs.images,
+              ...(destination.inputs.filename_prefix !== undefined
+                ? { filename_prefix: destination.inputs.filename_prefix }
+                : {}),
+            },
+          },
   };
 }

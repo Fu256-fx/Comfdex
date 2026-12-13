@@ -108,7 +108,10 @@ export function validateWorkflow(
     if (catalog && !def) missingNodes.push(node.class_type);
     if (
       def?.output_node ||
-      (!catalog && ["SaveImage", "PreviewImage"].includes(node.class_type))
+      (!catalog &&
+        ["SaveImage", "ComfdexSaveImage16", "PreviewImage"].includes(
+          node.class_type,
+        ))
     )
       outputs.push(id);
     for (const [field, value] of Object.entries(node.inputs)) {
@@ -132,7 +135,9 @@ export function validateWorkflow(
         continue;
       }
       if (
-        ["LoadImage", "LoadImageMask"].includes(node.class_type) &&
+        ["LoadImage", "ComfdexLoadImage16", "LoadImageMask"].includes(
+          node.class_type,
+        ) &&
         field === "image" &&
         value !== ""
       )
@@ -140,12 +145,20 @@ export function validateWorkflow(
       const schema =
         def?.input?.required?.[field] ?? def?.input?.optional?.[field];
       if (
-        ["LoadImage", "LoadImageMask"].includes(node.class_type) &&
+        ["LoadImage", "ComfdexLoadImage16", "LoadImageMask"].includes(
+          node.class_type,
+        ) &&
         field === "image" &&
         value === ""
       ) {
         if (
-          node.class_type === "LoadImage" &&
+          node.class_type === "ComfdexLoadImage16" &&
+          typeof node.inputs.file_path === "string" &&
+          node.inputs.file_path.trim() !== ""
+        )
+          continue;
+        if (
+          ["LoadImage", "ComfdexLoadImage16"].includes(node.class_type) &&
           validationOptions?.deferredImageNodes?.has(id)
         )
           continue;
@@ -163,7 +176,7 @@ export function validateWorkflow(
         !(field in node.inputs) &&
         !(
           field === "image" &&
-          node.class_type === "LoadImage" &&
+          ["LoadImage", "ComfdexLoadImage16"].includes(node.class_type) &&
           validationOptions?.deferredImageNodes?.has(id)
         ) &&
         !Object.keys(node.inputs).some((name) =>

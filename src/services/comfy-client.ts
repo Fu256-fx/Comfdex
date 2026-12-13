@@ -152,6 +152,31 @@ export class ComfyClient {
       body: JSON.stringify({ action: "clear-comfdex-images" }),
     });
   }
+  async getGlowNode(
+    nodeId: string,
+    maxEdge = 1024,
+  ): Promise<{ cache_key: string; meta: Record<string, unknown> }> {
+    const safeEdge = Math.max(256, Math.min(1600, Math.round(maxEdge)));
+    return this.request(
+      `/comfdex/glow/node/${encodeURIComponent(nodeId)}?max_edge=${safeEdge}`,
+      {},
+      false,
+      12_000,
+    );
+  }
+  async getGlowPass(
+    cacheKey: string,
+    passName: "rgb" | "depth" | "normal" | "matte",
+    maxEdge = 1024,
+  ): Promise<Uint8Array> {
+    const safeEdge = Math.max(256, Math.min(1600, Math.round(maxEdge)));
+    return this.request(
+      `/comfdex/glow/passes/${encodeURIComponent(cacheKey)}/${passName}?max_edge=${safeEdge}`,
+      {},
+      "input",
+      30_000,
+    );
+  }
   async authorizeRuntime(token: string): Promise<{ authorized: boolean }> {
     if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(token))
       throw new AppError("RUNTIME_TOKEN", "工作流环境标识无效，请重新读取。");

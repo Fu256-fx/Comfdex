@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { workspaceFolder } from "./workspace-cache";
 import path from "node:path";
@@ -21,6 +21,8 @@ import type {
 } from "../types";
 import type { PixelCapture } from "../host/images";
 import type { CloudOutput } from "../host/cloud-jobs";
+import { documentCommand, posterActions, shapeCommand, validateImagePath, validateTool } from "../host/agent-tools";
+import { planTurnGroup, type TurnLayer } from "../host/turn-layers";
 import { planNaturalColor } from "./natural-color";
 
 const execute = promisify(execFile);
@@ -30,6 +32,25 @@ type NativeDocument = Omit<DocumentRef, "sessionId"> & {
   rgb: boolean;
   depth: 8 | 16;
 };
+
+// Check resolved directories too, so junctions cannot redirect image I/O into a protected tree.
+async function checkedImagePath(args: Record<string, unknown>) {
+  const file = String(args.filePath ?? args.outputPath);
+  if (!/^[a-z]:[\\/]/i.test(file)) throw new AppError("PS_FILE", "请使用本地磁盘的绝对路径。");
+  const folder = await realpath(path.dirname(file));
+  const resolved = path.join(folder, path.basename(file));
+  validateImagePath(resolved, args.format as string | undefined);
+  const info = await lstat(resolved).catch(error => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
+  if (info && (!info.isFile() || info.isSymbolicLink()))
+    throw new AppError("PS_FILE", "目标必须是普通图片文件。");
+  if (args.filePath && !info) throw new AppError("PS_FILE", "找不到要置入的图片。");
+  if (args.outputPath && info && !args.overwrite)
+    throw new AppError("PS_FILE_EXISTS", "目标文件已存在，请更换路径或确认后设置 overwrite: true。");
+  return resolved;
+}
 
 export class DesktopPhotoshop {
   private next = Promise.resolve();
@@ -132,11 +153,29 @@ export class DesktopPhotoshop {
   }
 
   async agentAction(action: string, args: Record<string, unknown> = {}, documentId?: number) {
-    if (!["snapshot_create", "snapshot_restore", "scene_inspect", "capture_preview",
-      "match_color", "add_adjustment_layer", "edit_text_layer", "manage_layer"].includes(action))
+    if (posterActions.has(action)) validateTool("ps_" + action, args);
+    else if (!["snapshot_create", "snapshot_restore", "group_turn", "scene_inspect", "capture_preview",
+      "match_color", "add_adjustment_layer", "edit_adjustment_layer", "camera_raw",
+      "apply_filter", "list_actions", "play_action", "selection_mask", "layer_style",
+      "edit_text_layer", "manage_layer", "batch_layers"].includes(action))
       throw new AppError("PS_BRIDGE", "未知的 Agent 操作。");
     return this.isolated(async folder => {
-      const message = {action, args, documentId};
+      const command = action === "create_shape" ? shapeCommand(args)
+        : action === "document" && !["listDocuments", "switchDocument"].includes(String(args.action))
+          ? documentCommand(args) : undefined;
+      const message = {action, args, documentId, command};
+      if (action === "place_image" || action === "export_document") {
+        const file = await checkedImagePath(args);
+        message.args = { ...args, [action === "place_image" ? "filePath" : "outputPath"]: file };
+      }
+      if (action === "group_turn") {
+        const { value, token } = await this.run<TurnLayer[]>(folder, {
+          action: "turn_layers", documentId, args: {},
+        });
+        const plan = planTurnGroup(value, args.before as number[]);
+        if (!plan) return { grouped: false };
+        return (await this.run(folder, { ...message, args: { ...plan, name: args.name } }, token)).value;
+      }
       if (action === "capture_preview") {
         const directory = await workspaceFolder(await this.workspaceRoot(), "agent");
         const image = path.join(directory, `preview-${randomUUID()}.png`);

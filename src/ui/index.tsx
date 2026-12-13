@@ -8,6 +8,7 @@ import { CloudPanel } from "./cloud-panel";
 import { BasicToolDetail } from "./basic-tool";
 import { BasicToolActions, BasicToolEditor, DeleteBasicToolDialog } from "./basic-tool-editor";
 import { RelightFullscreenApp } from "./relight-studio";
+import { GlowFullscreenApp } from "./glow-studio";
 import { NaturalColorControl } from "./natural-color-control";
 import { createUuid } from "../core/id";
 import { PLUGIN_VERSION } from "../core/updates";
@@ -69,7 +70,7 @@ import "./prompt-chat.css";
 import "./connection-settings.css";
 import "./cloud-panel.css";
 import { ThemeSwitcher } from "./themes";
-import { TaskProgress } from "./task-progress";
+import { inTaskQueue, TaskProgress } from "./task-progress";
 import { armCompletionSound, playCompletionSound } from "./completion-sound";
 const statusLabels: Record<ConnectionStatus, string> = {
   disconnected: "未连接",
@@ -94,6 +95,8 @@ function App() {
   const [storageError, setStorageError] = useState("");
   const [host, setHost] = useState<HostInfo | null>(null);
   const [tasks, setTasks] = useState<TaskList>({ local: [], cloud: [] });
+  // Keep full results for cloud previews, SDPPP and completion notifications.
+  const hasTasks = tasks.local.some(inTaskQueue) || tasks.cloud.some(inTaskQueue);
   const [selectedCloud, setSelectedCloud] = useState("");
   const [writingCloud, setWritingCloud] = useState<string[]>([]);
   const taskRevision = useRef(0);
@@ -823,7 +826,7 @@ function App() {
           </button>
         </div>
       )}
-      <footer className={tasks.local.length || tasks.cloud.length ? "app-footer has-task" : "app-footer"}>
+      <footer className={hasTasks ? "app-footer has-task" : "app-footer"}>
         <TaskProgress
           tasks={tasks}
           error={jobError}
@@ -938,10 +941,14 @@ function WorkflowPanel({
     [workflow, profile],
   );
   const imageNodes = Object.entries(activeWorkflow ?? {}).filter(
-    ([, node]) => node.class_type === "LoadImage",
+    ([, node]) =>
+      node.class_type === "LoadImage" ||
+      node.class_type === "ComfdexLoadImage16",
   );
   const outputNodes = Object.entries(activeWorkflow ?? {}).filter(
-    ([, node]) => node.class_type === "SaveImage",
+    ([, node]) =>
+      node.class_type === "SaveImage" ||
+      node.class_type === "ComfdexSaveImage16",
   );
   const selectedInput =
     photoshopSelection?.inputNode ??
@@ -1420,8 +1427,9 @@ function WorkflowPanel({
                   if (
                     psBindings.some(
                       (binding) =>
-                        activeWorkflow[binding.nodeId].class_type !==
-                          "LoadImage" || binding.field !== "image",
+                        !["LoadImage", "ComfdexLoadImage16"].includes(
+                          activeWorkflow[binding.nodeId].class_type,
+                        ) || binding.field !== "image",
                     )
                   )
                     throw new AppError(
@@ -1826,6 +1834,8 @@ function WorkflowPanel({
 createRoot(document.getElementById("root")!).render(
   window.location.hash === "#relight-fullscreen" ? (
     <RelightFullscreenApp />
+  ) : window.location.hash === "#glow-fullscreen" ? (
+    <GlowFullscreenApp />
   ) : (
     <App />
   ),

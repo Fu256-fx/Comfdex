@@ -28,6 +28,7 @@ import { Icon } from "./icons";
 import { WorkflowControls } from "./workflow-controls";
 import { Field } from "./fields";
 import { readRelightGraph, RelightStudio } from "./relight-studio";
+import { readGlowGraph, GlowStudio } from "./glow-studio";
 
 function parseToolWorkflow(text: string, toolId: string, catalog?: NodeCatalog) {
   const document = prepareBasicWorkflow(
@@ -36,6 +37,7 @@ function parseToolWorkflow(text: string, toolId: string, catalog?: NodeCatalog) 
     catalog,
   );
   if (toolId === "relight") readRelightGraph(document);
+  if (toolId === "glow") readGlowGraph(document);
   return document;
 }
 
@@ -86,6 +88,8 @@ export function BasicToolDetail({
   const request = useRef(0);
   const file = binding ? undefined : resolveToolWorkflow(tool, serverWorkflows);
   const relight = tool.id === "relight";
+  const glow = tool.id === "glow";
+  const studio = relight || glow;
   const busy = !!job && !["completed", "failed", "cancelled"].includes(job.status);
   const needsReference =
     tool.id === "outfit" && !!document &&
@@ -304,7 +308,7 @@ export function BasicToolDetail({
           {error}
         </div>
       )}
-      {document && !relight && (
+      {document && !studio && (
         <div className="form-panel panel-reveal">
           {["remove", "outpaint"].includes(tool.id) ? (
             <label className="checkbox-row">
@@ -336,7 +340,7 @@ export function BasicToolDetail({
           )}
         </div>
       )}
-      {document && !relight && (
+      {document && !studio && (
         <WorkflowControls
           simple
           workflow={document.workflow}
@@ -366,7 +370,7 @@ export function BasicToolDetail({
           }
         />
       )}
-      {!relight && returnOptions}
+      {!studio && returnOptions}
       <div className="run-area">
         <div className="inline-status">
           <span className="status-dot" />
@@ -380,6 +384,15 @@ export function BasicToolDetail({
         </div>
         {relight ? (
           <RelightStudio
+            key={serverUrl}
+            workflow={document}
+            serverUrl={serverUrl}
+            disabled={loading || bindingBusy}
+            busy={busy}
+            onJob={onJob}
+          />
+        ) : glow ? (
+          <GlowStudio
             key={serverUrl}
             workflow={document}
             serverUrl={serverUrl}

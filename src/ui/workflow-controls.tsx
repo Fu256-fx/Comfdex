@@ -413,8 +413,9 @@ export function WorkflowControls({
   );
   const primaryImage = controls.find(
     (control) =>
-      active[control.nodeId]?.class_type === "LoadImage" &&
-      control.field === "image",
+      ["LoadImage", "ComfdexLoadImage16"].includes(
+        active[control.nodeId]?.class_type,
+      ) && control.field === "image",
   );
   return (
     <div
@@ -488,7 +489,10 @@ export function WorkflowControls({
           catalog?.[node.class_type]?.input?.optional?.[control.field];
         const options = control.options ?? comboOptions(schema);
         if (simple && control === primaryImage) return null;
-        if (node.class_type === "LoadImage" && control.field === "image")
+        if (
+          ["LoadImage", "ComfdexLoadImage16"].includes(node.class_type) &&
+          control.field === "image"
+        )
           return (
             <ImageInputPicker
               compact={simple}

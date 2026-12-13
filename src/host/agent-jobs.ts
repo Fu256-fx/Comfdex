@@ -11,7 +11,7 @@ import { resolveToolWorkflow, tools } from "../ui/catalog";
 import { checkAgentStop } from "./agent";
 
 type Args = Record<string, unknown>;
-const localTools = tools.filter(t => t.id !== "relight");
+const localTools = tools.filter(t => t.id !== "relight" && t.id !== "glow");
 function cloudModels(state:StoredState) {
   return state.apiServices.flatMap(service => service.models.flatMap(model =>
     model.capabilities.some(c => c === "image-generate" || c === "image-edit")
@@ -89,11 +89,18 @@ async function localPlan(state:StoredState, client:ComfyClient, args:Args, detai
   if (preset || custom) {
     const selection = descriptor.photoshopSelection;
     const inputs = bindings.filter(b => b.source === "photoshop-layer").map(b => b.nodeId);
-    const primary = selection?.inputNode ?? inputs[0] ?? Object.keys(graph).find(id => graph[id].class_type === "LoadImage");
+    const primary =
+      selection?.inputNode ??
+      inputs[0] ??
+      Object.keys(graph).find((id) =>
+        ["LoadImage", "ComfdexLoadImage16"].includes(graph[id].class_type),
+      );
     request.workflowPrimaryInputNode = primary;
     request.workflowInputNodes = [...new Set(primary ? [primary,...inputs] : inputs)];
     request.workflowOutputNode = selection?.outputNode ??
-      [...(preset?.outputs ?? []), ...Object.keys(graph)].find(id => graph[id]?.class_type === "SaveImage");
+      [...(preset?.outputs ?? []), ...Object.keys(graph)].find((id) =>
+        ["SaveImage", "ComfdexSaveImage16"].includes(graph[id]?.class_type),
+      );
     request.workflowOutputRange = selection?.outputRange;
     request.workflowSelectionRequired = !!selection;
     request.fullReference ||= !!selection;
@@ -110,7 +117,7 @@ export async function listCapabilities(state:StoredState, client:ComfyClient, ar
   const details = args.toolId || args.presetId ? (await localPlan(state,client,args,true)).info : undefined;
   return {
     comfy, details,
-    tools:[...tools.map(({id,name}) => ({id,name,binding:state.basicWorkflows[id]?.name,available:id !== "relight"})),
+    tools:[...tools.map(({id,name}) => ({id,name,binding:state.basicWorkflows[id]?.name,available:id !== "relight" && id !== "glow"})),
       ...state.basicTools.map(({id,name}) => ({id,name}))],
     presets:state.presets.map(p => ({id:p.id,name:p.name,format:p.canvasText ? "canvas" : "api"})),
     cloudModels:cloudModels(state), preferred:state.config.cloudModelKey,

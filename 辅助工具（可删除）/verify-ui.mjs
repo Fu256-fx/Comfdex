@@ -57,13 +57,13 @@ try {
     "云端生图",
   ]);
   assert.equal(await page.getByRole("tab", { name: /AI 编辑/ }).count(), 0);
-  assert.equal(await page.locator(".tool-card").count(), 7);
+  assert.equal(await page.locator(".tool-card").count(), 8);
   assert.deepEqual(
     await page.locator(".tool-grid > li").evaluateAll((rows) => rows.map((row) => {
       const style = getComputedStyle(row);
       return [style.animationName, Math.round(parseFloat(style.animationDelay) * 1000)];
     })),
-    Array.from({ length: 7 }, (_, index) => ["list-item-in", 28 * index]),
+    Array.from({ length: 8 }, (_, index) => ["list-item-in", 28 * index]),
   );
   await page.getByRole("button", { name: /二次打光.*待匹配/ }).click();
   assert.equal(await page.getByRole("button", { name: "打开打光预览" }).isDisabled(), true);
@@ -73,7 +73,7 @@ try {
   assert.equal(await page.locator(".workflow-actions button").getByText("二次打光", { exact: true }).count(), 0);
   await tab("基础编辑", "基础编辑");
   checks.push(
-    "Seven basic tools share the same staggered entry, with relight listed in Basic Editing",
+    "Eight basic tools share the same staggered entry, with relight and glow listed in Basic Editing",
   );
   for (const [width, height] of [
     [320, 400],
@@ -164,7 +164,11 @@ try {
   checks.push("Tool details start at the top and return to the prior scroll and focus");
   await tab("AI Agent", "AI Agent");
   await page.getByRole("button", { name: "SKILL", exact: true }).click();
-  assert.equal(await page.locator(".chat-skill-card").count(), 9);
+  assert.equal(await page.locator(".chat-skill-card").count(), 15);
+  await page.getByRole("tab", { name: /审美库/ }).click();
+  assert.equal(await page.locator(".chat-skill-card").count(), 6);
+  await page.getByRole("tab", { name: /全部/ }).click();
+  assert.equal(await page.locator(".chat-skill-card").count(), 15);
   await page.getByRole("button", { name: "冻结人物", exact: true }).click();
   assert.match(await page.getByLabel("对话输入", { exact: true }).inputValue(), /冻结人物/);
   await page.getByRole("button", { name: "SKILL", exact: true }).click();
@@ -197,7 +201,7 @@ try {
     name: "same.md", mimeType: "text/markdown", buffer: Buffer.from("保持人物肤色和服装颜色。"),
   });
   await page.getByRole("status").filter({ hasText: "这些 SKILL 已在库中。" }).waitFor();
-  assert.equal(await page.locator(".chat-skill-card").count(), 11);
+  assert.equal(await page.locator(".chat-skill-card").count(), 17);
   await page.getByLabel("导入 SKILL 文件", { exact: true }).setInputFiles({
     name: "bad.json", mimeType: "application/json", buffer: Buffer.from("{bad"),
   });
@@ -381,10 +385,13 @@ try {
               : { status: "completed", progress: 100, message: "已回写测试图层" }),
           };
         }
+        if (op === "tasks.clear") window.failedLogs = false;
         const taskSnapshot = {
           local: window.simulatedJob && window.simulatedJob.toolId !== "cloud" ? [window.simulatedJob] : [],
           cloud: window.simulatedJob?.toolId === "cloud" ? [window.simulatedJob] : [],
         };
+        if (window.failedLogs) for (const engine of ["local", "cloud"])
+          taskSnapshot[engine].push({ id: engine, engine, status: "failed", message: "测试失败" });
         const results = {
           "bridge.ping": { ok: true },
           "comfy.ping": { ok: true },
@@ -449,6 +456,17 @@ try {
   await native.getByRole("button", { name: "生成图片", exact: true }).click();
   assert.equal(await native.evaluate(() => window.simulatedReferenceCaptures), 0);
   assert.equal(await native.evaluate(() => window.simulatedCloudSource.useSelection), true);
+  await native.locator("button.queue-toggle").click();
+  const emptyQueue = native.locator("#task-drawer").getByText("暂无任务");
+  const clearLogs = native.getByRole("button", { name: "清理日志", exact: true });
+  await emptyQueue.waitFor();
+  assert.equal(await clearLogs.isDisabled(), true);
+  await native.evaluate(() => { window.failedLogs = true; });
+  await native.locator(".queue-toggle").getByText("2 失败").waitFor();
+  assert.equal(await native.locator(".queue-row").count(), 2);
+  await clearLogs.click();
+  await emptyQueue.waitFor();
+  await native.locator("button.queue-toggle").click();
   await native.getByRole("button", { name: "回贴到 PS 新图层", exact: true }).click();
   await native.getByText("已回贴到新图层。已完成自然校色。", { exact: true }).waitFor();
   assert.equal(await native.evaluate(() => window.simulatedCloudWrites), 1);
@@ -470,12 +488,14 @@ try {
   checks.push("Minimum-height chat keeps send reachable with four images, a SKILL and a running task");
   await native.locator("button.queue-toggle").click();
   await native.getByRole("button", { name: "打断", exact: true }).click();
-  await native.getByRole("status").filter({ hasText: "已打断测试任务" }).waitFor();
+  await emptyQueue.waitFor();
+  assert.equal(await native.locator(".queue-caption").count(), 0);
   await native.evaluate(() => {
     window.simulatedJob = { id: "retry-job", engine: "local", status: "write-pending", progress: 95, message: "等待回写测试图层" };
   });
   await native.getByRole("button", { name: "重试", exact: true }).click();
-  await native.getByRole("status").filter({ hasText: "已回写测试图层" }).waitFor();
+  await emptyQueue.waitFor();
+  assert.equal(await native.locator(".queue-caption").count(), 0);
   checks.push("Task interruption and retry writeback remain actionable with the narrow-panel footer");
   await native.close();
 

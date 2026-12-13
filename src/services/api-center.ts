@@ -94,10 +94,10 @@ function toolBody(step: ToolStep, google: boolean, replay: WeakMap<ToolCall[], R
   return google ? {
     contents: messages,
     ...(system.length && { systemInstruction: {parts: [{text: system.join("\n")}]}}),
-    tools: [{ functionDeclarations: step.tools }],
+    ...(step.tools.length && { tools: [{ functionDeclarations: step.tools }] }),
   } : {
     model: step.modelId, messages,
-    tools: step.tools.map(fn => ({type: "function", function: fn})),
+    ...(step.tools.length && { tools: step.tools.map(fn => ({type: "function", function: fn})) }),
   };
 }
 export interface ApiModel {
@@ -561,7 +561,7 @@ export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
       throw new AppError("API_MODEL", "请使用支持工具调用的对话模型。");
     const level = step.thinkingLevel ?? DEFAULT_CHAT_THINKING_LEVEL;
     if (!isChatThinkingLevel(level)) throw new AppError("API_THINKING", "思考强度无效。");
-    if (!Array.isArray(step.messages) || step.messages.length > 100 ||
+    if (!Array.isArray(step.messages) || step.messages.length > 260 ||
         !step.messages.some(m => m.role === "user") ||
         step.messages.some(m => !["system","user","assistant","tool"].includes(m.role) ||
           typeof m.text !== "string" || m.text.length > (m.role === "tool" ? 160000 : m.role === "system" ? 110000 : 20000) ||
@@ -570,7 +570,7 @@ export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
       throw new AppError("API_MESSAGES", "工具对话格式或长度不正确。");
     const images = step.messages.flatMap(m => m.images ?? []);
     if (images.length && (!model.capabilities.includes("vision") || !step.uploadConsent ||
-        images.length > 12 || images.some(url => typeof url !== "string" || url.length > 25 * 1024 * 1024 ||
+        images.length > 16 || images.some(url => typeof url !== "string" || url.length > 25 * 1024 * 1024 ||
         !/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(url))))
       throw new AppError("API_VISION", "请检查看图能力、附图数量或图片授权。");
     const google = service.protocol === "google-genai";
@@ -590,7 +590,7 @@ export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
       parts.filter(p => !p.thought && typeof p.text === "string").map(p => p.text).join("") : "";
     const raw = google ? (parts ?? []).filter((p: any) => p.functionCall) : message?.tool_calls ?? [];
     const invalid = () => new AppError("API_CHAT_RESPONSE", "模型返回的文本或工具调用格式不正确。");
-    if (!Array.isArray(raw) || raw.length > 24 || (!raw.length && !text.trim()) || text.length > 20000)
+    if (!Array.isArray(raw) || raw.length > 32 || (!raw.length && !text.trim()) || text.length > 20000)
       throw invalid();
     const ids = new Set<string>();
     const toolCalls = raw.map((entry, i): ToolCall => {

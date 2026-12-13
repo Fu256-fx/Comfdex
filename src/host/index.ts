@@ -1,4 +1,6 @@
 import { normalizeComfyUrl, defaultState, patchState, restoreState } from "../core/config";
+import { isCliEngine, requireCli } from "../core/cli-config";
+import { CliAdapter } from "../services/cli-adapter";
 import { AppError, readableError } from "../core/errors";
 import type { ChatProgress, ChatStopSignal } from "../core/prompt-chat";
 import { createUuid } from "../core/id";
@@ -12,13 +14,14 @@ import {
   ApiDiscoveryAdapter,
   credentialStorageKey,
 } from "../services/api-center";
-import type { HostInfo, StoredState } from "../types";
+import type { AppConfig, HostInfo, StoredState } from "../types";
 import { captureInput, inspectDocument, readInput } from "./images";
 import { defaultImageInput } from "../core/image-input";
 import { SdpppPhotoshop } from "./sdppp";
 import { SdpppClientRuntimes } from "./sdppp-runtime";
 import { BasicJobs } from "./basic-jobs";
 import { AgentRunner, checkAgentStop } from "./agent";
+import { runWebFetch, runWebSearch } from "./agent-web";
 import { uxpAgentAction } from "./uxp-agent";
 import { awaitAgentJob, cloudRequest, listCapabilities, localRequest } from "./agent-jobs";
 import { withPhotoshop } from "./photoshop-queue";
@@ -27,6 +30,7 @@ import { CloudJobs, type CloudStartResult } from "./cloud-jobs";
 import { ChatCache } from "./chat-cache";
 import { ReferenceImages } from "./reference-images";
 import { prepareRelightPreview } from "./relight-preview";
+import { prepareGlowPreview } from "./glow-preview";
 import { imageMime } from "../core/image-reference";
 import { encodeBase64 } from "../core/base64";
 import { configureApi } from "./api-config";
@@ -66,6 +70,7 @@ const chatCache = new ChatCache(imageCache, storage);
 const referenceImages = new ReferenceImages(imageCache, storage);
 let chatActive = 0;
 let relightPreparing = false;
+let glowPreparing = false;
 let relightModal: {
   view: any;
   dialog: any;
@@ -73,12 +78,26 @@ let relightModal: {
   latestState: any;
   action: "back" | "apply";
 } | null = null;
+let glowModal: {
+  view: any;
+  dialog: any;
+  payload: any;
+  latestState: any;
+  latestPreview: any;
+  action: "back" | "apply";
+} | null = null;
 const relightFullscreenAllowed = new Set([
   "relight.fullscreen.init",
   "relight.fullscreen.sync",
   "relight.fullscreen.finish",
 ]);
-function chatRequestStop() {
+const glowFullscreenAllowed = new Set([
+  "glow.fullscreen.init",
+  "glow.fullscreen.sync",
+  "glow.fullscreen.finish",
+  "glow.prepare",
+]);
+function chatRequestStop(cli: boolean) {
   let stopped = false;
   const callbacks = new Set<() => void>();
   const signal: ChatStopSignal = {
@@ -93,6 +112,7 @@ function chatRequestStop() {
     },
   };
   return {
+    cli,
     signal,
     abort() {
       if (stopped) return;
@@ -103,6 +123,22 @@ function chatRequestStop() {
   };
 }
 const chatRequests = new Map<string, ReturnType<typeof chatRequestStop>>();
+
+function cliBridge(config: AppConfig) {
+  requireCli(config.cliBridge);
+  if (!platform.cliBridge) throw new AppError("CLI_UNAVAILABLE", "当前环境不支持本地 CLI。");
+  return platform.cliBridge;
+}
+
+function cliAdapter(config: AppConfig) {
+  const bridge = cliBridge(config);
+  return new CliAdapter(config.cliBridge!, async (request, signal) => {
+    const latest = (await loadState()).config;
+    requireCli(latest.cliBridge);
+    checkAgentStop(signal);
+    return bridge.run({ ...request, config: latest.cliBridge }, signal);
+  });
+}
 let cacheChanging = false;
 const jobs = new BasicJobs(photoshop, sessionId, imageCache, colorWriteOptions);
 const cloudJobs = new CloudJobs(photoshop, imageCache, apiAdapter, platform.cloudOutput?.(sessionId));
@@ -117,6 +153,7 @@ const agent = new AgentRunner({
   async comfdex(name,args,signal,documentId) {
     const state = await loadState();
     const client = new ComfyClient(state.config.comfyUrl,sessionId);
+    if (state.config.localOnly) state.apiServices = [];
     if (name !== "comfdex_run_local_tool") {
       // Built-in catalogs may be present even when no credential was saved.
       const configured = await Promise.all(state.apiServices.map(async service =>
@@ -156,6 +193,17 @@ const agent = new AgentRunner({
     if (!args.autoWrite) return {id,message:result.message};
     const receipt = await cloudJobs.writeSelection(id,createUuid(),sessionId);
     return {id,layerId:receipt.layerId,documentId:receipt.documentId};
+  },
+  async web(name,args,signal) {
+    const state = await loadState();
+    if (state.config.localOnly)
+      throw new AppError("LOCAL_ONLY","仅本地模式已开启，联网搜索已禁用。");
+    checkAgentStop(signal);
+    if (name === "web_search")
+      return runWebSearch(String(args.query ?? ""), Number(args.count ?? 6), signal);
+    if (name === "web_fetch")
+      return runWebFetch(String(args.url ?? ""), Number(args.maxChars ?? 8000), signal);
+    throw new AppError("AGENT_TOOL","未知联网工具。");
   },
 });
 const filename = "comfdex-state-v1.json";
@@ -221,6 +269,8 @@ const allowed = new Set([
   "comfy.image.preview",
   "relight.prepare",
   "relight.fullscreen",
+  "glow.prepare",
+  "glow.fullscreen",
   "tasks.list",
   "tasks.cancel",
   "tasks.retry",
@@ -250,6 +300,7 @@ const allowed = new Set([
   "api.key.remove",
   "api.models",
   "api.chat",
+  "cli.detect",
   "agent.run",
   "agent.rollback",
   "workspace.cache.status",
@@ -367,6 +418,9 @@ async function saveState(payload: unknown): Promise<void> {
     }
     const file = await folder.createFile(filename, { overwrite: true });
     await file.write(JSON.stringify(state));
+    for (const request of chatRequests.values()) {
+      if (request.cli && !state.config.cliBridge?.enabled) request.abort();
+    }
   }
 }
 function saveApiService(payload: unknown) {
@@ -396,6 +450,18 @@ async function apiAdapter(id: string): Promise<ApiDiscoveryAdapter> {
     state.apiServices.map((item) => new URL(item.baseUrl).origin),
   );
 }
+async function chatMessages(messages: any[]) {
+  if (!Array.isArray(messages) || !messages.length || messages.length > 40 ||
+      messages.some(m => !["user","assistant","system"].includes(m?.role) ||
+        typeof m.text !== "string" || (m.images !== undefined &&
+          (!Array.isArray(m.images) || m.images.length > 4 || m.role !== "user"))) ||
+      messages.reduce((n,m) => n + m.text.length, 0) > 200000)
+    throw new AppError("API_MESSAGES","对话格式或大小不正确。");
+  return Promise.all(messages.map(async m => ({
+    role:m.role, text:m.text,
+    ...(m.images && {images:await Promise.all(m.images.map((name:string) => chatCache.image(name)))}),
+  })));
+}
 function tasksActive() {
   return jobs.hasActive() || cloudJobs.hasActive() || cloudSubmissions.size > 0;
 }
@@ -403,8 +469,15 @@ function taskList() {
   return { local: jobs.list(), cloud: cloudJobs.list() };
 }
 async function dispatch(op: string, payload: any, progress: (update: ChatProgress) => void, signal?: ChatStopSignal): Promise<unknown> {
+  const cli = (op === "api.chat" || op === "agent.run") && payload?.id === "cli";
+  if (op === "cli.detect" || cli) {
+    const { config } = await loadState();
+    const bridge = cliBridge(config);
+    if (op === "cli.detect") return bridge.detect(config.cliBridge!, signal);
+    if (!isCliEngine(payload.modelId)) throw new AppError("CLI_ENGINE", "请选择本地 CLI。");
+  }
   if (agentActive && ["tasks.clear","job.start","job.retry","tasks.retry","cloud.start",
-    "cloud.writeSelection","cloud.open","relight.prepare"].includes(op))
+    "cloud.writeSelection","cloud.open","relight.prepare","glow.prepare"].includes(op))
     throw new AppError("TASK_BUSY","请先完成或停止当前 Work 任务。");
   switch (op) {
     case "sdppp.inspect":
@@ -476,7 +549,7 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
     }
     case "relight.prepare": {
       if (
-        cacheChanging || relightPreparing || tasksActive()
+        cacheChanging || relightPreparing || glowPreparing || tasksActive()
       )
         throw new AppError("TASK_BUSY", "请先处理当前任务，再开始打光。");
       relightPreparing = true;
@@ -559,16 +632,111 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
         }
       }
     }
+    case "glow.prepare": {
+      if (
+        cacheChanging || relightPreparing || glowPreparing || tasksActive()
+      )
+        throw new AppError("TASK_BUSY", "请先处理当前任务，再开始准备影视辉光预览。");
+      glowPreparing = true;
+      chatActive++;
+      try {
+        const client = new ComfyClient(payload?.url, sessionId);
+        const catalog = await client.getNodes();
+        const supports16Bit = Boolean(
+          catalog.ComfdexLoadImage16 && catalog.ComfdexSaveImage16,
+        );
+        const capture =
+          payload?.capture?.image
+            ? payload.capture
+            : await captureInput(
+                photoshop,
+                sessionId,
+                { kind: "document", range: "document", mask: "none" },
+                client,
+                imageCache,
+                undefined,
+                { preserve16Bit: supports16Bit, skipPreview: true },
+              );
+        const preview = await prepareGlowPreview(
+          client,
+          capture.image,
+          capture.bitDepth,
+          {
+            matteMode: payload?.matteMode,
+            analysisMp: payload?.analysisMp,
+            maxEdge: payload?.maxEdge,
+          },
+          catalog,
+        );
+        return { capture: { ...capture, previewDataUrl: undefined }, preview };
+      } finally {
+        chatActive--;
+        glowPreparing = false;
+      }
+    }
+    case "glow.fullscreen": {
+      if (glowModal || relightModal)
+        throw new AppError("TASK_BUSY", "全屏预览窗口已打开。");
+      if (
+        typeof document === "undefined" ||
+        typeof (document as any).createElement !== "function" ||
+        !document.body
+      )
+        return { supported: false };
+      const uxpDialog: any = document.createElement("dialog");
+      if (typeof uxpDialog?.uxpShowModal !== "function")
+        return { supported: false };
+      uxpDialog.style.cssText =
+        "padding:0;margin:0;border:0;width:100%;height:100%;background:#12151b;display:flex;flex-direction:column;overflow:hidden;";
+      const modalView: any = document.createElement("webview");
+      modalView.style.cssText = "flex:1;width:100%;height:100%;border:0;";
+      modalView.setAttribute("src", "plugin:/webview/index.html#glow-fullscreen");
+      uxpDialog.appendChild(modalView);
+      document.body.appendChild(uxpDialog);
+      glowModal = {
+        view: modalView,
+        dialog: uxpDialog,
+        payload,
+        latestState: payload?.state,
+        latestPreview: payload?.preview,
+        action: "back",
+      };
+      const availW = Number((window as any).screen?.availWidth) || 1440;
+      const availH = Number((window as any).screen?.availHeight) || 900;
+      const width = Math.max(960, Math.min(1880, Math.round(availW * 0.92)));
+      const height = Math.max(640, Math.min(1140, Math.round(availH * 0.9)));
+      try {
+        await uxpDialog.uxpShowModal({
+          title: "Comfdex · 影视辉光全屏预览",
+          resize: "both",
+          size: { width, height },
+          minSize: { width: 820, height: 560 },
+        });
+        return {
+          supported: true,
+          action: glowModal?.action ?? "back",
+          state: glowModal?.latestState ?? payload?.state,
+          preview: glowModal?.latestPreview ?? payload?.preview,
+        };
+      } finally {
+        glowModal = null;
+        try {
+          uxpDialog.remove();
+        } catch {
+          /* Ignore detached modal cleanup errors. */
+        }
+      }
+    }
     case "tasks.list":
       return taskList();
     case "tasks.clear":
-      jobs.clearCompleted();
-      cloudJobs.clearCompleted();
+      jobs.clearFailed();
+      cloudJobs.clearFailed();
       return taskList();
     case "job.start":
       if (cacheChanging)
         throw new AppError("CACHE_BUSY", "正在清理或更换缓存，请稍后运行。");
-      if (relightPreparing) throw new AppError("TASK_BUSY", "请等待打光准备完成。");
+      if (relightPreparing || glowPreparing) throw new AppError("TASK_BUSY", "请等待预览准备完成。");
       currentEngine = "local";
       return jobs.enqueue(payload);
     case "job.get": {
@@ -588,7 +756,7 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
       if (kind !== "cloud" && kind !== "local")
         throw new AppError("TASK_INPUT", "任务类型无效。");
       if (op.endsWith(".retry")) {
-        if (cacheChanging || relightPreparing) throw new AppError("TASK_BUSY", "请稍后重试。");
+        if (cacheChanging || relightPreparing || glowPreparing) throw new AppError("TASK_BUSY", "请稍后重试。");
         currentEngine = kind;
         return kind === "cloud" ? cloudJobs.retry(id) : jobs.retry(id);
       }
@@ -603,7 +771,7 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
       if (cloudSubmissions.has(id)) return cloudSubmissions.get(id);
       if (cacheChanging)
         throw new AppError("CACHE_BUSY", "正在清理或更换缓存，请稍后运行。");
-      if (relightPreparing) throw new AppError("TASK_BUSY", "请等待打光准备完成。");
+      if (relightPreparing || glowPreparing) throw new AppError("TASK_BUSY", "请等待预览准备完成。");
       chatActive++;
       const work = (async () => {
         (await apiAdapter(payload?.serviceId)).validateImage(payload);
@@ -652,7 +820,7 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
       }
     }
     case "cloud.open":
-      if (cacheChanging || relightPreparing) throw new AppError("TASK_BUSY", "请稍后打开图片。");
+      if (cacheChanging || relightPreparing || glowPreparing) throw new AppError("TASK_BUSY", "请稍后打开图片。");
       return cloudJobs.open(payload?.id);
     case "cloud.save":
       if (platform.saveImage) {
@@ -661,7 +829,7 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
       }
       throw new AppError("OPERATION_INVALID", "请在 Photoshop 中打开并保存图片。");
     case "cloud.writeSelection": {
-      if (cacheChanging || relightPreparing)
+      if (cacheChanging || relightPreparing || glowPreparing)
         throw new AppError(
           "TASK_BUSY",
           "请等待当前任务或缓存操作完成后再回传图片。",
@@ -940,28 +1108,21 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
     }
     case "agent.rollback":
     case "agent.run": {
-      if (agentActive || cacheChanging || relightPreparing || tasksActive())
+      if (agentActive || cacheChanging || relightPreparing || glowPreparing || tasksActive())
         throw new AppError("TASK_BUSY","请等待任务和缓存操作完成后再使用 Work。");
       agentActive = true;
       chatActive++;
       try {
         if (op === "agent.rollback") return await agent.rollback(payload ?? {});
-        if (!Array.isArray(payload?.messages) || !payload.messages.length || payload.messages.length > 40 ||
-            payload.messages.some((m:any) => !["user","assistant","system"].includes(m?.role) ||
-              typeof m.text !== "string" || (m.images !== undefined &&
-                (!Array.isArray(m.images) || m.images.length > 4 || m.role !== "user"))) ||
-            payload.messages.reduce((n:number,m:any) => n+m.text.length,0) > 200000)
-          throw new AppError("API_MESSAGES","对话格式或大小不正确。");
-        const adapter = await apiAdapter(payload.id);
-        const service = (await loadState()).apiServices.find(s => s.id === payload.id);
+        const state = await loadState();
+        const adapter = cli ? cliAdapter(state.config) : await apiAdapter(payload?.id);
+        const service = state.apiServices.find(s => s.id === payload.id);
         const vision = service?.models.find(m => m.id === payload.modelId)?.capabilities.includes("vision");
         return await agent.run(adapter,{
-          modelId:payload.modelId,thinkingLevel:payload.thinkingLevel,vision:!!vision,
+          modelId:payload.modelId,thinkingLevel:payload.thinkingLevel,vision:cli || !!vision,
+          webEnabled:!state.config.localOnly && payload.webEnabled === true,
           uploadConsent:payload.uploadConsent === true,
-          messages:await Promise.all(payload.messages.map(async (m:any) => ({
-            role:m.role,text:m.text,
-            ...(m.images && {images:await Promise.all(m.images.map((name:string) => chatCache.image(name)))}),
-          }))),
+          messages:await chatMessages(payload.messages),
         },progress,signal);
       } finally {
         agentActive = false;
@@ -993,8 +1154,14 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
         throw new AppError("API_MESSAGES", "对话请求需要 1–40 条消息。");
       if (op === "api.chat") chatActive++;
       try {
-        const adapter = await apiAdapter(payload?.id);
+        const adapter = cli ? cliAdapter((await loadState()).config) : await apiAdapter(payload?.id);
         if (signal?.aborted) throw new AppError("CHAT_STOPPED", "已停止回复。");
+        if (adapter instanceof CliAdapter) {
+          return await adapter.executeChat({
+            kind:"chat", modelId:payload.modelId, uploadConsent:payload.uploadConsent === true,
+            messages:await chatMessages(payload.messages),
+          }, payload.stream ? progress : undefined, signal);
+        }
         const started = Date.now();
         try {
           const result =
@@ -1005,31 +1172,7 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
                     kind: "chat",
                     modelId: payload?.modelId,
                     thinkingLevel: payload?.thinkingLevel,
-                    messages: await Promise.all(
-                      (Array.isArray(payload?.messages)
-                        ? payload.messages
-                        : []
-                      ).map(async (message: any) => ({
-                        role: message?.role,
-                        text: message?.text,
-                        ...(message?.images !== undefined
-                          ? {
-                              images: await Promise.all(
-                                (Array.isArray(message.images) &&
-                                message.images.length <= 4
-                                  ? message.images
-                                  : (() => {
-                                      throw new AppError(
-                                        "CHAT_IMAGE",
-                                        "每条消息最多加入 4 张附图。",
-                                      );
-                                    })()
-                                ).map((name: string) => chatCache.image(name)),
-                              ),
-                            }
-                          : {}),
-                      })),
-                    ),
+                    messages: await chatMessages(payload.messages),
                     uploadConsent: payload?.uploadConsent === true,
                   },
                   payload?.stream === true ? progress : undefined,
@@ -1173,8 +1316,9 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
   }
 }
 async function onMessage(event: any): Promise<void> {
-  const isFullscreenView = !!relightModal && event.source === relightModal.view;
-  if (event.source !== view && !isFullscreenView) return;
+  const isRelightFullscreen = !!relightModal && event.source === relightModal.view;
+  const isGlowFullscreen = !!glowModal && event.source === glowModal.view;
+  if (event.source !== view && !isRelightFullscreen && !isGlowFullscreen) return;
   const message = event.data;
   if (
     !message ||
@@ -1183,7 +1327,69 @@ async function onMessage(event: any): Promise<void> {
     !/^cd-[0-9]+-[0-9]+$/.test(message.id)
   )
     return;
-  if (isFullscreenView) {
+  if (isGlowFullscreen) {
+    if (
+      message.direction !== "request" ||
+      !glowFullscreenAllowed.has(message.op)
+    )
+      return;
+    const modal = glowModal;
+    const response: Record<string, unknown> = {
+      channel: "comfdex:v1",
+      direction: "response",
+      id: message.id,
+      ok: true,
+    };
+    if (message.op === "glow.fullscreen.init") {
+      response.result = modal?.payload ?? null;
+    } else if (message.op === "glow.fullscreen.sync") {
+      if (modal && message.payload?.state) modal.latestState = message.payload.state;
+      if (modal && message.payload?.preview) modal.latestPreview = message.payload.preview;
+      response.result = { ok: true };
+    } else if (message.op === "glow.prepare") {
+      try {
+        const result = await dispatch(
+          "glow.prepare",
+          message.payload,
+          () => {},
+        );
+        if (modal && (result as any)?.preview)
+          modal.latestPreview = (result as any).preview;
+        response.result = result;
+      } catch (failure) {
+        response.ok = false;
+        response.error = {
+          code: failure instanceof AppError ? failure.code : "HOST_ERROR",
+          message: readableError(failure),
+        };
+      }
+    } else if (message.op === "glow.fullscreen.finish") {
+      if (modal) {
+        if (message.payload?.state) modal.latestState = message.payload.state;
+        if (message.payload?.preview) modal.latestPreview = message.payload.preview;
+        modal.action = message.payload?.action === "apply" ? "apply" : "back";
+      }
+      response.result = { ok: true };
+      try {
+        modal?.view?.postMessage(response, "*");
+      } catch {
+        /* Ignore closing webview errors. */
+      }
+      try {
+        modal?.dialog?.close();
+      } catch {
+        /* Ignore already-closed dialog errors. */
+      }
+      return;
+    }
+    try {
+      modal?.view?.postMessage(response, "*");
+    } catch {
+      /* Ignore closing webview errors. */
+    }
+    return;
+  }
+  if (isRelightFullscreen) {
     if (
       message.direction !== "request" ||
       !relightFullscreenAllowed.has(message.op)
@@ -1249,7 +1455,8 @@ export async function handleHostMessage(
     chatRequests.has(message.id)
   )
     return;
-  const controller = ["api.chat","agent.run"].includes(message.op) ? chatRequestStop() : undefined;
+  const controller = ["api.chat","agent.run","cli.detect"].includes(message.op)
+    ? chatRequestStop(message.op === "cli.detect" || message.payload?.id === "cli") : undefined;
   if (controller) chatRequests.set(message.id, controller);
   const response: Record<string, unknown> = {
     channel: "comfdex:v1",
@@ -1320,6 +1527,14 @@ entrypoints?.setup({
             /* Ignore dialog close errors during destroy. */
           }
           relightModal = null;
+        }
+        if (glowModal) {
+          try {
+            glowModal.dialog?.close();
+          } catch {
+            /* Ignore dialog close errors during destroy. */
+          }
+          glowModal = null;
         }
         view = null;
       },

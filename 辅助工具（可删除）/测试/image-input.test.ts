@@ -18,7 +18,8 @@ import {
   updateWorkflowInput,
 } from "../../src/core/workflow-document";
 import { tools, resolveToolWorkflow } from "../../src/ui/catalog";
-import type { ApiWorkflow, DocumentRef } from "../../src/types";
+import { validateWorkflow } from "../../src/core/workflows";
+import type { ApiWorkflow, DocumentRef, NodeCatalog } from "../../src/types";
 
 const document: DocumentRef = {
   id: 7,
@@ -309,10 +310,12 @@ test("basic tools resolve requested workflows and expose only explicitly declare
     "Qwen一键移除",
     "Comfdex统一编辑_FLUX3_Qwen",
     "Comfdex_Qwen2.1二次打光",
+    "Comfdex_影视辉光",
     "一键换衣",
   ].map((name) => ({ path: `${name}.json`, size: 1, modified: 1 }));
-  assert.equal(tools.length, 7);
+  assert.equal(tools.length, 8);
   assert.equal(resolveToolWorkflow(tools.find(({ id }) => id === "relight")!, files)?.path, "Comfdex_Qwen2.1二次打光.json");
+  assert.equal(resolveToolWorkflow(tools.find(({ id }) => id === "glow")!, files)?.path, "Comfdex_影视辉光.json");
   assert.equal(resolveToolWorkflow(tools.find(({ id }) => id === "outfit")!, files)?.path, "一键换衣.json");
   assert.equal(
     resolveToolWorkflow(tools.find((tool) => tool.id === "cutout")!, files)
@@ -396,4 +399,52 @@ test("captured masks connect to mask consumers while keeping image RGB and the s
     undefined,
   );
   assert.equal(graph["1"].inputs.image, "original.png");
+});
+test("ComfdexLoadImage16 accepts newly uploaded filenames and file_path, and ComfdexSaveImage16 counts as output", () => {
+  const catalog: NodeCatalog = {
+    ComfdexLoadImage16: {
+      input: {
+        required: { image: [["", "old.png"]] },
+        optional: { file_path: ["STRING"] },
+      },
+      output: ["IMAGE", "MASK"],
+    },
+    ComfdexSaveImage16: {
+      output_node: true,
+      input: {
+        required: { images: ["IMAGE"], filename_prefix: ["STRING"] },
+      },
+      output: ["IMAGE"],
+    },
+  };
+  const uploadedGraph: ApiWorkflow = {
+    "1": {
+      class_type: "ComfdexLoadImage16",
+      inputs: { image: "fresh-upload-16bit.png", file_path: "" },
+    },
+    "2": {
+      class_type: "ComfdexSaveImage16",
+      inputs: { images: ["1", 0], filename_prefix: "Comfdex/16bit" },
+    },
+  };
+  const resUploaded = validateWorkflow(uploadedGraph, catalog);
+  assert.equal(resUploaded.valid, true, resUploaded.errors.join("; "));
+  assert.deepEqual(resUploaded.outputs, ["2"]);
+
+  const directPathGraph: ApiWorkflow = {
+    "1": {
+      class_type: "ComfdexLoadImage16",
+      inputs: { image: "", file_path: "D:/photos/master16.tif" },
+    },
+    "2": {
+      class_type: "ComfdexSaveImage16",
+      inputs: { images: ["1", 0], filename_prefix: "Comfdex/16bit" },
+    },
+  };
+  const resDirect = validateWorkflow(directPathGraph, catalog);
+  assert.equal(resDirect.valid, true, resDirect.errors.join("; "));
+
+  const offlineRes = validateWorkflow(uploadedGraph);
+  assert.equal(offlineRes.valid, true);
+  assert.deepEqual(offlineRes.outputs, ["2"]);
 });

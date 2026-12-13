@@ -4,6 +4,7 @@ import { readFile, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { HostPlatform } from "../host/platform";
+import { desktopCliBridge } from "./cli-bridge";
 import { DesktopPhotoshop } from "./photoshop";
 import { atomicWrite, desktopRuntimeTemp, openFolder, storage, workspaceCacheRoot } from "./storage";
 import { workspaceArtifacts } from "./workspace-cache";
@@ -105,6 +106,7 @@ function isProcessRunning(pid: number): boolean {
 }
 
 export const platform: HostPlatform = {
+  cliBridge: desktopCliBridge,
   async workspaceArtifacts(clear) {
     if (clear) {
       await waitForWorkflowRuntimes();

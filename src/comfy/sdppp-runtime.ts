@@ -207,7 +207,7 @@ export function installSdpppRuntime(app: any, transport = frameTransport()) {
         .filter(
           (n: any) =>
             n.mode === 0 &&
-            ["LoadImage", "LoadImageMask"].includes(n.type) &&
+            ["LoadImage", "ComfdexLoadImage16", "LoadImageMask"].includes(n.type) &&
             !title(n).startsWith("."),
         )
         .map((n: any) => ({
@@ -218,7 +218,7 @@ export function installSdpppRuntime(app: any, transport = frameTransport()) {
       outputs: all
         .filter(
           (n: any) =>
-            n.mode === 0 && ["SaveImage", "PreviewImage"].includes(n.type),
+            n.mode === 0 && ["SaveImage", "ComfdexSaveImage16", "PreviewImage"].includes(n.type),
         )
         .map((n: any) => ({ id: String(n.id), title: title(n), type: n.type })),
       canvasText: JSON.stringify(app.graph.serialize()),

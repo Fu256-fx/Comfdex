@@ -1,12 +1,14 @@
 import { AppError } from "./errors";
 import { createUuid } from "./id";
 
+export type PromptSkillCategory = "aesthetic" | "prompt";
 export interface PromptSkill {
   id: string;
   name: string;
   description: string;
   content: string;
   raw: string;
+  category?: PromptSkillCategory;
 }
 export interface ChatImage {
   name: string;
@@ -65,6 +67,7 @@ export interface ChatMessage {
   mode?: ChatMode;
   toolLogs?: ToolLog[];
   baseline?: TurnBaseline;
+  limitReached?: boolean;
   id: string;
   role: "user" | "assistant";
   text: string;
@@ -75,6 +78,7 @@ export interface ChatMessage {
 }
 export interface PromptConversation {
   mode?: ChatMode;
+  webSearch?: boolean;
   id: string;
   title: string;
   modelKey: string;
@@ -279,6 +283,7 @@ export function validateChatCache(value: unknown): ChatCacheData {
     if (
       !c ||
       !mode(c.mode) ||
+      (c.webSearch !== undefined && typeof c.webSearch !== "boolean") ||
       !text(c.id, 100) ||
       !c.id ||
       ids.has(c.id) ||
@@ -303,8 +308,9 @@ export function validateChatCache(value: unknown): ChatCacheData {
           !m ||
           !mode(m.mode) ||
           (m.baseline !== undefined && (m.role !== "assistant" || !validBaseline(m.baseline))) ||
+          (m.limitReached !== undefined && (m.role !== "assistant" || typeof m.limitReached !== "boolean")) ||
           (m.toolLogs !== undefined && (m.role !== "assistant" ||
-            !Array.isArray(m.toolLogs) || m.toolLogs.length > 100 ||
+            !Array.isArray(m.toolLogs) || m.toolLogs.length > 200 ||
             m.toolLogs.some(t => !t || !named(t.name, 100) || !named(t.label, 200) ||
               typeof t.ok !== "boolean" || !text(t.summary, 2000)))) ||
           !text(m.id, 100) ||
@@ -340,6 +346,7 @@ export function validateChatCache(value: unknown): ChatCacheData {
       : {}),
     conversations: data.conversations.map((c) => ({
       ...(c.mode && { mode: c.mode }),
+      ...(c.webSearch !== undefined && { webSearch: c.webSearch }),
       id: c.id,
       title: c.title,
       modelKey: c.modelKey,
@@ -355,6 +362,7 @@ export function validateChatCache(value: unknown): ChatCacheData {
       messages: c.messages.map((m) => ({
         ...(m.mode && { mode: m.mode }),
         ...(m.baseline && { baseline: copyBaseline(m.baseline) }),
+        ...(m.limitReached ? { limitReached: true } : {}),
         ...(m.toolLogs && { toolLogs: m.toolLogs.map(({name, label, ok, summary}) =>
           ({name, label, ok, summary})) }),
         id: m.id,

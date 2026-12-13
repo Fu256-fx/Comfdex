@@ -356,7 +356,7 @@ try {
 
   for (const name of ["manifest.json", "index.html", "host.js", "LICENSE", "THIRD_PARTY_NOTICES.md"])
     await cp(path.join(pluginRoot, name), path.join(pluginStage, name));
-  for (const name of ["icons", "licenses", "webview", "updater", "runtime"])
+  for (const name of ["icons", "licenses", "webview", "updater", "runtime", "cli"])
     await cp(path.join(pluginRoot, name), path.join(pluginStage, name), { recursive: true });
   await cp(desktopUnpacked, desktopStage, { recursive: true });
   await writeFile(path.join(guideStage, "新手说明书（1分钟学会）.html"), guideHtml, "utf8");

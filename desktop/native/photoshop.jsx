@@ -370,6 +370,8 @@ function write(config) {
 function agentSnapshot(config) {
     var a = config.args, ref = new ActionReference(), d = new ActionDescriptor();
     if (config.action === "snapshot_create") {
+        if (!app.documents.length && config.documentId !== undefined)
+            fail("PS_DOCUMENT_CHANGED", "本轮文档已关闭。");
         if (!app.documents.length) return null;
         if (config.documentId !== undefined && activeId("document") !== config.documentId)
             fail("PS_DOCUMENT_CHANGED", "活动文档已切换，请回到本轮原文档。");
@@ -381,7 +383,8 @@ function agentSnapshot(config) {
         d.putString(C("Nm  "), a.snapshotName);
         d.putEnumerated(C("Usng"), C("HstS"), C("FllD"));
         executeAction(C("Mk  "), d, DialogModes.NO);
-        return {documentId:activeId("document"), documentName:app.activeDocument.name, snapshotName:a.snapshotName};
+        return {documentId:activeId("document"), documentName:app.activeDocument.name, snapshotName:a.snapshotName,
+            layerIds:collectLayerIds(app.activeDocument.layers, [])};
     }
     var previous = app.documents.length ? app.activeDocument : null;
     for (var i = 0; i < app.documents.length; i++) {
@@ -596,8 +599,17 @@ function appearance(layer, a) {
     if (a.clipToLayer !== undefined && layer.grouped !== a.clipToLayer) layer.grouped = a.clipToLayer;
 }
 
+function ensureUnlockedLayer(doc, layer) {
+    if (!layer) fail("PS_LAYER", "请先选择目标图层。");
+    if (!layer.isBackgroundLayer) return layer;
+    doc.activeLayer = layer;
+    layer.isBackgroundLayer = false;
+    return doc.activeLayer;
+}
+
 function addAdjustment(doc, a) {
     var target = a.targetLayerId ? getLayer(doc, a.targetLayerId) : doc.activeLayer;
+    if (a.clipToLayer) target = ensureUnlockedLayer(doc, target);
     doc.activeLayer = target;
     var cls = a.kind === "solidColor" ? S("contentLayer") : C("AdjL");
     var value = adjustmentData(a), make = new ActionDescriptor();
@@ -667,11 +679,382 @@ function editText(doc, a) {
     return {layerId:layer.id, name:layer.name, text:layerInfo(layer).text};
 }
 
+function editAdjustment(doc, a) {
+    var layer = getLayer(doc, a.layerId, a.layerName);
+    doc.activeLayer = layer;
+    var cls = a.kind === "solidColor" ? S("contentLayer") : C("AdjL");
+    var value = adjustmentData(a);
+    var set = new ActionDescriptor(), current = new ActionReference();
+    current.putEnumerated(cls, C("Ordn"), C("Trgt"));
+    set.putReference(C("null"), current);
+    set.putObject(C("T   "), value.type, value.data);
+    executeAction(C("setd"), set, DialogModes.NO);
+    if (a.name !== undefined) layer.name = a.name;
+    appearance(layer, a);
+    return {layerId:layer.id, name:layer.name, kind:a.kind, edited:true};
+}
+
+function hasVisibleLayer(parent) {
+    for (var i = 0; i < parent.layers.length; i++) {
+        var layer = parent.layers[i];
+        if (layer.visible && (layer.typename !== "LayerSet" || hasVisibleLayer(layer))) return true;
+    }
+    return false;
+}
+
+function stampVisibleLayer(doc, name) {
+    if (!hasVisibleLayer(doc)) fail("PS_LAYER", "没有可盖印的可见图层。");
+    var top = doc.artLayers.add();
+    if (doc.layers.length && top.id !== doc.layers[0].id)
+        top.move(doc.layers[0], ElementPlacement.PLACEBEFORE);
+    doc.activeLayer = top;
+    var desc = new ActionDescriptor();
+    desc.putBoolean(C("Dplc"), true);
+    executeAction(C("MrgV"), desc, DialogModes.NO);
+    var stamped = doc.activeLayer;
+    if (name) stamped.name = name;
+    return stamped;
+}
+
+function prepareFilterTarget(doc, a, defaultName) {
+    var layer = a.stampVisible
+        ? stampVisibleLayer(doc, a.name || defaultName)
+        : (a.layerId !== undefined || a.layerName !== undefined)
+            ? getLayer(doc, a.layerId, a.layerName)
+            : doc.activeLayer;
+    if (a.clipToLayer) layer = ensureUnlockedLayer(doc, layer);
+    doc.activeLayer = layer;
+    var smart = a.asSmartFilter !== false;
+    if (smart && layer.kind !== LayerKind.SMARTOBJECT) {
+        executeAction(S("newPlacedLayer"), new ActionDescriptor(), DialogModes.NO);
+        layer = doc.activeLayer;
+    }
+    if (!a.stampVisible && a.name !== undefined) layer.name = a.name;
+    return {layer:layer, smart:smart};
+}
+
+function cameraRaw(doc, a) {
+    var prepared = prepareFilterTarget(doc, a, "Comfdex · Camera Raw");
+    var layer = prepared.layer;
+    var desc = new ActionDescriptor();
+    desc.putString(C("CMod"), "Filter");
+    desc.putEnumerated(C("Sett"), C("Sett"), C("Cst "));
+    if (a.temperature !== undefined || a.tint !== undefined) {
+        desc.putEnumerated(C("WBal"), C("WBal"), C("Cst "));
+    }
+    var applied = [];
+    if (a.exposure !== undefined) {
+        desc.putDouble(C("Ex12"), Number(a.exposure));
+        applied.push("exposure");
+    }
+    var intMap = [
+        ["temperature", "Temp"], ["tint", "Tint"], ["contrast", "Cr12"],
+        ["highlights", "Hi12"], ["shadows", "Sh12"], ["whites", "Wh12"], ["blacks", "Bk12"],
+        ["texture", "CrTx"], ["clarity", "Cl12"], ["dehaze", "Dhze"],
+        ["vibrance", "Vibr"], ["saturation", "Strt"],
+        ["shadowHue", "STSH"], ["shadowSaturation", "STSS"],
+        ["highlightHue", "STHH"], ["highlightSaturation", "STHS"], ["colorBalance", "STBA"],
+        ["sharpening", "Shrp"], ["luminanceNoiseReduction", "LNR "], ["colorNoiseReduction", "CNR "],
+        ["grainAmount", "Grna"], ["grainSize", "Grns"], ["grainRoughness", "Grnf"],
+        ["vignetteAmount", "PCVA"]
+    ];
+    for (var i = 0; i < intMap.length; i++) {
+        var key = intMap[i][0], cid = intMap[i][1];
+        if (a[key] !== undefined) {
+            desc.putInteger(C(cid), Math.round(Number(a[key])));
+            applied.push(key);
+        }
+    }
+    var hslGroups = [["hslHue", "HA_"], ["hslSaturation", "SA_"], ["hslLuminance", "LA_"]];
+    var hslColors = [
+        ["red", "R"], ["orange", "O"], ["yellow", "Y"], ["green", "G"],
+        ["aqua", "A"], ["blue", "B"], ["purple", "P"], ["magenta", "M"]
+    ];
+    for (var g = 0; g < hslGroups.length; g++) {
+        var obj = a[hslGroups[g][0]];
+        if (!obj) continue;
+        for (var c = 0; c < hslColors.length; c++) {
+            var cname = hslColors[c][0], suffix = hslColors[c][1];
+            if (obj[cname] !== undefined) {
+                desc.putInteger(C(hslGroups[g][1] + suffix), Math.round(Number(obj[cname])));
+                applied.push(hslGroups[g][0] + "." + cname);
+            }
+        }
+    }
+    if (!applied.length) fail("PS_ACR", "请至少指定一项 Camera Raw 调整参数。");
+    executeAction(S("Adobe Camera Raw Filter"), desc, DialogModes.NO);
+    appearance(layer, a);
+    return {layerId:layer.id, name:layer.name, smartFilter:prepared.smart, applied:applied};
+}
+
+function applyFilter(doc, a) {
+    var prepared = prepareFilterTarget(doc, a, "Comfdex · " + a.kind);
+    var layer = prepared.layer;
+    var desc = new ActionDescriptor();
+    if (a.kind === "gaussianBlur") {
+        desc.putUnitDouble(C("Rds "), C("#Pxl"), a.radius === undefined ? 5 : Number(a.radius));
+        executeAction(C("GsnB"), desc, DialogModes.NO);
+    } else if (a.kind === "motionBlur") {
+        desc.putInteger(C("Angl"), a.angle === undefined ? 0 : Math.round(Number(a.angle)));
+        desc.putUnitDouble(C("Dstn"), C("#Pxl"), a.distance === undefined ? 20 : Number(a.distance));
+        executeAction(C("MtnB"), desc, DialogModes.NO);
+    } else if (a.kind === "surfaceBlur") {
+        desc.putUnitDouble(C("Rds "), C("#Pxl"), a.radius === undefined ? 8 : Number(a.radius));
+        desc.putInteger(C("Thsh"), a.threshold === undefined ? 15 : Math.round(Number(a.threshold)));
+        executeAction(S("surfaceBlur"), desc, DialogModes.NO);
+    } else if (a.kind === "highPass") {
+        desc.putUnitDouble(C("Rds "), C("#Pxl"), a.radius === undefined ? 2.5 : Number(a.radius));
+        executeAction(C("HghP"), desc, DialogModes.NO);
+    } else if (a.kind === "unsharpMask") {
+        desc.putUnitDouble(C("Amnt"), C("#Prc"), a.amount === undefined ? 80 : Number(a.amount));
+        desc.putUnitDouble(C("Rds "), C("#Pxl"), a.radius === undefined ? 1.5 : Number(a.radius));
+        desc.putInteger(C("Thsh"), a.threshold === undefined ? 0 : Math.round(Number(a.threshold)));
+        executeAction(C("UnsM"), desc, DialogModes.NO);
+    } else if (a.kind === "addNoise") {
+        desc.putEnumerated(C("Dstr"), C("Dstr"), a.distribution === "uniform" ? C("Unfr") : C("Gsn "));
+        desc.putUnitDouble(C("Nose"), C("#Prc"), a.amount === undefined ? 3 : Number(a.amount));
+        desc.putBoolean(C("Mnch"), a.monochromatic !== false);
+        executeAction(C("AdNs"), desc, DialogModes.NO);
+    } else fail("PS_FILTER", "不支持该滤镜类型。");
+    appearance(layer, a);
+    return {layerId:layer.id, name:layer.name, kind:a.kind, smartFilter:prepared.smart};
+}
+
+function listActions() {
+    var sets = [];
+    for (var i = 1; i <= 100; i++) {
+        var setRef = new ActionReference();
+        setRef.putIndex(C("ASet"), i);
+        var setDesc;
+        try { setDesc = executeActionGet(setRef); } catch (_) { break; }
+        var setName = setDesc.getString(C("Nm  "));
+        var count = setDesc.getInteger(C("NmbC"));
+        var actions = [];
+        for (var j = 1; j <= count && j <= 200; j++) {
+            var actRef = new ActionReference();
+            actRef.putIndex(C("Actn"), j);
+            actRef.putIndex(C("ASet"), i);
+            try { actions.push(executeActionGet(actRef).getString(C("Nm  "))); } catch (_) {}
+        }
+        sets.push({name:setName, actions:actions});
+    }
+    return {sets:sets};
+}
+
+function playAction(doc, a) {
+    if (a.layerId !== undefined || a.layerName !== undefined) {
+        doc.activeLayer = getLayer(doc, a.layerId, a.layerName);
+    }
+    app.doAction(a.actionName, a.actionSet);
+    return {actionSet:a.actionSet, actionName:a.actionName, played:true, layerId:activeId("layer")};
+}
+
+function selectionMask(doc, a) {
+    if (a.layerId !== undefined || a.layerName !== undefined) {
+        doc.activeLayer = getLayer(doc, a.layerId, a.layerName);
+    }
+    var op = a.action;
+    if (op === "selectSubject") {
+        var sd = new ActionDescriptor();
+        sd.putBoolean(S("sampleAllLayers"), false);
+        executeAction(S("autoCutout"), sd, DialogModes.NO);
+    } else if (op === "selectSky") {
+        executeAction(S("selectSky"), new ActionDescriptor(), DialogModes.NO);
+    } else if (op === "selectAll") {
+        doc.selection.selectAll();
+    } else if (op === "deselect") {
+        doc.selection.deselect();
+    } else if (op === "invertSelection") {
+        doc.selection.invert();
+    } else if (op === "feather") {
+        doc.selection.feather(Number(a.radius));
+    } else if (op === "expand") {
+        doc.selection.expand(UnitValue(Number(a.pixels), "px"));
+    } else if (op === "contract") {
+        doc.selection.contract(UnitValue(Number(a.pixels), "px"));
+    } else if (op === "rectSelection") {
+        doc.selection.select([
+            [a.x, a.y], [a.x + a.width, a.y],
+            [a.x + a.width, a.y + a.height], [a.x, a.y + a.height]
+        ]);
+    } else if (op === "addMask") {
+        var layer = ensureUnlockedLayer(doc, doc.activeLayer);
+        var ref = new ActionReference();
+        ref.putIdentifier(C("Lyr "), layer.id);
+        var info = executeActionGet(ref);
+        if (info.hasKey(S("hasUserMask")) && info.getBoolean(S("hasUserMask")))
+            selectionMask(doc, {action:"deleteMask"});
+        var mode = a.mode || "revealSelection", selected = selectionBounds(doc);
+        if (!selected || !selected.width || !selected.height) {
+            if (mode === "revealSelection") mode = "revealAll";
+            if (mode === "hideSelection") mode = "hideAll";
+        }
+        var md = new ActionDescriptor(), mr = new ActionReference();
+        md.putClass(C("Nw  "), C("Chnl"));
+        mr.putEnumerated(C("Chnl"), C("Chnl"), C("Msk "));
+        md.putReference(C("At  "), mr);
+        var modeMap = {revealSelection:C("RvlS"), hideSelection:C("HdSl"), revealAll:C("RvlA"), hideAll:C("HdAl")};
+        md.putEnumerated(C("Usng"), C("UsrM"), modeMap[mode]);
+        executeAction(C("Mk  "), md, DialogModes.NO);
+        return {action:op, layerId:layer.id, mode:mode};
+    } else if (op === "invertMask") {
+        var sr = new ActionReference(), sdesc = new ActionDescriptor();
+        sr.putEnumerated(C("Chnl"), C("Chnl"), C("Msk "));
+        sdesc.putReference(C("null"), sr);
+        sdesc.putBoolean(C("MkVs"), false);
+        executeAction(C("slct"), sdesc, DialogModes.NO);
+        executeAction(C("Invr"), new ActionDescriptor(), DialogModes.NO);
+    } else if (op === "deleteMask") {
+        var dr = new ActionReference(), ddesc = new ActionDescriptor();
+        dr.putEnumerated(C("Chnl"), C("Chnl"), C("Msk "));
+        ddesc.putReference(C("null"), dr);
+        ddesc.putBoolean(C("Aply"), false);
+        executeAction(C("Dlt "), ddesc, DialogModes.NO);
+    } else fail("PS_MASK", "未知的选区或蒙版操作。");
+    return {action:op, layerId:activeId("layer")};
+}
+
+function layerStyle(doc, a) {
+    var layer = ensureUnlockedLayer(doc, getLayer(doc, a.layerId, a.layerName));
+    doc.activeLayer = layer;
+    if (a.clearAll) {
+        var clr = new ActionDescriptor(), cref = new ActionReference();
+        cref.putEnumerated(C("Lyr "), C("Ordn"), C("Trgt"));
+        clr.putReference(C("null"), cref);
+        executeAction(S("clearAllLayerEffects"), clr, DialogModes.NO);
+        return {layerId:layer.id, name:layer.name, cleared:true};
+    }
+    var lefx = new ActionDescriptor();
+    lefx.putUnitDouble(C("Scl "), C("#Prc"), 100);
+    if (a.dropShadow) {
+        var s = a.dropShadow, ds = new ActionDescriptor();
+        ds.putBoolean(C("enab"), true);
+        ds.putBoolean(S("present"), true);
+        ds.putBoolean(S("showInDialog"), true);
+        ds.putEnumerated(C("Md  "), C("BlnM"), C("Mltp"));
+        ds.putObject(C("Clr "), C("RGBC"), rgbData(s.colorHex || "#000000"));
+        ds.putUnitDouble(C("Opct"), C("#Prc"), s.opacity === undefined ? 45 : Number(s.opacity));
+        ds.putBoolean(C("uglg"), false);
+        ds.putUnitDouble(C("lagl"), C("#Ang"), s.angle === undefined ? 120 : Number(s.angle));
+        ds.putUnitDouble(C("Dstn"), C("#Pxl"), s.distance === undefined ? 12 : Number(s.distance));
+        ds.putUnitDouble(C("Ckmt"), C("#Pxl"), s.spread === undefined ? 0 : Number(s.spread));
+        ds.putUnitDouble(C("blur"), C("#Pxl"), s.size === undefined ? 18 : Number(s.size));
+        ds.putUnitDouble(C("Nose"), C("#Prc"), 0);
+        ds.putBoolean(C("AntA"), false);
+        lefx.putObject(C("DrSh"), C("DrSh"), ds);
+    }
+    if (a.outerGlow) {
+        var g = a.outerGlow, og = new ActionDescriptor();
+        og.putBoolean(C("enab"), true);
+        og.putBoolean(S("present"), true);
+        og.putBoolean(S("showInDialog"), true);
+        og.putEnumerated(C("Md  "), C("BlnM"), C("Scrn"));
+        og.putObject(C("Clr "), C("RGBC"), rgbData(g.colorHex || "#FFFFFF"));
+        og.putUnitDouble(C("Opct"), C("#Prc"), g.opacity === undefined ? 60 : Number(g.opacity));
+        og.putEnumerated(C("GlwT"), C("BETE"), C("SfBL"));
+        og.putUnitDouble(C("Ckmt"), C("#Pxl"), g.spread === undefined ? 0 : Number(g.spread));
+        og.putUnitDouble(C("blur"), C("#Pxl"), g.size === undefined ? 16 : Number(g.size));
+        og.putUnitDouble(C("Nose"), C("#Prc"), 0);
+        lefx.putObject(C("OrGl"), C("OrGl"), og);
+    }
+    if (a.stroke) {
+        var st = a.stroke, fr = new ActionDescriptor();
+        var posMap = {outside:C("OutF"), inside:C("InsF"), center:C("CtrF")};
+        fr.putBoolean(C("enab"), true);
+        fr.putBoolean(S("present"), true);
+        fr.putBoolean(S("showInDialog"), true);
+        fr.putEnumerated(C("Styl"), C("FStl"), posMap[st.position || "outside"] || C("OutF"));
+        fr.putEnumerated(C("PntT"), C("FrFl"), C("SClr"));
+        fr.putEnumerated(C("Md  "), C("BlnM"), C("Nrml"));
+        fr.putUnitDouble(C("Opct"), C("#Prc"), st.opacity === undefined ? 100 : Number(st.opacity));
+        fr.putUnitDouble(C("Sz  "), C("#Pxl"), st.size === undefined ? 3 : Number(st.size));
+        fr.putObject(C("Clr "), C("RGBC"), rgbData(st.colorHex || "#FFFFFF"));
+        lefx.putObject(C("FrFX"), C("FrFX"), fr);
+    }
+    if (a.gradientOverlay) {
+        var gr = a.gradientOverlay, gf = new ActionDescriptor();
+        gf.putBoolean(C("enab"), true);
+        gf.putBoolean(S("present"), true);
+        gf.putBoolean(S("showInDialog"), true);
+        gf.putEnumerated(C("Md  "), C("BlnM"), S(gr.blendMode || "normal"));
+        gf.putUnitDouble(C("Opct"), C("#Prc"), gr.opacity === undefined ? 100 : Number(gr.opacity));
+        gf.putUnitDouble(C("Angl"), C("#Ang"), gr.angle === undefined ? 90 : Number(gr.angle));
+        gf.putEnumerated(C("Type"), C("GrdT"), C("Lnr "));
+        gf.putBoolean(C("Algn"), true);
+        gf.putUnitDouble(C("Scl "), C("#Prc"), 100);
+        var grad = new ActionDescriptor();
+        grad.putString(C("Nm  "), "Comfdex Gradient");
+        grad.putEnumerated(C("GrdF"), C("GrdF"), C("CstS"));
+        grad.putDouble(C("Intr"), 4096);
+        var clrs = new ActionList();
+        var c1 = new ActionDescriptor();
+        c1.putObject(C("Clr "), C("RGBC"), rgbData(gr.startHex || "#000000"));
+        c1.putEnumerated(C("Type"), C("Clry"), C("UsrS"));
+        c1.putInteger(C("Lctn"), 0);
+        c1.putInteger(C("Mdpn"), 50);
+        clrs.putObject(C("Clrt"), c1);
+        var c2 = new ActionDescriptor();
+        c2.putObject(C("Clr "), C("RGBC"), rgbData(gr.endHex || "#FFFFFF"));
+        c2.putEnumerated(C("Type"), C("Clry"), C("UsrS"));
+        c2.putInteger(C("Lctn"), 4096);
+        c2.putInteger(C("Mdpn"), 50);
+        clrs.putObject(C("Clrt"), c2);
+        grad.putList(C("Clrs"), clrs);
+        var trns = new ActionList();
+        var t1 = new ActionDescriptor();
+        t1.putUnitDouble(C("Opct"), C("#Prc"), 100);
+        t1.putInteger(C("Lctn"), 0);
+        t1.putInteger(C("Mdpn"), 50);
+        trns.putObject(C("TrnS"), t1);
+        var t2 = new ActionDescriptor();
+        t2.putUnitDouble(C("Opct"), C("#Prc"), 100);
+        t2.putInteger(C("Lctn"), 4096);
+        t2.putInteger(C("Mdpn"), 50);
+        trns.putObject(C("TrnS"), t2);
+        grad.putList(C("Trns"), trns);
+        gf.putObject(C("Grad"), C("Grdn"), grad);
+        lefx.putObject(C("GrFl"), C("GrFl"), gf);
+    }
+    var set = new ActionDescriptor(), ref = new ActionReference();
+    ref.putProperty(C("Prpr"), C("Lefx"));
+    ref.putEnumerated(C("Lyr "), C("Ordn"), C("Trgt"));
+    set.putReference(C("null"), ref);
+    set.putObject(C("T   "), C("Lefx"), lefx);
+    executeAction(C("setd"), set, DialogModes.NO);
+    return {layerId:layer.id, name:layer.name, styled:true};
+}
+
 function manageLayer(doc, a) {
-    var op = a.action, layer = op === "createGroup" ? doc.layerSets.add() : getLayer(doc,a.layerId,a.layerName);
+    var op = a.action;
+    if (op === "stampVisible") {
+        var stamped = stampVisibleLayer(doc, a.name || "Comfdex · 盖印");
+        appearance(stamped, a);
+        return {layerId:stamped.id, name:stamped.name, action:op};
+    }
+    var layer = op === "createGroup" ? doc.layerSets.add() : getLayer(doc,a.layerId,a.layerName);
+    if (a.clipToLayer || /^(translate|moveTo|scale|align|reorder)$/.test(op)) layer = ensureUnlockedLayer(doc, layer);
     var id = layer.id;
     doc.activeLayer = layer;
     if (op === "delete") { layer.remove(); return {deleted:true,layerId:id}; }
+    if (op === "convertToSmartObject") {
+        if (layer.kind !== LayerKind.SMARTOBJECT) {
+            executeAction(S("newPlacedLayer"), new ActionDescriptor(), DialogModes.NO);
+            layer = doc.activeLayer;
+        }
+        if (a.name !== undefined) layer.name = a.name;
+        appearance(layer, a);
+        return {layerId:layer.id, name:layer.name, action:op};
+    }
+    if (op === "rasterize") {
+        var rdesc = new ActionDescriptor(), rref = new ActionReference();
+        rref.putEnumerated(C("Lyr "), C("Ordn"), C("Trgt"));
+        rdesc.putReference(C("null"), rref);
+        executeAction(S("rasterizeLayer"), rdesc, DialogModes.NO);
+        layer = doc.activeLayer;
+        if (a.name !== undefined) layer.name = a.name;
+        appearance(layer, a);
+        return {layerId:layer.id, name:layer.name, action:op};
+    }
     if (op === "duplicate") layer = layer.duplicate();
     doc.activeLayer = layer;
     if (a.name !== undefined) layer.name = a.name;
@@ -696,6 +1079,10 @@ function manageLayer(doc, a) {
         var siblings = layer.parent.layers;
         var target = a.reorder === "front" ? siblings[0] :
             a.reorder === "back" ? siblings[siblings.length-1] : getLayer(doc,a.targetLayerId);
+        if (a.reorder === "below" && target.isBackgroundLayer) {
+            target = ensureUnlockedLayer(doc, target);
+            doc.activeLayer = layer;
+        }
         var before = a.reorder === "front" || a.reorder === "above" ||
             (a.reorder === "back" && target.isBackgroundLayer);
         if (target.id !== layer.id) layer.move(target, before ? ElementPlacement.PLACEBEFORE : ElementPlacement.PLACEAFTER);
@@ -704,25 +1091,398 @@ function manageLayer(doc, a) {
     return {layerId:layer.id, name:layer.name, action:op};
 }
 
+function batchLayers(doc, a) {
+    var results = [];
+    for (var i = 0; i < a.operations.length; i++) {
+        results.push(manageLayer(doc, a.operations[i]));
+    }
+    return {results:results};
+}
+
+// Photoshop ActionJSON uses $ followed by four characters for legacy IDs.
+function actionID(name) {
+    return name.length === 5 && name.charAt(0) === "$" ? C(name.substring(1)) : S(name);
+}
+
+function actionJsonToReference(arr) {
+    var ref = new ActionReference();
+    if (!(arr instanceof Array)) arr = [arr];
+    for (var i = 0; i < arr.length; i++) {
+        var item = arr[i], cls = actionID(item._ref || item._class || "property");
+        if (item._property !== undefined) ref.putProperty(cls, actionID(item._property));
+        else if (item._id !== undefined) ref.putIdentifier(cls, item._id);
+        else if (item._name !== undefined) ref.putName(cls, item._name);
+        else if (item._index !== undefined) ref.putIndex(cls, item._index);
+        else if (item._offset !== undefined) ref.putOffset(cls, item._offset);
+        else if (item._enum !== undefined) ref.putEnumerated(cls, actionID(item._enum), actionID(item._value));
+        else ref.putClass(cls);
+    }
+    return ref;
+}
+
+// Descriptor puts take a key; list puts take just the value. Native
+// ExtendScript methods do not reliably implement Function.apply.
+function putActionValue(out, key, v, asDouble) {
+    var list = key === null, n, value;
+    if (typeof v === "boolean") {
+        if (list) out.putBoolean(v); else out.putBoolean(key, v);
+    } else if (typeof v === "string") {
+        if (list) out.putString(v); else out.putString(key, v);
+    } else if (typeof v === "number") {
+        if (!asDouble && Math.floor(v) === v && v >= -2147483648 && v <= 2147483647) {
+            if (list) out.putInteger(v); else out.putInteger(key, v);
+        } else {
+            if (list) out.putDouble(v); else out.putDouble(key, v);
+        }
+    } else if (v instanceof Array) {
+        value = actionJsonToList(v);
+        if (list) out.putList(value); else out.putList(key, value);
+    } else if (v._ref !== undefined) {
+        value = actionJsonToReference(v);
+        if (list) out.putReference(value); else out.putReference(key, value);
+    } else if (v._class !== undefined) {
+        n = actionID(v._class);
+        if (list) out.putClass(n); else out.putClass(key, n);
+    } else if (v._unit !== undefined) {
+        n = actionID(v._unit);
+        if (list) out.putUnitDouble(n, v._value); else out.putUnitDouble(key, n, v._value);
+    } else if (v._enum !== undefined) {
+        n = actionID(v._enum);
+        value = actionID(v._value);
+        if (list) out.putEnumerated(n, value); else out.putEnumerated(key, n, value);
+    } else {
+        n = actionID(v._obj || "object");
+        value = actionJsonToDescriptor(v);
+        if (list) out.putObject(n, value); else out.putObject(key, n, value);
+    }
+}
+
+function actionJsonToList(arr) {
+    var list = new ActionList();
+    for (var i = 0; i < arr.length; i++) putActionValue(list, null, arr[i], false);
+    return list;
+}
+
+function actionJsonToDescriptor(obj) {
+    var desc = new ActionDescriptor();
+    for (var key in obj) {
+        if (!obj.hasOwnProperty(key) || key === "_obj" || key === "_options" || key === "_isCommand") continue;
+        var v = obj[key];
+        if (key === "_target") desc.putReference(C("null"), actionJsonToReference(v));
+        else if (v instanceof Array && v.length && v[0]._ref)
+            desc.putReference(actionID(key), actionJsonToReference(v));
+        else putActionValue(desc, actionID(key), v, obj._obj === "RGBColor");
+    }
+    return desc;
+}
+
+function actionNameForID(id) {
+    var name = safeRead(function () { return typeIDToStringID(id); }, "");
+    return name || "$" + typeIDToCharID(id);
+}
+
+function actionResultValue(d, k, depth) {
+    var t = d.getType(k), types = DescValueType;
+    if (t === types.BOOLEANTYPE) return d.getBoolean(k);
+    if (t === types.STRINGTYPE) return d.getString(k);
+    if (t === types.INTEGERTYPE) return d.getInteger(k);
+    if (t === types.LARGEINTEGERTYPE) return d.getLargeInteger(k);
+    if (t === types.DOUBLETYPE) return d.getDouble(k);
+    if (t === types.UNITDOUBLE) return {_unit:actionNameForID(d.getUnitDoubleType(k)), _value:d.getUnitDoubleValue(k)};
+    if (t === types.ENUMERATEDTYPE) return {_enum:actionNameForID(d.getEnumerationType(k)), _value:actionNameForID(d.getEnumerationValue(k))};
+    if (t === types.CLASSTYPE) return {_class:actionNameForID(d.getClass(k))};
+    if (t === types.OBJECTTYPE) {
+        var obj = actionResult(d.getObjectValue(k), false, depth + 1);
+        obj._obj = actionNameForID(d.getObjectType(k));
+        return obj;
+    }
+    if (t === types.LISTTYPE) return actionResult(d.getList(k), true, depth + 1);
+    return null;
+}
+
+function actionResult(d, list, depth) {
+    var result = list ? [] : {};
+    if (!d || depth > 32) return result;
+    for (var i = 0; i < d.count; i++) {
+        var k = list ? i : d.getKey(i);
+        var name = list ? i : actionNameForID(k);
+        try { result[name] = actionResultValue(d, k, depth); }
+        catch (_) { result[name] = null; }
+    }
+    return result;
+}
+
+function executeJson(command) {
+    if (command._obj === "get") return executeActionGet(actionJsonToReference(command._target));
+    var event = command._obj === "batchMultiGet" ? "multiGet" : command._obj;
+    return executeAction(actionID(event), actionJsonToDescriptor(command), DialogModes.NO);
+}
+
+function batchPlay(doc, a) {
+    var results = [];
+    for (var i = 0; i < a.commands.length; i++) {
+        var cmd = a.commands[i];
+        if (a.readOnly && cmd._obj !== "get" && cmd._obj !== "batchMultiGet")
+            fail("PS_AGENT", "只读命令只能查询属性。");
+        var reply = executeJson(cmd);
+        if (!a.readOnly && (!app.documents.length || app.activeDocument.id !== doc.id))
+            fail("PS_DOCUMENT_CHANGED", "批处理期间活动文档已切换。");
+        results.push(actionResult(reply, false, 0));
+    }
+    return {results:results};
+}
+
+function listFonts(a) {
+    var query = (a.query || "").toLowerCase(), fonts = [], matched = 0;
+    var all = app.fonts, total = all.length;
+    for (var i = 0; i < total; i++) {
+        var f = all[i], name = f.name, family = f.family, post = f.postScriptName;
+        if (query && name.toLowerCase().indexOf(query) < 0 && family.toLowerCase().indexOf(query) < 0 &&
+            post.toLowerCase().indexOf(query) < 0) continue;
+        matched++;
+        if (fonts.length < (a.limit || 80)) fonts.push({name:name, family:family, postScriptName:post, style:f.style});
+    }
+    return {total:total, matched:matched, fonts:fonts};
+}
+
+function documentAction(config) {
+    var a = config.args, docs = [], found = null, i, d;
+    if (a.action === "listDocuments" || a.action === "switchDocument") {
+        for (i = 0; i < app.documents.length; i++) {
+            d = app.documents[i];
+            if (a.action === "listDocuments") {
+                docs.push({id:d.id, name:d.name, width:px(d.width), height:px(d.height)});
+            } else if (a.documentId ? d.id === a.documentId : d.name === a.name) {
+                if (found) fail("PS_DOCUMENT", "有多个同名文档，请使用文档 ID。");
+                found = d;
+            }
+        }
+        if (a.action === "listDocuments")
+            return {activeDocumentId:docs.length ? app.activeDocument.id : null, documents:docs};
+        if (!found) fail("PS_DOCUMENT", "找不到要切换的文档，请核对文档 ID。");
+        app.activeDocument = found;
+        if (app.activeDocument.id !== found.id) fail("PS_DOCUMENT_CHANGED", "未能切换到目标文档。");
+    } else {
+        executeJson(config.command);
+    }
+    d = app.activeDocument;
+    if (a.action === "resizeCanvas") return {documentId:d.id, width:px(d.width), height:px(d.height)};
+    return {documentId:d.id, name:d.name, width:px(d.width), height:px(d.height), resolution:d.resolution};
+}
+
+function createShape(doc, config) {
+    var a = config.args, base = doc.activeLayer;
+    if (a.clipToLayer) base = ensureUnlockedLayer(doc, base);
+    executeJson(config.command);
+    var layer = doc.activeLayer;
+    if (base && layer.id === base.id) fail("PS_LAYER", "未能创建形状图层。");
+    if (a.clipToLayer && (base.typename === "LayerSet" || layer.parent.id !== base.parent.id))
+        layer.move(base, ElementPlacement.PLACEBEFORE);
+    if (a.name) layer.name = a.name;
+    appearance(layer, a);
+    return {layerId:layer.id, name:layer.name, kind:a.kind};
+}
+
+function placeImage(doc, a) {
+    var file = new File(a.filePath);
+    if (!file.exists) fail("PS_FILE", "找不到要置入的图片。");
+    var base, box, i;
+    if (a.clipToLayerId) {
+        base = ensureUnlockedLayer(doc, getLayer(doc, a.clipToLayerId));
+        doc.activeLayer = base;
+        box = bounds(base.boundsNoEffects || base.bounds);
+    }
+    var previous = doc.activeLayer.id;
+    var desc = new ActionDescriptor();
+    desc.putPath(C("null"), file);
+    desc.putEnumerated(C("FTcs"), C("QCSt"), C("Qcsa"));
+    executeAction(S("placeEvent"), desc, DialogModes.NO);
+    var layer = doc.activeLayer;
+    if (layer.id === previous) fail("PS_LAYER", "未能置入图片。");
+    if (base) {
+        var siblings = base.parent.layers;
+        for (i = 0; i < siblings.length; i++) if (siblings[i].id === base.id) break;
+        if (i === 0 || siblings[i-1].id !== layer.id) layer.move(base, ElementPlacement.PLACEBEFORE);
+    }
+    var b = bounds(layer.bounds);
+    var w = a.width || (box && box.width), h = a.height || (box && box.height);
+    if (!b.width || !b.height || w === 0 || h === 0) fail("PS_LAYER", "置入图片或占位图层的边界为空。");
+    if (w || h) {
+        var sx = w ? w / b.width : h / b.height, sy = h ? h / b.height : sx;
+        if (a.fitMode !== "stretch") sx = sy = a.fitMode === "cover" ? Math.max(sx,sy) : Math.min(sx,sy);
+        layer.resize(100 * sx, 100 * sy, AnchorPosition.MIDDLECENTER);
+    }
+    b = bounds(layer.bounds);
+    var x = a.x !== undefined ? a.x : box && box.x;
+    var y = a.y !== undefined ? a.y : box && box.y;
+    var dx = x === undefined ? 0 : x - b.x + ((w || b.width) - b.width) / 2;
+    var dy = y === undefined ? 0 : y - b.y + ((h || b.height) - b.height) / 2;
+    if (dx || dy) layer.translate(dx, dy);
+    if (a.name) layer.name = a.name;
+    if (base) layer.grouped = true;
+    appearance(layer, a);
+    return {layerId:layer.id, name:layer.name};
+}
+
+function exportDocument(doc, a) {
+    var file = new File(a.outputPath), copy;
+    if (!file.parent.exists) fail("PS_FILE", "导出目录不存在。");
+    if (file.exists && a.overwrite !== true)
+        fail("PS_FILE_EXISTS", "目标文件已存在，请更换路径或确认后设置 overwrite: true。");
+    try {
+        if ((a.format === "jpg" || a.format === "webp") && doc.bitsPerChannel === BitsPerChannelType.SIXTEEN) {
+            copy = doc.duplicate();
+            copy.bitsPerChannel = BitsPerChannelType.EIGHT;
+        }
+        saveAgentCopy(copy || doc, a, file);
+    } finally {
+        if (copy) copy.close(SaveOptions.DONOTSAVECHANGES);
+    }
+    if (!file.exists) fail("PS_FILE", "未在指定路径找到导出文件，请检查路径和格式。");
+    return {outputPath:a.outputPath, format:a.format, documentId:doc.id};
+}
+
+function saveAgentCopy(doc, a, file) {
+    var options, quality = a.quality || 92;
+    if (a.format === "webp") {
+        var desc = new ActionDescriptor(), format = new ActionDescriptor();
+        format.putEnumerated(S("compression"), S("WebPCompression"), S("compressionLossy"));
+        format.putInteger(S("quality"), quality);
+        format.putBoolean(S("includeXMPData"), false);
+        format.putBoolean(S("includeEXIFData"), false);
+        format.putBoolean(S("includePsExtras"), false);
+        desc.putObject(C("As  "), S("WebPFormat"), format);
+        desc.putPath(C("In  "), file);
+        desc.putBoolean(C("Cpy "), true);
+        executeAction(C("save"), desc, DialogModes.NO);
+    } else {
+        if (a.format === "jpg") {
+            options = new JPEGSaveOptions();
+            options.quality = Math.round(quality * 12 / 100);
+        } else if (a.format === "png") {
+            options = new PNGSaveOptions();
+        } else if (a.format === "psd") {
+            options = new PhotoshopSaveOptions();
+            options.layers = true;
+        } else fail("PS_FILE", "不支持的导出格式。");
+        doc.saveAs(file, options, true, Extension.LOWERCASE);
+    }
+}
+
+function collectLayerIds(layers, ids) {
+    for (var i = 0; i < layers.length; i++) {
+        var layer = layers[i];
+        ids.push(layer.id);
+        if (layer.typename === "LayerSet") collectLayerIds(layer.layers, ids);
+    }
+    return ids;
+}
+
+function turnClipped(layer) {
+    var ref = new ActionReference();
+    ref.putIdentifier(C("Lyr "), layer.id);
+    var desc = executeActionGet(ref);
+    return desc.hasKey(S("group")) ? desc.getBoolean(S("group")) : !!layer.grouped;
+}
+
+function turnLayers(layers) {
+    var result = [];
+    for (var i = 0; i < layers.length; i++) {
+        var layer = layers[i];
+        result.push({id:layer.id, group:layer.typename === "LayerSet", clipped:turnClipped(layer)});
+    }
+    return result;
+}
+
+function checkTurnLayers(layers, expected) {
+    if (layers.length !== expected.length) fail("PS_LAYER", "图层数量已变化。");
+    for (var i = 0; i < layers.length; i++) {
+        if (layers[i].id !== expected[i].id || turnClipped(layers[i]) !== expected[i].clipped)
+            fail("PS_LAYER", "图层顺序或剪贴关系已变化。");
+    }
+}
+
+function groupTurn(doc, a) {
+    // Revalidate the entire stack after the round trip to the Desktop planner.
+    checkTurnLayers(doc.layers, a.roots);
+    for (var i = 0; i < a.commands.length; i++) executeJson(a.commands[i]);
+    var group = doc.activeLayer;
+    if (group.typename !== "LayerSet") fail("PS_LAYER", "未能创建图层组。");
+    group.name = a.name;
+    if (turnClipped(group) !== a.clipGroup)
+        executeJson({_obj:a.clipGroup ? "groupEvent" : "ungroup", _target:[{_ref:"layer", _id:group.id}]});
+    if (a.clipGroup) {
+        // Photoshop may release only the bottom child when grouping a clipped stack.
+        for (i = 0; i < group.layers.length; i++) {
+            var child = group.layers[i], expected = a.children[i];
+            if (expected && expected.id === child.id && !expected.clipped && turnClipped(child))
+                executeJson({_obj:"ungroup", _target:[{_ref:"layer", _id:child.id}]});
+        }
+    }
+    group.blendMode = BlendMode.PASSTHROUGH;
+    a.outer[a.first].id = group.id;
+    checkTurnLayers(group.layers, a.children);
+    checkTurnLayers(doc.layers, a.outer);
+    return {grouped:true, layerId:group.id};
+}
+
 var agentTask;
 function agentInHistory() {
     var config = agentTask.config, doc = agentTask.doc;
     try {
-        if (config.action === "add_adjustment_layer") agentTask.result = addAdjustment(doc, config.args);
+        if (config.action === "group_turn") agentTask.result = groupTurn(doc, config.args);
+        else if (config.action === "add_adjustment_layer") agentTask.result = addAdjustment(doc, config.args);
+        else if (config.action === "edit_adjustment_layer") agentTask.result = editAdjustment(doc, config.args);
+        else if (config.action === "camera_raw") agentTask.result = cameraRaw(doc, config.args);
+        else if (config.action === "apply_filter") agentTask.result = applyFilter(doc, config.args);
+        else if (config.action === "play_action") agentTask.result = playAction(doc, config.args);
+        else if (config.action === "selection_mask") agentTask.result = selectionMask(doc, config.args);
+        else if (config.action === "layer_style") agentTask.result = layerStyle(doc, config.args);
         else if (config.action === "match_color") agentTask.result = matchLayers(doc, config);
         else if (config.action === "edit_text_layer") agentTask.result = editText(doc, config.args);
         else if (config.action === "manage_layer") agentTask.result = manageLayer(doc, config.args);
+        else if (config.action === "batch_layers") agentTask.result = batchLayers(doc, config.args);
+        else if (config.action === "document") agentTask.result = documentAction(config);
+        else if (config.action === "create_shape") agentTask.result = createShape(doc, config);
+        else if (config.action === "place_image") agentTask.result = placeImage(doc, config.args);
+        else if (config.action === "batch_play") agentTask.result = batchPlay(doc, config.args);
     } catch (error) { agentTask.error = error; }
 }
 
 function agentDispatch(config) {
+    if (config.action !== "turn_layers" && config.action !== "group_turn") return agentOperation(config);
+    var previous = app.documents.length ? app.activeDocument : null;
+    try {
+        for (var i = 0; i < app.documents.length; i++) {
+            if (app.documents[i].id !== config.documentId) continue;
+            app.activeDocument = app.documents[i];
+            return agentOperation(config);
+        }
+        fail("PS_DOCUMENT_CHANGED", "本轮文档已关闭。");
+    } finally {
+        if (previous && app.activeDocument !== previous) app.activeDocument = previous;
+    }
+}
+
+function agentOperation(config) {
     var a = config.args;
     if (config.action === "snapshot_create" || config.action === "snapshot_restore") return agentSnapshot(config);
+    if (config.action === "list_actions") return listActions();
+    if (config.action === "list_fonts") return listFonts(a);
+    if (config.action === "document" && /^(create|switchDocument|listDocuments)$/.test(a.action))
+        return documentAction(config);
+    if (!app.documents.length && config.action === "batch_play" && a.readOnly && config.documentId === undefined)
+        return batchPlay(null, a);
+    if (!app.documents.length && config.documentId !== undefined)
+        fail("PS_DOCUMENT_CHANGED", "本轮文档已关闭。");
     if (!app.documents.length) fail("PS_DOCUMENT","请先打开 Photoshop 文档。");
     var doc = app.activeDocument;
     if (config.documentId !== undefined && activeId("document") !== config.documentId)
         fail("PS_DOCUMENT_CHANGED", "活动文档已切换，请回到本轮原文档。");
+    if (config.action === "turn_layers") return turnLayers(doc.layers);
     if (config.action === "scene_inspect") return inspectScene(doc);
+    if (config.action === "batch_play" && a.readOnly) return batchPlay(doc, a);
+    if (config.action === "export_document") return exportDocument(doc, a);
     if (config.action === "capture_preview") {
         var preview = previewImage(doc, config.image, a.layerId, false, a.selection);
         preview.documentId = activeId("document");
