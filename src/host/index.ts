@@ -13,10 +13,15 @@ import {
   credentialStorageKey,
 } from "../services/api-center";
 import type { HostInfo, StoredState } from "../types";
-import { captureInput, inspectDocument } from "./images";
+import { captureInput, inspectDocument, readInput } from "./images";
+import { defaultImageInput } from "../core/image-input";
 import { SdpppPhotoshop } from "./sdppp";
 import { SdpppClientRuntimes } from "./sdppp-runtime";
 import { BasicJobs } from "./basic-jobs";
+import { AgentRunner, checkAgentStop } from "./agent";
+import { uxpAgentAction } from "./uxp-agent";
+import { awaitAgentJob, cloudRequest, listCapabilities, localRequest } from "./agent-jobs";
+import { withPhotoshop } from "./photoshop-queue";
 import { ImageCache } from "./image-cache";
 import { CloudJobs, type CloudStartResult } from "./cloud-jobs";
 import { ChatCache } from "./chat-cache";
@@ -39,6 +44,7 @@ import { AutoUpdater } from "./auto-update";
 import { platform } from "./platform";
 const { entrypoints, storage, shell, photoshop } = platform;
 const autoUpdater = new AutoUpdater(storage, shell, platform.updater);
+if (platform.updater?.initiator === "desktop") void autoUpdater.cleanupStaging();
 const sdpppRuntimes = new SdpppClientRuntimes(
   storage,
   shell,
@@ -101,7 +107,57 @@ let cacheChanging = false;
 const jobs = new BasicJobs(photoshop, sessionId, imageCache, colorWriteOptions);
 const cloudJobs = new CloudJobs(photoshop, imageCache, apiAdapter, platform.cloudOutput?.(sessionId));
 let currentEngine: "local" | "cloud" = "local";
-let cloudSubmission: { id: string; work: Promise<CloudStartResult> } | undefined;
+const cloudSubmissions = new Map<string, Promise<CloudStartResult>>();
+let agentActive = false;
+const agent = new AgentRunner({
+  photoshop: (action,args,documentId) => withPhotoshop(photoshop, () =>
+    photoshop.external?.agentAction
+      ? photoshop.external.agentAction(action,args,documentId)
+      : uxpAgentAction(photoshop,action,args,documentId)),
+  async comfdex(name,args,signal,documentId) {
+    const state = await loadState();
+    const client = new ComfyClient(state.config.comfyUrl,sessionId);
+    if (name !== "comfdex_run_local_tool") {
+      // Built-in catalogs may be present even when no credential was saved.
+      const configured = await Promise.all(state.apiServices.map(async service =>
+        service.models.some(m => m.capabilities.some(c => c.startsWith("image-"))) &&
+        !!await readServiceCredential(storage.secureStorage,service)));
+      state.apiServices = state.apiServices.filter((_,i) => configured[i]);
+    }
+    checkAgentStop(signal);
+    if (name === "comfdex_list_capabilities") return listCapabilities(state,client,args);
+    if (name === "comfdex_run_local_tool") {
+      const request = await localRequest(state,client,args);
+      checkAgentStop(signal);
+      currentEngine = "local";
+      const {id} = await jobs.enqueue({...request,expectedDocumentId:documentId});
+      const result = await awaitAgentJob(id,() => jobs.list(),() => jobs.cancel(id),signal);
+      return {id,layerId:result.layerId,layerIds:result.layerIds,message:result.message};
+    }
+    if (name !== "comfdex_run_cloud_image") throw new AppError("AGENT_TOOL","未知工具。");
+    const request = cloudRequest(state,args);
+    (await apiAdapter(request.serviceId)).validateImage(request);
+    checkAgentStop(signal);
+    const captured = request.useSelection ? await referenceImages.captureSource(photoshop,sessionId) : undefined;
+    let source = captured?.source;
+    if (args.autoWrite && !request.useSelection) {
+      // Pin the write destination without encoding or uploading an input image.
+      const {document,region,mask} = await readInput(photoshop,sessionId,defaultImageInput());
+      source = {document,bounds:region,mask};
+    }
+    if (source && source.document.id !== documentId)
+      throw new AppError("PS_DOCUMENT_CHANGED","活动文档已切换，请回到本轮原文档。");
+    const images = request.useSelection && captured ? await referenceImages.load([captured.image.name]) : [];
+    checkAgentStop(signal);
+    currentEngine = "cloud";
+    const {id} = cloudJobs.start({...request,images},source ?? null,captured?.image);
+    const result = await awaitAgentJob(id,() => cloudJobs.list(),() => cloudJobs.end(id),signal);
+    checkAgentStop(signal);
+    if (!args.autoWrite) return {id,message:result.message};
+    const receipt = await cloudJobs.writeSelection(id,createUuid(),sessionId);
+    return {id,layerId:receipt.layerId,documentId:receipt.documentId};
+  },
+});
 const filename = "comfdex-state-v1.json";
 let view: any;
 let writeChain = Promise.resolve();
@@ -165,6 +221,10 @@ const allowed = new Set([
   "comfy.image.preview",
   "relight.prepare",
   "relight.fullscreen",
+  "tasks.list",
+  "tasks.cancel",
+  "tasks.retry",
+  "tasks.clear",
   "job.start",
   "job.get",
   "job.retry",
@@ -190,6 +250,10 @@ const allowed = new Set([
   "api.key.remove",
   "api.models",
   "api.chat",
+  "agent.run",
+  "agent.rollback",
+  "workspace.cache.status",
+  "workspace.cache.clear",
   "api.configure",
   "api.import",
   "api.minimax.switch",
@@ -332,10 +396,16 @@ async function apiAdapter(id: string): Promise<ApiDiscoveryAdapter> {
     state.apiServices.map((item) => new URL(item.baseUrl).origin),
   );
 }
-function active(job: ReturnType<typeof jobs.get>): boolean {
-  return !!job && !["completed", "failed", "cancelled"].includes(job.status);
+function tasksActive() {
+  return jobs.hasActive() || cloudJobs.hasActive() || cloudSubmissions.size > 0;
+}
+function taskList() {
+  return { local: jobs.list(), cloud: cloudJobs.list() };
 }
 async function dispatch(op: string, payload: any, progress: (update: ChatProgress) => void, signal?: ChatStopSignal): Promise<unknown> {
+  if (agentActive && ["tasks.clear","job.start","job.retry","tasks.retry","cloud.start",
+    "cloud.writeSelection","cloud.open","relight.prepare"].includes(op))
+    throw new AppError("TASK_BUSY","请先完成或停止当前 Work 任务。");
   switch (op) {
     case "sdppp.inspect":
       if (platform.inspect) return { suites: [], capabilities: [] };
@@ -406,7 +476,7 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
     }
     case "relight.prepare": {
       if (
-        cacheChanging || relightPreparing || active(jobs.get()) || active(cloudJobs.get())
+        cacheChanging || relightPreparing || tasksActive()
       )
         throw new AppError("TASK_BUSY", "请先处理当前任务，再开始打光。");
       relightPreparing = true;
@@ -489,34 +559,51 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
         }
       }
     }
+    case "tasks.list":
+      return taskList();
+    case "tasks.clear":
+      jobs.clearCompleted();
+      cloudJobs.clearCompleted();
+      return taskList();
     case "job.start":
       if (cacheChanging)
         throw new AppError("CACHE_BUSY", "正在清理或更换缓存，请稍后运行。");
-      if (cloudSubmission || active(cloudJobs.get()))
-        throw new AppError("TASK_BUSY", "请先处理当前云端任务。");
+      if (relightPreparing) throw new AppError("TASK_BUSY", "请等待打光准备完成。");
       currentEngine = "local";
-      return jobs.start(payload);
-    case "job.get":
-      return currentEngine === "cloud" ? cloudJobs.get() : jobs.get();
+      return jobs.enqueue(payload);
+    case "job.get": {
+      const local = jobs.get();
+      const cloud = cloudJobs.get();
+      if (jobs.hasActive() !== cloudJobs.hasActive())
+        return jobs.hasActive() ? local : cloud;
+      return currentEngine === "cloud" ? cloud ?? local : local ?? cloud;
+    }
     case "job.retry":
-      return currentEngine === "cloud"
-        ? cloudJobs.retry(payload?.id)
-        : jobs.retry(payload?.id);
     case "job.interrupt":
-      return currentEngine === "cloud"
-        ? cloudJobs.end(payload?.id)
-        : jobs.interrupt(payload?.id);
+    case "tasks.cancel":
+    case "tasks.retry": {
+      const id = payload?.id;
+      const kind = op.startsWith("tasks.") ? payload?.kind :
+        cloudJobs.list().some((task) => task.id === id) ? "cloud" : "local";
+      if (kind !== "cloud" && kind !== "local")
+        throw new AppError("TASK_INPUT", "任务类型无效。");
+      if (op.endsWith(".retry")) {
+        if (cacheChanging || relightPreparing) throw new AppError("TASK_BUSY", "请稍后重试。");
+        currentEngine = kind;
+        return kind === "cloud" ? cloudJobs.retry(id) : jobs.retry(id);
+      }
+      return kind === "cloud" ? cloudJobs.end(id) : jobs.cancel(id);
+    }
     case "cloud.start": {
       const id = payload?.requestId;
       if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(id))
         throw new AppError("CLOUD_INPUT", "请求标识无效，请重新提交。");
       const accepted = cloudJobs.accepted(id);
       if (accepted) return accepted;
-      if (cloudSubmission?.id === id) return cloudSubmission.work;
+      if (cloudSubmissions.has(id)) return cloudSubmissions.get(id);
       if (cacheChanging)
         throw new AppError("CACHE_BUSY", "正在清理或更换缓存，请稍后运行。");
-      if (cloudSubmission || active(jobs.get()) || active(cloudJobs.get()))
-        throw new AppError("TASK_BUSY", "请先处理当前任务。");
+      if (relightPreparing) throw new AppError("TASK_BUSY", "请等待打光准备完成。");
       chatActive++;
       const work = (async () => {
         (await apiAdapter(payload?.serviceId)).validateImage(payload);
@@ -542,23 +629,22 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
         currentEngine = "cloud";
         return started;
       })();
-      cloudSubmission = { id, work };
+      cloudSubmissions.set(id, work);
       try {
         return await work;
       } finally {
-        cloudSubmission = undefined;
+        cloudSubmissions.delete(id);
         chatActive--;
       }
     }
     case "cloud.preview":
       return cloudJobs.preview(payload?.id);
     case "cloud.restore": {
-      if (cacheChanging || active(jobs.get()) || active(cloudJobs.get()))
+      if (cacheChanging || cloudJobs.hasActive())
         return null;
       chatActive++;
       try {
         const restored = await cloudJobs.restoreLatest();
-        if (active(jobs.get())) return null;
         if (restored?.hasImage) currentEngine = "cloud";
         return restored;
       } finally {
@@ -566,6 +652,7 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
       }
     }
     case "cloud.open":
+      if (cacheChanging || relightPreparing) throw new AppError("TASK_BUSY", "请稍后打开图片。");
       return cloudJobs.open(payload?.id);
     case "cloud.save":
       if (platform.saveImage) {
@@ -574,7 +661,7 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
       }
       throw new AppError("OPERATION_INVALID", "请在 Photoshop 中打开并保存图片。");
     case "cloud.writeSelection": {
-      if (cacheChanging || active(jobs.get()) || active(cloudJobs.get()))
+      if (cacheChanging || relightPreparing)
         throw new AppError(
           "TASK_BUSY",
           "请等待当前任务或缓存操作完成后再回传图片。",
@@ -665,6 +752,8 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
         ),
       );
     }
+    case "workspace.cache.status":
+      return {...await imageCache.status(), ...await platform.workspaceArtifacts?.(false)};
     case "cache.status":
       return imageCache.status();
     case "cache.choose":
@@ -672,8 +761,7 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
       if (
         chatActive ||
         cacheChanging ||
-        active(jobs.get()) ||
-        active(cloudJobs.get())
+        tasksActive()
       )
         throw new AppError("CACHE_BUSY", "请等当前任务完成后再更换缓存位置。");
       cacheChanging = true;
@@ -688,10 +776,10 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
       } finally {
         cacheChanging = false;
       }
+    case "workspace.cache.clear":
     case "cache.clear": {
       if (
-        active(jobs.get()) ||
-        active(cloudJobs.get()) ||
+        tasksActive() ||
         chatActive ||
         cacheChanging
       )
@@ -713,10 +801,11 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
         } catch (error) {
           warning = `ComfyUI 缓存清理未完成。${readableError(error)}`;
         }
+        if (platform.workspaceArtifacts) await closeSdpppRuntimes();
+        const artifacts = platform.workspaceArtifacts;
         const cleared = await chatCache.exclusive(async () => {
-          const result = await imageCache.clear();
-          chatCache.invalidate();
-          return result;
+          try { return await imageCache.clear(artifacts && (() => artifacts(true))); }
+          finally { chatCache.invalidate(); }
         });
         cloudJobs.clearResult();
         return { ...cleared, serverRemoved, warning };
@@ -849,6 +938,36 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
       await removeServiceCredential(storage.secureStorage, service);
       return { removed: true };
     }
+    case "agent.rollback":
+    case "agent.run": {
+      if (agentActive || cacheChanging || relightPreparing || tasksActive())
+        throw new AppError("TASK_BUSY","请等待任务和缓存操作完成后再使用 Work。");
+      agentActive = true;
+      chatActive++;
+      try {
+        if (op === "agent.rollback") return await agent.rollback(payload ?? {});
+        if (!Array.isArray(payload?.messages) || !payload.messages.length || payload.messages.length > 40 ||
+            payload.messages.some((m:any) => !["user","assistant","system"].includes(m?.role) ||
+              typeof m.text !== "string" || (m.images !== undefined &&
+                (!Array.isArray(m.images) || m.images.length > 4 || m.role !== "user"))) ||
+            payload.messages.reduce((n:number,m:any) => n+m.text.length,0) > 200000)
+          throw new AppError("API_MESSAGES","对话格式或大小不正确。");
+        const adapter = await apiAdapter(payload.id);
+        const service = (await loadState()).apiServices.find(s => s.id === payload.id);
+        const vision = service?.models.find(m => m.id === payload.modelId)?.capabilities.includes("vision");
+        return await agent.run(adapter,{
+          modelId:payload.modelId,thinkingLevel:payload.thinkingLevel,vision:!!vision,
+          uploadConsent:payload.uploadConsent === true,
+          messages:await Promise.all(payload.messages.map(async (m:any) => ({
+            role:m.role,text:m.text,
+            ...(m.images && {images:await Promise.all(m.images.map((name:string) => chatCache.image(name)))}),
+          }))),
+        },progress,signal);
+      } finally {
+        agentActive = false;
+        chatActive--;
+      }
+    }
     case "api.models":
     case "api.chat": {
       if (op === "api.models") {
@@ -953,6 +1072,7 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
     case "comfy.workflows":
       return new ComfyClient(payload?.url, sessionId).listWorkflows();
     case "comfy.runtime.open":
+      if (cacheChanging) throw new AppError("CACHE_BUSY","正在清理工作区。");
       return sdpppRuntimes.open(
         payload?.url,
         payload?.scope === "basic" ? "basic" : "workflow",
@@ -989,7 +1109,12 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
     case "update.check": {
       if (!updateRequest) {
         lastUpdate = undefined;
-        updateRequest = checkForUpdate()
+        updateRequest = loadState()
+          .then(({ config }) => checkForUpdate(undefined, undefined, {
+            updateSource: config.updateSource,
+            updateMirrorUrl: config.updateMirrorUrl,
+            desktop: platform.updater?.initiator === "desktop",
+          }))
           .then((result) => {
             lastUpdate = result;
             return result;
@@ -1124,7 +1249,7 @@ export async function handleHostMessage(
     chatRequests.has(message.id)
   )
     return;
-  const controller = message.op === "api.chat" ? chatRequestStop() : undefined;
+  const controller = ["api.chat","agent.run"].includes(message.op) ? chatRequestStop() : undefined;
   if (controller) chatRequests.set(message.id, controller);
   const response: Record<string, unknown> = {
     channel: "comfdex:v1",

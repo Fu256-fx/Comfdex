@@ -24,6 +24,9 @@ namespace ComfdexUpdate {
     public string desktopUserDataDir { get; set; }
     public string version { get; set; }
     public bool? preferBundle { get; set; }
+    public string updateSource { get; set; }
+    public string cnbRepository { get; set; }
+    public string mirrorBaseUrl { get; set; }
   }
 
   internal sealed class UpdateStatus {
@@ -282,8 +285,9 @@ namespace ComfdexUpdate {
     internal Action AfterPluginSwitch = delegate {};
     internal Action AfterDesktopSwitch = delegate {};
     internal Action AfterSwitch = delegate {};
-    internal Func<CancellationToken, Task<byte[]>> FetchPackage = null;
-    internal Func<CancellationToken, Task<string>> FetchPackageFile = null;
+    // Tests substitute only the transport, never the package verification.
+    internal Func<Uri, byte[]> TestResponse = null;
+    internal string[] GithubProxiesOverride = null;
     private readonly JavaScriptSerializer json = new JavaScriptSerializer();
     private readonly object statusLock = new object();
     private UpdateStatus lastStatus;
@@ -306,8 +310,7 @@ namespace ComfdexUpdate {
     internal static bool TryVersionOf(string value, out Version version) {
       version = null;
       if (value == null || !Regex.IsMatch(value, @"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")) return false;
-      version = new Version(value);
-      return true;
+      return Version.TryParse(value, out version);
     }
 
     internal static void NoReparse(string path) {
@@ -570,6 +573,7 @@ namespace ComfdexUpdate {
         DesktopUsesVersionFolder = true;
         DesktopRoot = Path.GetDirectoryName(grandParent);
         DesktopInstallDestination = Path.Combine(grandParent, Request.version, "win-unpacked");
+        NoReparse(DesktopInstallDestination);
       }
       if (String.IsNullOrWhiteSpace(DesktopUserDataDir)) {
         List<ShortcutSnapshot> shortcuts = ShortcutHelper.FindMatching(EffectiveShortcutRoots(), Path.Combine(DesktopTarget, DesktopExecutable));
@@ -588,6 +592,11 @@ namespace ComfdexUpdate {
       if (Request == null || (Request.protocol != 1 && Request.protocol != 2))
         throw new InvalidDataException("更新请求无效。");
       Version next = VersionOf(Request.version);
+      if (Request.updateSource == null) Request.updateSource = "auto";
+      if (Request.updateSource != "auto" && Request.updateSource != "mirror" && Request.updateSource != "github")
+        throw new InvalidDataException("更新线路无效。");
+      if (String.IsNullOrEmpty(Request.cnbRepository)) Request.cnbRepository = ProductInfo.CnbRepository;
+      if (String.IsNullOrEmpty(Request.mirrorBaseUrl)) Request.mirrorBaseUrl = ProductInfo.MirrorBaseUrl;
       NoReparse(Work);
 
       string explicitPlugin = !String.IsNullOrWhiteSpace(Request.pluginTarget) ? Request.pluginTarget : Request.target;
@@ -698,29 +707,81 @@ namespace ComfdexUpdate {
         (uri.Host == "api.github.com" || uri.Host == "github.com" || uri.Host == "release-assets.githubusercontent.com" || uri.Host == "objects.githubusercontent.com");
     }
 
-    internal async Task<byte[]> Download(string url, int limit, CancellationToken token, Action<int> progress) {
+    internal string MirrorBase() {
+      if (Request.updateSource == "github") return null;
+      if (!String.IsNullOrEmpty(Request.mirrorBaseUrl)) {
+        string text = Request.mirrorBaseUrl.Trim();
+        Uri uri;
+        if (!Regex.IsMatch(text, @"^https://[^/?#]+", RegexOptions.IgnoreCase) || Regex.IsMatch(text, @"[\s\\?#@]") ||
+            !Uri.TryCreate(text, UriKind.Absolute, out uri) || uri.Scheme != "https" ||
+            String.IsNullOrEmpty(uri.Host) || !String.IsNullOrEmpty(uri.UserInfo))
+          throw new InvalidDataException("镜像地址必须为有效的 HTTPS 网址。");
+        return uri.AbsoluteUri.TrimEnd('/');
+      }
+      if (String.IsNullOrEmpty(Request.cnbRepository)) return null;
+      if (!Regex.IsMatch(Request.cnbRepository, @"^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*(/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)+\z"))
+        throw new InvalidDataException("CNB 仓库路径无效。");
+      return "https://cnb.cool/" + Request.cnbRepository + "/-/releases/download";
+    }
+
+    internal List<string> GithubProxyCandidates() {
+      var list = new List<string>();
+      if (Request.updateSource == "github") return list;
+      string[] raw = GithubProxiesOverride ?? ProductInfo.GithubProxies;
+      if (raw == null) return list;
+      var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+      foreach (string entry in raw) {
+        if (String.IsNullOrWhiteSpace(entry)) continue;
+        string text = entry.Trim();
+        Uri uri;
+        if (!Regex.IsMatch(text, @"^https://[^/?#]+", RegexOptions.IgnoreCase) || Regex.IsMatch(text, @"[\s\\?#@]") ||
+            !Uri.TryCreate(text, UriKind.Absolute, out uri) || uri.Scheme != "https" ||
+            String.IsNullOrEmpty(uri.Host) || !String.IsNullOrEmpty(uri.UserInfo))
+          continue;
+        string normalized = uri.AbsoluteUri.TrimEnd('/');
+        if (seen.Add(normalized)) list.Add(normalized);
+      }
+      return list;
+    }
+
+    internal static bool AllowedDownload(Uri current, Uri mirror, bool allowOfficialRedirect = false) {
+      if (mirror == null) return AllowedNetworkUri(current);
+      if (allowOfficialRedirect && AllowedNetworkUri(current)) return true;
+      return current.Scheme == "https" && String.IsNullOrEmpty(current.UserInfo) &&
+        current.Host == mirror.Host && current.Port == mirror.Port;
+    }
+
+    private async Task<byte[]> Download(string url, int limit, CancellationToken token, Uri mirror, bool allowOfficialRedirect = false) {
       string temp = Path.Combine(Work, ".download-" + Guid.NewGuid().ToString("N"));
       try {
-        await DownloadToFile(url, temp, limit, token, progress).ConfigureAwait(false);
+        await DownloadToFile(url, temp, limit, token, null, mirror, allowOfficialRedirect).ConfigureAwait(false);
         return File.ReadAllBytes(temp);
       } finally {
         try { if (File.Exists(temp)) File.Delete(temp); } catch { }
       }
     }
 
-    internal async Task<string> DownloadToFile(string url, string destination, long limit, CancellationToken token, Action<int> progress) {
+    private async Task DownloadToFile(string url, string destination, long limit, CancellationToken token, Action<int> progress, Uri mirror, bool allowOfficialRedirect = false) {
       ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
       Uri current = new Uri(url);
       for (int redirect = 0; redirect < 6; redirect++) {
-        if (!AllowedNetworkUri(current)) throw new InvalidDataException("下载地址不是 GitHub 官方发布服务。");
+        token.ThrowIfCancellationRequested();
+        if (!AllowedDownload(current, mirror, allowOfficialRedirect)) throw new InvalidDataException("更新下载地址或跳转无效。");
+        if (TestResponse != null) {
+          byte[] bytes = TestResponse(current);
+          if (bytes.Length > limit) throw new InvalidDataException("更新文件超过大小限制。");
+          File.WriteAllBytes(destination, bytes);
+          return;
+        }
         var request = (HttpWebRequest)WebRequest.Create(current);
         request.UserAgent = "Comfdex-Updater";
-        request.Accept = "application/vnd.github+json";
+        request.Accept = current.Host == "api.github.com" ? "application/vnd.github+json" : "*/*";
         request.AllowAutoRedirect = false;
         request.Timeout = 20000;
         request.ReadWriteTimeout = 60000;
-        using (var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(15)))
-        using (var linked = CancellationTokenSource.CreateLinkedTokenSource(token, deadline.Token))
+        using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(mirror == null ? 20 : 10)))
+        using (var overall = new CancellationTokenSource(TimeSpan.FromMinutes(15)))
+        using (var linked = CancellationTokenSource.CreateLinkedTokenSource(token, deadline.Token, overall.Token))
         using (linked.Token.Register(request.Abort)) {
           try {
             using (var response = (HttpWebResponse)await request.GetResponseAsync().ConfigureAwait(false)) {
@@ -731,19 +792,20 @@ namespace ComfdexUpdate {
                 continue;
               }
               if (response.ContentLength > limit) throw new InvalidDataException("更新文件超过大小限制。");
+              int idleTimeout = mirror == null ? 45000 : 15000;
+              deadline.CancelAfter(idleTimeout);
               using (var input = response.GetResponseStream())
-              using (var output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None))
-              using (var sha = SHA256.Create()) {
+              using (var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
                 byte[] buffer = new byte[65536];
                 int read;
                 long total = 0;
                 int lastPercent = -1;
                 DateTime lastTouch = DateTime.UtcNow;
                 while ((read = await input.ReadAsync(buffer, 0, buffer.Length, linked.Token).ConfigureAwait(false)) > 0) {
+                  deadline.CancelAfter(idleTimeout);
                   total += read;
                   if (total > limit) throw new InvalidDataException("更新文件超过大小限制。");
                   output.Write(buffer, 0, read);
-                  sha.TransformBlock(buffer, 0, read, null, 0);
                   if (progress != null && response.ContentLength > 0) {
                     int percent = (int)(total * 100L / response.ContentLength);
                     if (percent != lastPercent) {
@@ -760,8 +822,9 @@ namespace ComfdexUpdate {
                   }
                 }
                 linked.Token.ThrowIfCancellationRequested();
-                sha.TransformFinalBlock(new byte[0], 0, 0);
-                return BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
+                if (response.ContentLength >= 0 && total != response.ContentLength)
+                  throw new InvalidDataException("安装包下载不完整，请重试。");
+                return;
               }
             }
           } catch (OperationCanceledException) {
@@ -779,21 +842,70 @@ namespace ComfdexUpdate {
       throw new IOException("GitHub 下载跳转次数过多，请稍后重试。");
     }
 
-    internal async Task<string> DownloadReleaseToFile(CancellationToken token) {
+    private async Task<FileStream> DownloadReleaseToFile(CancellationToken token) {
       Report("downloading", "正在读取正式版本…", 0);
-      string api = "https://api.github.com/repos/" + ProductInfo.Repository + "/releases/tags/v" + Request.version;
-      var release = json.Deserialize<Dictionary<string, object>>(Encoding.UTF8.GetString(await Download(api, 1024 * 1024, token, null).ConfigureAwait(false)));
-      object tag, draft, prerelease, assets;
-      if (release == null || !release.TryGetValue("tag_name", out tag) || !String.Equals(tag as string, "v" + Request.version, StringComparison.Ordinal) ||
-          !release.TryGetValue("draft", out draft) || !false.Equals(draft) || !release.TryGetValue("prerelease", out prerelease) || !false.Equals(prerelease) ||
-          !release.TryGetValue("assets", out assets))
-        throw new InvalidDataException("未找到对应的正式发布版本。");
+      bool dedicatedMirrorFailed = false;
+      try {
+        string mirror = MirrorBase();
+        if (mirror != null) return await DownloadSource(mirror, token).ConfigureAwait(false);
+      } catch (Exception) {
+        token.ThrowIfCancellationRequested();
+        dedicatedMirrorFailed = true;
+        Report("downloading", "镜像访问或校验失败，正在切换至 GitHub 官方…", 0);
+      }
+      if (!dedicatedMirrorFailed) {
+        List<string> proxies = GithubProxyCandidates();
+        if (proxies.Count > 0) {
+          try {
+            return await DownloadViaGithubProxies(proxies, token).ConfigureAwait(false);
+          } catch (Exception) {
+            token.ThrowIfCancellationRequested();
+            Report("downloading", "国内加速节点均不可用，正在切换至 GitHub 官方…", 0);
+          }
+        }
+      }
+      return await DownloadSource(null, token).ConfigureAwait(false);
+    }
+
+    private async Task<FileStream> DownloadViaGithubProxies(List<string> proxies, CancellationToken token) {
+      string tag = "v" + Request.version;
+      string officialApi = "https://api.github.com/repos/" + ProductInfo.Repository + "/releases/tags/" + tag;
+      string officialBaseUrl = "https://github.com/" + ProductInfo.Repository + "/releases/download/" + tag + "/";
+
+      Dictionary<string, object> release = null;
+      string metadataProxy = null;
+      foreach (string proxy in proxies) {
+        token.ThrowIfCancellationRequested();
+        try {
+          Uri proxyOrigin = new Uri(proxy);
+          var candidate = await Metadata(proxy + "/" + officialApi, proxyOrigin, token, true).ConfigureAwait(false);
+          object draftVal, preVal;
+          if (MatchesTag(candidate, tag, true) &&
+              candidate.TryGetValue("draft", out draftVal) && false.Equals(draftVal) &&
+              candidate.TryGetValue("prerelease", out preVal) && false.Equals(preVal)) {
+            release = candidate;
+            metadataProxy = proxy;
+            break;
+          }
+        } catch (Exception) {
+          token.ThrowIfCancellationRequested();
+        }
+      }
+      if (release == null) {
+        release = await Metadata(officialApi, null, token, false).ConfigureAwait(false);
+        object draftVal, preVal;
+        if (!MatchesTag(release, tag, true) ||
+            !release.TryGetValue("draft", out draftVal) || !false.Equals(draftVal) ||
+            !release.TryGetValue("prerelease", out preVal) || !false.Equals(preVal))
+          throw new InvalidDataException("未找到对应的正式发布版本。");
+      }
 
       string bundleName = "Comfdex-" + Request.version + "-Windows-Update.zip";
       string pluginName = "Comfdex-" + Request.version + "-PLUGINS.zip";
-      string baseUrl = "https://github.com/" + ProductInfo.Repository + "/releases/download/v" + Request.version + "/";
       Dictionary<string, object> bundleAsset = null, bundleSha = null, pluginAsset = null, pluginSha = null;
-      var assetList = assets as System.Collections.IEnumerable;
+      object assets;
+      if (!release.TryGetValue("assets", out assets)) throw new InvalidDataException("发布附件列表无效。");
+      var assetList = assets as System.Collections.IList;
       if (assetList == null) throw new InvalidDataException("发布附件列表无效。");
       foreach (object value in assetList) {
         var asset = value as Dictionary<string, object>;
@@ -811,36 +923,177 @@ namespace ComfdexUpdate {
       string chosenName = useBundle ? bundleName : pluginName;
       long maxBytes = useBundle ? MaxBundleArchiveBytes : MaxPluginArchiveBytes;
 
-      if (chosen == null || !chosen.ContainsKey("browser_download_url") ||
-          !String.Equals(chosen["browser_download_url"] as string, baseUrl + chosenName, StringComparison.Ordinal) ||
-          !chosen.ContainsKey("size"))
+      if (chosen == null || ReadString(chosen, "browser_download_url") != officialBaseUrl + chosenName || !chosen.ContainsKey("size"))
         throw new InvalidDataException(useBundle ? "该版本未提供匹配的联合更新包。" : "该版本未提供匹配的插件安装包。");
 
-      long size = Convert.ToInt64(chosen["size"]);
-      if (size <= 0 || size > maxBytes) throw new InvalidDataException("更新包大小无效。");
-      string checksum = chosen.ContainsKey("digest") ? chosen["digest"] as string : null;
-      if (checksum != null && checksum.StartsWith("sha256:", StringComparison.Ordinal)) checksum = checksum.Substring(7);
-      else checksum = null;
-      if (checksum == null && chosenSha != null && chosenSha.ContainsKey("browser_download_url") &&
-          String.Equals(chosenSha["browser_download_url"] as string, baseUrl + chosenName + ".sha256", StringComparison.Ordinal)) {
-        string line = Encoding.UTF8.GetString(await Download(baseUrl + chosenName + ".sha256", 1024, token, null).ConfigureAwait(false)).Trim();
+      long size;
+      if (!Int64.TryParse(Convert.ToString(chosen["size"]), out size) || size <= 0 || size > maxBytes)
+        throw new InvalidDataException("更新包大小无效。");
+
+      string digest = ReadString(chosen, "digest");
+      string checksum = digest != null && digest.StartsWith("sha256:", StringComparison.Ordinal) ? digest.Substring(7) : null;
+      if (checksum == null && ReadString(chosenSha, "browser_download_url") == officialBaseUrl + chosenName + ".sha256") {
+        var shaOrder = new List<string>();
+        if (metadataProxy != null) shaOrder.Add(metadataProxy);
+        foreach (string p in proxies) if (p != metadataProxy) shaOrder.Add(p);
+        foreach (string p in shaOrder) {
+          token.ThrowIfCancellationRequested();
+          try {
+            string line = Encoding.UTF8.GetString(await Download(p + "/" + officialBaseUrl + chosenName + ".sha256", 1024, token, new Uri(p), true).ConfigureAwait(false)).Trim();
+            string[] fields = Regex.Split(line, @"\s+");
+            if (fields.Length == 2 && fields[1] == chosenName && Regex.IsMatch(fields[0], @"^[a-fA-F0-9]{64}\z")) {
+              checksum = fields[0];
+              break;
+            }
+          } catch (Exception) {
+            token.ThrowIfCancellationRequested();
+          }
+        }
+        if (checksum == null) {
+          string line = Encoding.UTF8.GetString(await Download(officialBaseUrl + chosenName + ".sha256", 1024, token, null, false).ConfigureAwait(false)).Trim();
+          string[] fields = Regex.Split(line, @"\s+");
+          if (fields.Length == 2 && fields[1] == chosenName) checksum = fields[0];
+        }
+      }
+      if (checksum == null || !Regex.IsMatch(checksum, @"^[a-fA-F0-9]{64}\z"))
+        throw new InvalidDataException("发布缺少有效的 SHA256 校验，已停止更新。");
+
+      var downloadOrder = new List<string>();
+      if (metadataProxy != null) downloadOrder.Add(metadataProxy);
+      foreach (string p in proxies) if (p != metadataProxy) downloadOrder.Add(p);
+
+      Exception lastError = null;
+      for (int idx = 0; idx < downloadOrder.Count; idx++) {
+        token.ThrowIfCancellationRequested();
+        string proxy = downloadOrder[idx];
+        Uri proxyOrigin = new Uri(proxy);
+        string packageFile = Path.Combine(Work, "package-proxy-" + idx + ".zip");
+        string label = "国内加速节点（" + (idx + 1) + "/" + downloadOrder.Count + "）" + (useBundle ? "正在下载联合更新包…" : "正在下载安装包…");
+        Report("downloading", label, 0);
+        FileStream verified = null;
+        try {
+          TryDeletePackage(packageFile);
+          await DownloadToFile(proxy + "/" + officialBaseUrl + chosenName, packageFile, maxBytes, token, delegate(int percent) {
+            Report("downloading", label, percent);
+          }, proxyOrigin, true).ConfigureAwait(false);
+          token.ThrowIfCancellationRequested();
+          Report("verifying", "正在校验安装包…", 100);
+          verified = new FileStream(packageFile, FileMode.Open, FileAccess.Read, FileShare.Read);
+          if (verified.Length != size)
+            throw new InvalidDataException("安装包下载不完整，请重试。");
+          string actualHash;
+          using (var sha = SHA256.Create()) actualHash = BitConverter.ToString(sha.ComputeHash(verified)).Replace("-", "");
+          if (!String.Equals(actualHash, checksum, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("加速节点安装包 SHA256 校验不匹配。");
+          verified.Position = 0;
+          return verified;
+        } catch (Exception ex) {
+          if (verified != null) verified.Dispose();
+          TryDeletePackage(packageFile);
+          token.ThrowIfCancellationRequested();
+          lastError = ex;
+        }
+      }
+      throw lastError ?? new IOException("国内加速节点均不可用。");
+    }
+
+    private async Task<Dictionary<string, object>> Metadata(string url, Uri origin, CancellationToken token, bool allowOfficialRedirect = false) {
+      byte[] bytes = await Download(url, 1024 * 1024, token, origin, allowOfficialRedirect).ConfigureAwait(false);
+      return json.Deserialize<Dictionary<string, object>>(Encoding.UTF8.GetString(bytes));
+    }
+
+    private async Task<FileStream> DownloadSource(string mirror, CancellationToken token) {
+      bool official = mirror == null;
+      Uri origin = official ? null : new Uri(mirror);
+      string tag = "v" + Request.version;
+      string api = official ? "https://api.github.com/repos/" + ProductInfo.Repository + "/releases/tags/" + tag
+                            : mirror + "/latest.json";
+      string baseUrl = (official ? "https://github.com/" + ProductInfo.Repository + "/releases/download" : mirror) + "/" + tag + "/";
+      var release = await Metadata(api, origin, token).ConfigureAwait(false);
+      // A newer latest.json can appear between the UI check and installation.
+      if (!official && !MatchesTag(release, tag, false))
+        release = await Metadata(baseUrl + "latest.json", origin, token).ConfigureAwait(false);
+      object draft, prerelease, assets;
+      if (!MatchesTag(release, tag, official) ||
+          (release.TryGetValue("draft", out draft) ? !false.Equals(draft) : official) ||
+          (release.TryGetValue("prerelease", out prerelease) ? !false.Equals(prerelease) : official))
+        throw new InvalidDataException("未找到对应的正式发布版本。");
+
+      string bundleName = "Comfdex-" + Request.version + "-Windows-Update.zip";
+      string pluginName = "Comfdex-" + Request.version + "-PLUGINS.zip";
+      Dictionary<string, object> bundleAsset = null, bundleSha = null, pluginAsset = null, pluginSha = null;
+      if (!release.TryGetValue("assets", out assets) && !official) assets = new object[] { bundleName };
+      var assetList = assets as System.Collections.IList;
+      if (assetList == null) throw new InvalidDataException("发布附件列表无效。");
+      foreach (object value in assetList) {
+        var asset = value as Dictionary<string, object>;
+        if (!official && value is string) asset = new Dictionary<string, object> { { "name", value } };
+        if (asset == null || !asset.ContainsKey("name") ||
+            (asset.ContainsKey("state") ? !"uploaded".Equals(asset["state"]) : official)) continue;
+        string assetName = asset["name"] as string;
+        if (bundleName.Equals(assetName)) bundleAsset = asset;
+        else if ((bundleName + ".sha256").Equals(assetName)) bundleSha = asset;
+        else if (pluginName.Equals(assetName)) pluginAsset = asset;
+        else if ((pluginName + ".sha256").Equals(assetName)) pluginSha = asset;
+      }
+
+      bool useBundle = NeedsDesktopUpdate || (Request.preferBundle != false && bundleAsset != null);
+      Dictionary<string, object> chosen = useBundle ? bundleAsset : pluginAsset;
+      Dictionary<string, object> chosenSha = useBundle ? bundleSha : pluginSha;
+      string chosenName = useBundle ? bundleName : pluginName;
+      long maxBytes = useBundle ? MaxBundleArchiveBytes : MaxPluginArchiveBytes;
+
+      if (chosen == null || (official && (ReadString(chosen, "browser_download_url") != baseUrl + chosenName ||
+          !chosen.ContainsKey("size"))))
+        throw new InvalidDataException(useBundle ? "该版本未提供匹配的联合更新包。" : "该版本未提供匹配的插件安装包。");
+
+      long size = 0;
+      if (chosen.ContainsKey("size") && (!Int64.TryParse(Convert.ToString(chosen["size"]), out size) || size <= 0 || size > maxBytes))
+        throw new InvalidDataException("更新包大小无效。");
+      string digest = ReadString(chosen, "digest");
+      string checksum = digest != null && digest.StartsWith("sha256:", StringComparison.Ordinal)
+        ? digest.Substring(7) : (official ? null : ReadString(chosen, "sha256"));
+      if (checksum == null && (!official || ReadString(chosenSha, "browser_download_url") == baseUrl + chosenName + ".sha256")) {
+        string line = Encoding.UTF8.GetString(await Download(baseUrl + chosenName + ".sha256", 1024, token, origin).ConfigureAwait(false)).Trim();
         string[] fields = Regex.Split(line, @"\s+");
         if (fields.Length == 2 && fields[1] == chosenName) checksum = fields[0];
       }
-      if (checksum == null || !Regex.IsMatch(checksum, @"^[a-fA-F0-9]{64}$"))
+      if (checksum == null || !Regex.IsMatch(checksum, @"^[a-fA-F0-9]{64}\z"))
         throw new InvalidDataException("发布缺少有效的 SHA256 校验，已停止更新。");
 
-      string packageFile = Path.Combine(Work, "package.zip");
-      string label = useBundle ? "正在自动下载新版联合更新包…" : "正在自动下载新版安装包…";
+      string packageFile = Path.Combine(Work, official ? "package.zip" : "package-mirror.zip");
+      string label = (official ? "GitHub 官方" : "国内镜像") + (useBundle ? "正在下载联合更新包…" : "正在下载安装包…");
       Report("downloading", label, 0);
-      string actualHash = await DownloadToFile(baseUrl + chosenName, packageFile, maxBytes, token, delegate(int percent) {
-        Report("downloading", label, percent);
-      }).ConfigureAwait(false);
-      if (new FileInfo(packageFile).Length != size) throw new InvalidDataException("安装包下载不完整，请重试。");
-      Report("verifying", "正在校验安装包…", 100);
-      if (!String.Equals(actualHash, checksum, StringComparison.OrdinalIgnoreCase))
-        throw new InvalidDataException("安装包校验失败，原有安装未改动，请重新下载。");
-      return packageFile;
+      FileStream verified = null;
+      try {
+        await DownloadToFile(baseUrl + chosenName, packageFile, maxBytes, token, delegate(int percent) {
+          Report("downloading", label, percent);
+        }, origin).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        Report("verifying", "正在校验安装包…", 100);
+        // Hash and extract through the same read-only handle, denying writes
+        // and replacement until ZipArchive has finished reading.
+        verified = new FileStream(packageFile, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (verified.Length <= 0 || verified.Length > maxBytes || (size > 0 && verified.Length != size))
+          throw new InvalidDataException("安装包下载不完整，请重试。");
+        string actualHash;
+        using (var sha = SHA256.Create()) actualHash = BitConverter.ToString(sha.ComputeHash(verified)).Replace("-", "");
+        if (!String.Equals(actualHash, checksum, StringComparison.OrdinalIgnoreCase))
+          throw new InvalidDataException("安装包校验失败，原有安装未改动，请重新下载。");
+        verified.Position = 0;
+        return verified;
+      } catch {
+        if (verified != null) verified.Dispose();
+        TryDeletePackage(packageFile);
+        throw;
+      }
+    }
+
+    private static bool MatchesTag(Dictionary<string, object> release, string tag, bool official) {
+      string name = ReadString(release, "tag_name");
+      if (name != null || official) return name == tag;
+      string version = ReadString(release, "version");
+      return version == tag || version == tag.Substring(1);
     }
 
     internal static string Hash(byte[] bytes) {
@@ -904,13 +1157,16 @@ namespace ComfdexUpdate {
     }
 
     internal ExtractedPackage ExtractPackage(string zipPath) {
+      using (var stream = File.OpenRead(zipPath)) return ExtractPackage(stream);
+    }
+
+    private ExtractedPackage ExtractPackage(Stream stream) {
       string unpackRoot = Path.Combine(Work, "unpacked");
       if (Directory.Exists(unpackRoot)) throw new IOException("更新暂存目录已存在，请重新开始更新。");
       Directory.CreateDirectory(unpackRoot);
 
       bool isBundle = false;
-      using (var stream = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read))
-      using (var zip = new ZipArchive(stream, ZipArchiveMode.Read)) {
+      using (var zip = new ZipArchive(stream, ZipArchiveMode.Read, true)) {
         if (zip.Entries.Count == 0 || zip.Entries.Count > MaxArchiveEntries)
           throw new InvalidDataException("安装包文件数量无效或超出限制。");
         foreach (var entry in zip.Entries) {
@@ -1099,13 +1355,97 @@ namespace ComfdexUpdate {
       } catch { }
     }
 
+    private static void CheckTree(string directory) {
+      NoReparse(directory);
+      foreach (string path in Directory.GetFileSystemEntries(directory)) {
+        FileAttributes attributes = File.GetAttributes(path);
+        if ((attributes & FileAttributes.ReparsePoint) != 0)
+          throw new InvalidDataException("清理目录包含链接。");
+        if ((attributes & FileAttributes.Directory) != 0) CheckTree(path);
+      }
+    }
+
     private static void TryDeleteDirectory(string directory) {
       try {
         if (Directory.Exists(directory)) {
-          NoReparse(directory);
+          CheckTree(directory);
           Directory.Delete(directory, true);
         }
       } catch { }
+    }
+
+    private void TryDeletePackage(string path) {
+      try {
+        NoReparse(Work);
+        string name = Path.GetFileName(path);
+        if (Path.GetDirectoryName(Path.GetFullPath(path)).Equals(Work, StringComparison.OrdinalIgnoreCase) &&
+            Regex.IsMatch(name, @"^package(-mirror|-proxy-\d+)?\.zip$") &&
+            File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0)
+          File.Delete(path);
+      } catch { }
+    }
+
+    private void DeleteOldSibling(string parent, string candidate) {
+      try {
+        NoReparse(parent);
+        string path = Path.GetFullPath(candidate);
+        if (!String.Equals(Path.GetDirectoryName(path), parent, StringComparison.OrdinalIgnoreCase)) return;
+        foreach (string keep in new[] { Work, PluginTarget, DesktopInstallDestination, DesktopUserDataDir }) {
+          if (String.IsNullOrEmpty(keep)) continue;
+          string full = ShortcutHelper.CanonicalPath(keep);
+          if (full.Equals(path, StringComparison.OrdinalIgnoreCase) ||
+              full.StartsWith(path + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) return;
+        }
+        TryDeleteDirectory(path);
+      } catch { }
+    }
+
+    // A moved directory retains its old mtime. Prefer the backup just made,
+    // then the timestamp in the updater's own folder name.
+    private void PruneBackups(string parent, string newest) {
+      try {
+        NoReparse(parent);
+        var backups = new List<string>();
+        string latestStamp = "";
+        string keep = newest;
+        foreach (string path in Directory.GetDirectories(parent)) {
+          Match match = Regex.Match(Path.GetFileName(path),
+            @"^(?:desktop_)?([0-9]+\.[0-9]+\.[0-9]+)_([0-9]{8}_[0-9]{6})_[a-fA-F0-9]{8}\z");
+          Version version;
+          if (!match.Success || !TryVersionOf(match.Groups[1].Value, out version)) continue;
+          if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) continue;
+          backups.Add(path);
+          string stamp = match.Groups[2].Value;
+          if (newest == null && (String.CompareOrdinal(stamp, latestStamp) > 0 ||
+              (stamp == latestStamp && Directory.GetLastWriteTimeUtc(path) > Directory.GetLastWriteTimeUtc(keep)))) {
+            keep = path;
+            latestStamp = stamp;
+          }
+        }
+        foreach (string path in backups)
+          if (!String.Equals(path, keep, StringComparison.OrdinalIgnoreCase)) DeleteOldSibling(parent, path);
+      } catch { }
+    }
+
+    private List<string> PreviousVersions(string parent) {
+      var previous = new List<string>();
+      try {
+        NoReparse(parent);
+        if (Path.GetFileName(parent) != "版本") return previous;
+        Version installed = VersionOf(Request.version);
+        foreach (string path in Directory.GetDirectories(parent)) {
+          Version version;
+          string name = Path.GetFileName(path);
+          if (!TryVersionOf(name, out version) || version >= installed) continue;
+          string app = Path.Combine(path, "win-unpacked");
+          string found;
+          if (String.Equals(app, DesktopInstallDestination, StringComparison.OrdinalIgnoreCase) ||
+              !TryDesktopVersion(app, out found) || found != name) continue;
+          previous.Add(path);
+        }
+        previous.Sort((a, b) => VersionOf(Path.GetFileName(b)).CompareTo(VersionOf(Path.GetFileName(a))));
+      } catch { previous.Clear(); }
+      return previous;
     }
 
     internal string Install(string source, CancellationToken token) {
@@ -1241,22 +1581,34 @@ namespace ComfdexUpdate {
         if (finalDesktop != null && DesktopVersion(finalDesktop, NeedsDesktopUpdate) != Request.version)
           throw new IOException("桌面版最终版本核验失败。");
 
-        WriteRegistry(PluginTarget, finalDesktop, DesktopUserDataDir, Request.version);
+        var previous = NeedsDesktopUpdate && DesktopUsesVersionFolder
+          ? PreviousVersions(desktopStageParent) : new List<string>();
+        string previousDesktop = previous.Count > 0 ? Path.Combine(previous[0], "win-unpacked") : DesktopTarget;
+        string pluginRoot = pluginBackup != null ? Path.GetDirectoryName(pluginBackup) : null;
+        string desktopRoot = desktopBackup != null ? Path.GetDirectoryName(desktopBackup) : null;
+        bool sharedBackups = pluginRoot != null && String.Equals(pluginRoot, desktopRoot, StringComparison.OrdinalIgnoreCase);
         var backupLines = new List<string>();
-        if (pluginBackup != null) backupLines.Add("plugin=" + pluginBackup);
+        if (pluginBackup != null && !(sharedBackups && desktopMovedOld)) backupLines.Add("plugin=" + pluginBackup);
         if (desktopMovedOld && desktopBackup != null) backupLines.Add("desktop=" + desktopBackup);
-        else if (NeedsDesktopUpdate && DesktopUsesVersionFolder) backupLines.Add("desktop_previous=" + DesktopTarget);
+        if (NeedsDesktopUpdate && DesktopUsesVersionFolder) backupLines.Add("desktop_previous=" + previousDesktop);
         File.WriteAllText(Path.Combine(Work, "backup.txt"), String.Join(Environment.NewLine, backupLines), new UTF8Encoding(false));
+        WriteRegistry(PluginTarget, finalDesktop, DesktopUserDataDir, Request.version);
 
-        return new InstallResult {
+        var result = new InstallResult {
           UpdatedPlugin = NeedsPluginUpdate,
           UpdatedDesktop = NeedsDesktopUpdate,
-          PluginBackup = pluginBackup,
-          DesktopBackup = desktopMovedOld ? desktopBackup : (NeedsDesktopUpdate && DesktopUsesVersionFolder ? DesktopTarget : null),
+          PluginBackup = sharedBackups && desktopMovedOld ? null : pluginBackup,
+          DesktopBackup = desktopMovedOld ? desktopBackup : (NeedsDesktopUpdate && DesktopUsesVersionFolder ? previousDesktop : null),
           FinalPluginTarget = PluginTarget,
           FinalDesktopTarget = finalDesktop,
           UpdatedShortcuts = modifiedShortcuts.Count,
         };
+        // Only prune after both targets and the recovery record are committed.
+        // Cleanup errors must never turn a successful install into a rollback.
+        if (pluginRoot != null && !sharedBackups) PruneBackups(pluginRoot, pluginBackup);
+        if (desktopRoot != null) PruneBackups(desktopRoot, desktopMovedOld ? desktopBackup : (sharedBackups ? pluginBackup : null));
+        for (int i = 1; i < previous.Count; i++) DeleteOldSibling(desktopStageParent, previous[i]);
+        return result;
       } catch {
         // Roll back shortcuts first.
         for (int i = modifiedShortcuts.Count - 1; i >= 0; i--) {
@@ -1309,17 +1661,12 @@ namespace ComfdexUpdate {
       RememberApps();
       CheckWritable();
       string zipPath;
-      if (FetchPackageFile != null) {
-        zipPath = await FetchPackageFile(token).ConfigureAwait(false);
-      } else if (FetchPackage != null) {
-        byte[] bytes = await FetchPackage(token).ConfigureAwait(false);
-        zipPath = Path.Combine(Work, "package-injected.zip");
-        File.WriteAllBytes(zipPath, bytes);
-      } else {
-        zipPath = await DownloadReleaseToFile(token).ConfigureAwait(false);
+      ExtractedPackage extracted;
+      using (var package = await DownloadReleaseToFile(token).ConfigureAwait(false)) {
+        token.ThrowIfCancellationRequested();
+        zipPath = package.Name;
+        extracted = ExtractPackage(package);
       }
-      token.ThrowIfCancellationRequested();
-      ExtractedPackage extracted = ExtractPackage(zipPath);
 
       bool psOpen = NeedsPluginUpdate && PhotoshopRunning();
       bool desktopOpen = NeedsDesktopUpdate && DesktopRunning();
@@ -1347,6 +1694,8 @@ namespace ComfdexUpdate {
         : (NeedsDesktopUpdate ? "正在备份旧版并更新 Comfdex 桌面版，请稍候…" : "正在备份旧版并安装，请稍候…");
       Report("installing", installingMessage, 100);
       InstallResult result = InstallAll(extracted, token);
+      TryDeletePackage(zipPath);
+      TryDeleteDirectory(Path.Combine(Work, "unpacked"));
       string doneMessage;
       if (result.UpdatedPlugin && result.UpdatedDesktop)
         doneMessage = "已同时更新 Photoshop 插件和 Comfdex 桌面版至 " + Request.version + "。旧版已备份，数据与快捷方式已保留。";

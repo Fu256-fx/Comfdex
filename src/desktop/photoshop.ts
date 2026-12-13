@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { randomUUID } from "node:crypto";
+import { workspaceFolder } from "./workspace-cache";
 import path from "node:path";
 import { promisify } from "node:util";
 import { AppError, readableError } from "../core/errors";
@@ -8,6 +9,7 @@ import { defaultImageInput, encodePng, encodePng16 } from "../core/image-input";
 import { decodePng, prepareResult, type RgbaImage } from "../core/image-result";
 import {
   referenceFromPixels,
+  normalizeNaturalColorSettings,
   type NaturalColorResult,
   type ResultWriteOptions,
 } from "../core/natural-color";
@@ -33,17 +35,22 @@ export class DesktopPhotoshop {
   private next = Promise.resolve();
   private nativeSource?: Promise<string>;
 
-  constructor(private nativeFolder: string) {}
+  constructor(private nativeFolder: string, private workspaceRoot: () => Promise<string>) {}
 
   private async isolated<T>(run: (folder: string) => Promise<T>): Promise<T> {
-    const result = this.next.then(async () => {
-      const folder = await mkdtemp(path.join(os.tmpdir(), "comfdex-ps-"));
+    return this.serial(async () => {
+      const scripts = await workspaceFolder(await this.workspaceRoot(), "scripts");
+      const folder = await mkdtemp(path.join(scripts, "comfdex-ps-"));
       try {
         return await run(folder);
       } finally {
         await rm(folder, { recursive: true, force: true }).catch(() => {});
       }
     });
+  }
+
+  serial<T>(run: () => Promise<T>) {
+    const result = this.next.then(run);
     this.next = result.then(
       () => {},
       () => {},
@@ -122,6 +129,43 @@ export class DesktopPhotoshop {
     if (response.error)
       throw new AppError(response.error.code, response.error.message);
     return { value: response.value as T, token };
+  }
+
+  async agentAction(action: string, args: Record<string, unknown> = {}, documentId?: number) {
+    if (!["snapshot_create", "snapshot_restore", "scene_inspect", "capture_preview",
+      "match_color", "add_adjustment_layer", "edit_text_layer", "manage_layer"].includes(action))
+      throw new AppError("PS_BRIDGE", "未知的 Agent 操作。");
+    return this.isolated(async folder => {
+      const message = {action, args, documentId};
+      if (action === "capture_preview") {
+        const directory = await workspaceFolder(await this.workspaceRoot(), "agent");
+        const image = path.join(directory, `preview-${randomUUID()}.png`);
+        const {value} = await this.run<{width:number; height:number}>(folder, {...message, image});
+        return {...value, path:image, dataUrl:"data:image/png;base64," + (await readFile(image)).toString("base64")};
+      }
+      if (action === "match_color") {
+        const image = path.join(folder, "target.png");
+        const reference = path.join(folder, "reference.png");
+        const {value, token} = await this.run<{document:NativeDocument; targetLayerId:number}>(
+          folder, {...message, action:"match_samples", image, reference});
+        const target = decodePng(await readFile(image));
+        const sample = referenceFromPixels(decodePng(await readFile(reference)));
+        const doc = value.document;
+        const {adjustments, reason} = planNaturalColor({
+          naturalColor:true, naturalColorSettings:normalizeNaturalColorSettings(args),
+        }, target, sample, {x:0,y:0,width:doc.width,height:doc.height}, {...doc, sessionId:token});
+        if (!adjustments.length) return {layerIds:[], reason};
+        return (await this.run(folder, {...message, documentId:doc.id,
+          targetLayerId:value.targetLayerId, adjustments}, token)).value;
+      }
+      try {
+        return (await this.run(folder, message)).value;
+      } catch (error) {
+        if (action === "snapshot_create" && error instanceof AppError && error.code === "PS_NOT_RUNNING")
+          return null;
+        throw error;
+      }
+    });
   }
 
   async inspect(sessionId: string): Promise<HostInfo> {

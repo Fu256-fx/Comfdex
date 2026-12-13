@@ -348,7 +348,10 @@ export function readWorkflowDescriptor(
     (typeof photoshopSelection?.inputNode !== "string" ||
       workflow[photoshopSelection.inputNode]?.class_type !== "LoadImage" ||
       typeof photoshopSelection?.outputNode !== "string" ||
-      workflow[photoshopSelection.outputNode]?.class_type !== "SaveImage")
+      workflow[photoshopSelection.outputNode]?.class_type !== "SaveImage" ||
+      (photoshopSelection.outputRange !== undefined &&
+        photoshopSelection.outputRange !== "selection" &&
+        photoshopSelection.outputRange !== "document"))
   )
     throw new AppError(
       "WORKFLOW_PROFILE",

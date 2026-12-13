@@ -433,10 +433,9 @@ test("normal run captures fresh selection, submits once, defers changed-document
     };
     const first = jobs.start(request);
     assert.equal(jobs.start(request).id, first.id);
-    assert.throws(
-      () => jobs.start({ ...request, requestId: "click-2" }),
-      /已有任务/,
-    );
+    const queued = jobs.start({ ...request, requestId: "click-2" });
+    assert.equal(queued.status, "queued");
+    assert.equal((await jobs.cancel(queued.id)).status, "cancelled");
     await waitFor(jobs, "write-pending");
     assert.equal(writes.length, 0);
     ps.app.activeDocument = doc;

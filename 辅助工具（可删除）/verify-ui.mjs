@@ -53,7 +53,7 @@ try {
   assert.deepEqual(await page.getByRole("tab").allTextContents(), [
     "基础编辑",
     "自定义工作流",
-    "提示词生成器",
+    "AI Agent",
     "云端生图",
   ]);
   assert.equal(await page.getByRole("tab", { name: /AI 编辑/ }).count(), 0);
@@ -162,7 +162,7 @@ try {
   assert.equal(await main.evaluate((element) => element.scrollTop), previousScroll);
   assert.equal(await lastTool.evaluate((element) => document.activeElement === element), true);
   checks.push("Tool details start at the top and return to the prior scroll and focus");
-  await tab("提示词生成器", "提示词生成器");
+  await tab("AI Agent", "AI Agent");
   await page.getByRole("button", { name: "SKILL", exact: true }).click();
   assert.equal(await page.locator(".chat-skill-card").count(), 9);
   await page.getByRole("button", { name: "冻结人物", exact: true }).click();
@@ -295,7 +295,7 @@ try {
   await page.getByLabel("云端服务", { exact: true }).selectOption(stored.apiServices.find((service) => service.name === "测试服务").id);
   assert.equal(await page.getByLabel("云端图像模型", { exact: true }).inputValue(), "test-model");
   assert.equal(await page.getByLabel("云端画面比例", { exact: true }).inputValue(), "auto");
-  await tab("提示词生成器", "提示词生成器");
+  await tab("AI Agent", "AI Agent");
   assert.equal(
     await page
       .getByRole("option", { name: "测试服务 / test-model", exact: true })
@@ -308,13 +308,13 @@ try {
   await page.reload();
   await tab("自定义工作流", "自定义工作流");
   await page.getByRole("button", { name: /测试预设.*点击编辑与运行/ }).waitFor();
-  await tab("提示词生成器", "提示词生成器");
+  await tab("AI Agent", "AI Agent");
   await page.getByRole("button", { name: "SKILL", exact: true }).click();
   await page.getByRole("button", { name: /UI 测试模板 自定义/ }).waitFor();
   await page.getByRole("button", { name: /自己的调色模板 自定义/ }).waitFor();
   await page.getByRole("button", { name: "关闭侧栏", exact: true }).click();
   checks.push("Preset, custom SKILL and service configuration survive reload");
-  await page.getByRole("tab", { name: /提示词生成器/ }).focus();
+  await page.getByRole("tab", { name: /AI Agent/ }).focus();
   await page.keyboard.press("ArrowRight");
   await page.getByRole("heading", { name: "云端生图", exact: true }).waitFor();
   assert.equal(
@@ -362,20 +362,29 @@ try {
         if (op === "cloud.start") {
           window.simulatedCloudSource = payload;
           window.simulatedJob = {
-            id: "test-cloud", toolId: "cloud", status: "completed",
+            id: "test-cloud", toolId: "cloud", engine: "cloud", status: "completed",
             hasImage: true, hasPhotoshopSource: true,
           };
         }
-        if (op === "cloud.writeSelection") window.simulatedCloudWrites++;
-        if (op === "job.interrupt" || op === "job.retry") {
+        if (op === "cloud.writeSelection") {
+          window.simulatedCloudWrites++;
+          if (window.simulatedJob)
+            window.simulatedJob = { ...window.simulatedJob, returned: true };
+        }
+        if (op === "job.interrupt" || op === "job.retry" || op === "tasks.cancel" || op === "tasks.retry") {
           if (payload.id !== window.simulatedJob?.id) throw new Error("Unexpected job ID");
+          const isCancel = op === "job.interrupt" || op === "tasks.cancel";
           window.simulatedJob = {
             ...window.simulatedJob,
-            ...(op === "job.interrupt"
+            ...(isCancel
               ? { status: "cancelled", message: "已打断测试任务" }
               : { status: "completed", progress: 100, message: "已回写测试图层" }),
           };
         }
+        const taskSnapshot = {
+          local: window.simulatedJob && window.simulatedJob.toolId !== "cloud" ? [window.simulatedJob] : [],
+          cloud: window.simulatedJob?.toolId === "cloud" ? [window.simulatedJob] : [],
+        };
         const results = {
           "bridge.ping": { ok: true },
           "comfy.ping": { ok: true },
@@ -389,6 +398,10 @@ try {
           "reference.pick": [reference],
           "chat.image": { dataUrl: previewDataUrl },
           "chat.load": chat,
+          "tasks.list": taskSnapshot,
+          "tasks.cancel": window.simulatedJob,
+          "tasks.retry": window.simulatedJob,
+          "tasks.clear": taskSnapshot,
           "job.get": window.simulatedJob,
           "job.interrupt": window.simulatedJob,
           "job.retry": window.simulatedJob,
@@ -442,9 +455,9 @@ try {
   assert.equal(await native.getByRole("button", { name: "已回贴到新图层", exact: true }).isDisabled(), true);
   checks.push("Generating captures Photoshop once through the job request and exposes a single writeback with color status");
   await native.evaluate(() => {
-    window.simulatedJob = { id: "test-job", status: "running", progress: 50, message: "本地工作流正在采样。".repeat(10) };
+    window.simulatedJob = { id: "test-job", engine: "local", status: "running", progress: 50, message: "本地工作流正在采样。".repeat(10) };
   });
-  await native.getByRole("tab", { name: /提示词生成器/ }).click();
+  await native.getByRole("tab", { name: /AI Agent/ }).click();
   await native.getByRole("progressbar", { name: "生成进度" }).waitFor();
   await native.locator(".chat-attachment").last().waitFor();
   assert.equal(await native.locator(".chat-attachment").count(), 4);
@@ -455,12 +468,13 @@ try {
     return element.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
   }), true);
   checks.push("Minimum-height chat keeps send reachable with four images, a SKILL and a running task");
+  await native.locator("button.queue-toggle").click();
   await native.getByRole("button", { name: "打断", exact: true }).click();
   await native.getByRole("status").filter({ hasText: "已打断测试任务" }).waitFor();
   await native.evaluate(() => {
-    window.simulatedJob = { id: "retry-job", status: "write-pending", progress: 95, message: "等待回写测试图层" };
+    window.simulatedJob = { id: "retry-job", engine: "local", status: "write-pending", progress: 95, message: "等待回写测试图层" };
   });
-  await native.getByRole("button", { name: "重试获取 / 回写", exact: true }).click();
+  await native.getByRole("button", { name: "重试", exact: true }).click();
   await native.getByRole("status").filter({ hasText: "已回写测试图层" }).waitFor();
   checks.push("Task interruption and retry writeback remain actionable with the narrow-panel footer");
   await native.close();
@@ -541,6 +555,7 @@ try {
         const reply = (result) =>
           post({ direction: "response", ok: true, result });
         if (op === "api.key.status") return reply({ configured: true });
+        if (op === "tasks.list") return reply({ local: [], cloud: [] });
         if (op === "state.load") return reply(config);
         if (op === "chat.load")
           return reply(
@@ -600,8 +615,8 @@ try {
         };
       });
   const workflowHeading = await headerStyle();
-  await chatPage.getByRole("tab", { name: /提示词生成器/ }).click();
-  await chatPage.getByRole("heading", { name: "提示词生成器", exact: true }).waitFor();
+  await chatPage.getByRole("tab", { name: /AI Agent/ }).click();
+  await chatPage.getByRole("heading", { name: "AI Agent", exact: true }).waitFor();
   assert.deepEqual(await headerStyle(), workflowHeading);
   await chatPage.getByText("SKILL 未记录", { exact: true }).waitFor();
   const input = chatPage.getByLabel("对话输入");
@@ -786,7 +801,7 @@ try {
     "Explicit compatibility resend, active cancellation and retention of partial text even if a late result arrives",
   );
   await chatPage.reload();
-  await chatPage.getByRole("tab", { name: /提示词生成器/ }).click();
+  await chatPage.getByRole("tab", { name: /AI Agent/ }).click();
   await chatPage
     .getByText("回复中断 · 已保留收到的文字", { exact: true })
     .waitFor();

@@ -9,6 +9,7 @@ import type {
 import type { Bounds } from "../types";
 import { normalizeNaturalColorSettings } from "../core/natural-color";
 import { to8BitPixels } from "../core/image-input";
+import type { RgbaImage } from "../core/image-result";
 import type {
   NaturalColorResult,
   NaturalColorReference,
@@ -24,7 +25,27 @@ export async function readColorSample(
   bounds: Bounds,
   layerId?: number,
 ): Promise<ColorSample> {
-  const scale = Math.min(1, 360 / Math.max(bounds.width, bounds.height));
+  const { pixels: data, width, height } = await readScaledPixels(
+    photoshop, documentId, bounds, 360, layerId,
+  );
+  // The author's candidate loop rejects black RGB but does not reject
+  // alpha directly. Mask only these temporary samples so transparent
+  // hidden RGB and feathered edges cannot influence a fitted curve.
+  for (let i = 0; i < data.length; i += 4)
+    if (data[i + 3] < 220) data.fill(0, i, i + 3);
+  return { data, width, height, components: 4 };
+}
+
+// Previews need the same canvas registration as color samples, including
+// transparent margins around a layer, but must retain semi-transparent RGB.
+export async function readScaledPixels(
+  photoshop: any,
+  documentId: number,
+  bounds: Bounds,
+  maxSide: number,
+  layerId?: number,
+): Promise<RgbaImage> {
+  const scale = Math.min(1, maxSide / Math.max(bounds.width, bounds.height));
   const width = Math.max(1, Math.round(bounds.width * scale));
   const height = Math.max(1, Math.round(bounds.height * scale));
   const read = await photoshop.imaging.getPixels({
@@ -95,14 +116,13 @@ export async function readColorSample(
         const from = (sy * image.width + sx) * image.components;
         const to = (y * width + x) * 4;
         data[to + 3] = image.components === 4 ? raw[from + 3] : 255;
-        // The author's candidate loop rejects black RGB but does not reject
-        // alpha directly. Mask only these temporary samples so transparent
-        // hidden RGB and feathered edges cannot influence a fitted curve.
-        if (data[to + 3] < 220) continue;
-        data.set(raw.subarray(from, from + 3), to);
+        if (!data[to + 3]) continue;
+        data[to] = raw[from];
+        data[to + 1] = raw[from + 1];
+        data[to + 2] = raw[from + 2];
       }
     }
-    return { data, width, height, components: 4 };
+    return { pixels: data, width, height };
   } finally {
     image?.dispose();
   }
@@ -171,7 +191,7 @@ export function hasReferenceColorVariation(sample: ColorSample): boolean {
   return false;
 }
 
-function curveDescriptor(channel: string, points: CurvePoint[]) {
+export function curveDescriptor(channel: string, points: CurvePoint[]) {
   return {
     _obj: "curvesAdjustment",
     channel: { _ref: "channel", _enum: "channel", _value: channel },

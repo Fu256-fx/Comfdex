@@ -1,4 +1,5 @@
 import { AppError } from "./errors";
+import { normalizeMirrorUrl } from "./updates";
 import type { AppConfig, StoredState, ThemeId } from "../types";
 import { validateApiService } from "../services/api-center";
 import { parseWorkflowJson } from "./workflows";
@@ -26,6 +27,7 @@ export function normalizeCompletionSoundVolume(value: unknown): number {
 }
 
 export const DEFAULT_CONFIG: AppConfig = {
+  updateSource: "auto",
   schemaVersion: 1,
   comfyUrl: "http://localhost:8188",
   localOnly: true,
@@ -67,6 +69,8 @@ export function patchState(
 ): StoredState {
   if (!change || typeof change !== "object" || Array.isArray(change))
     throw new AppError("STORAGE_WRITE", "配置更新格式不正确。");
+  if (change.config?.updateMirrorUrl !== undefined)
+    normalizeMirrorUrl(change.config.updateMirrorUrl);
   return restoreState({
     schemaVersion: state.schemaVersion,
     config: { ...state.config, ...change.config },
@@ -123,9 +127,16 @@ export function restoreState(value: unknown): StoredState {
       "配置来自其他版本；为保护原数据，已停止读取，请保留备份后升级。",
     );
   const state = defaultState();
-  if (data.config)
+  if (data.config) {
+    let updateMirrorUrl = "";
+    try {
+      updateMirrorUrl = normalizeMirrorUrl(data.config.updateMirrorUrl);
+    } catch { /* Ignore a damaged mirror URL without locking unrelated settings. */ }
     state.config = {
       ...DEFAULT_CONFIG,
+      updateSource: data.config.updateSource === "mirror" || data.config.updateSource === "github"
+        ? data.config.updateSource : "auto",
+      ...(updateMirrorUrl ? { updateMirrorUrl } : {}),
       comfyUrl: normalizeComfyUrl(data.config.comfyUrl),
       localOnly: data.config.localOnly !== false,
       grsDefaultAdded: true,
@@ -149,6 +160,7 @@ export function restoreState(value: unknown): StoredState {
         ? (data.config.theme as ThemeId)
         : "ps-blue",
     };
+  }
   if (Array.isArray(data.presets))
     state.presets = data.presets
       .filter(

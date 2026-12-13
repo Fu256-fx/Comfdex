@@ -144,7 +144,7 @@ try {
     globalThis.checkedRequests = [];
     globalThis.fetch = async (url, init) => {
       const target = new URL(url);
-      if (target.hostname === "api.github.com" && target.pathname === `/repos/${repo}/releases/latest`) {
+      if (target.pathname.endsWith(`/repos/${repo}/releases/latest`)) {
         return Response.json({
           tag_name: `v${nextVer}`,
           name: `Comfdex ${nextVer}`,

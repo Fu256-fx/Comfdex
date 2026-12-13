@@ -39,6 +39,15 @@ const STARTING_STALE_MS = 30_000;
 const HEARTBEAT_STALE_MS = 60_000;
 const INSTALLING_STALE_MS = 10 * 60_000;
 const LEGACY_STALE_MS = 15 * 60_000;
+const stagingName = /^comfdex-update-[a-zA-Z0-9-]{1,80}$/;
+
+async function removeStaging(folder: any): Promise<void> {
+  for (const entry of await folder.getEntries()) {
+    if (entry.isFolder) await removeStaging(entry);
+    else if (entry.isFile) await entry.delete();
+  }
+  await folder.delete();
+}
 
 interface ParsedStatus {
   status: AutoUpdateStatus;
@@ -116,6 +125,19 @@ export class AutoUpdater {
     return this.storage.localFileSystem.getDataFolder();
   }
 
+  async cleanupStaging(): Promise<void> {
+    try {
+      const entries = await (await this.stagingRoot()).getEntries();
+      const pointer = entries.find((entry: any) => entry.name === "comfdex-update-active.json");
+      const current = pointer && JSON.parse(await pointer.read())?.folder;
+      if (pointer && (typeof current !== "string" || !stagingName.test(current))) return;
+      for (const entry of entries) {
+        if (!entry.isFolder || !stagingName.test(entry.name) || entry.name === current) continue;
+        await removeStaging(entry).catch(() => {}); // Retry locked files on next launch.
+      }
+    } catch { /* A pointer may be mid-write. Never guess which folder is active. */ }
+  }
+
   async status(): Promise<AutoUpdateStatus | null> {
     const data = await this.stagingRoot();
     const active = (await data.getEntries()).find(
@@ -132,7 +154,7 @@ export class AutoUpdater {
     }
     if (
       typeof ref.folder !== "string" ||
-      !/^comfdex-update-[a-zA-Z0-9-]{1,80}$/.test(ref.folder)
+      !stagingName.test(ref.folder)
     )
       return null;
     const folder = (await data.getEntries()).find(
@@ -145,7 +167,11 @@ export class AutoUpdater {
     if (!file) return null;
     const parsed = await readParsedStatus(file);
     if (!parsed) return null;
-    if (TERMINAL_PHASES.has(parsed.status.phase)) return parsed.status;
+    const terminal = async (status: AutoUpdateStatus) => {
+      if (!this.launching) await this.cleanupStaging();
+      return status;
+    };
+    if (TERMINAL_PHASES.has(parsed.status.phase)) return terminal(parsed.status);
 
     const nowMs = this.now();
     const startedAtMs = timestampMs(ref.startedAt);
@@ -174,7 +200,7 @@ export class AutoUpdater {
           }),
         )
         .catch(() => {});
-      return recovered;
+      return terminal(recovered);
     };
 
     if (
@@ -184,7 +210,7 @@ export class AutoUpdater {
     ) {
       const fresh = await readParsedStatus(file);
       if (fresh) {
-        if (TERMINAL_PHASES.has(fresh.status.phase)) return fresh.status;
+        if (TERMINAL_PHASES.has(fresh.status.phase)) return terminal(fresh.status);
         if (
           fresh.pid !== undefined &&
           fresh.pid !== pid &&
@@ -239,7 +265,10 @@ export class AutoUpdater {
     const nextVersion = stableVersion(release!.latestVersion);
     try {
       const existing = await this.status();
-      if (existing && !TERMINAL_PHASES.has(existing.phase)) return existing;
+      if (existing && !TERMINAL_PHASES.has(existing.phase)) {
+        await this.cleanupStaging();
+        return existing;
+      }
 
       let requestPayload: Record<string, unknown>;
       let executableBytes: Uint8Array | ArrayBuffer;
@@ -319,7 +348,12 @@ export class AutoUpdater {
       const request = await folder.createFile("request.json", {
         overwrite: true,
       });
-      await request.write(JSON.stringify(requestPayload));
+      await request.write(JSON.stringify({
+        ...requestPayload,
+        updateSource: release!.updateSource ?? "auto",
+        cnbRepository: release!.cnbRepository ?? "",
+        mirrorBaseUrl: release!.mirrorBaseUrl ?? "",
+      }));
       const startedAt = new Date(this.now()).toISOString();
       const initial: AutoUpdateStatus = {
         phase: "starting",
@@ -334,6 +368,7 @@ export class AutoUpdater {
         overwrite: true,
       });
       await active.write(JSON.stringify({ folder: folder.name, startedAt }));
+      await this.cleanupStaging();
       const launchResult = await launchExecutable(
         executable.nativePath,
         launchReason,

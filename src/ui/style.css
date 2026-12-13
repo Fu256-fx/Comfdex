@@ -173,6 +173,49 @@ p {
 }
 
 /* Form primitives */
+.numeric-stepper {
+  position: relative;
+  display: flex;
+  min-width: 0;
+}
+
+.numeric-stepper input {
+  width: 100%;
+  padding-right: 32px;
+  font-variant-numeric: tabular-nums;
+}
+
+.numeric-stepper-actions {
+  position: absolute;
+  inset: 1px 1px 1px auto;
+  width: 24px;
+  display: grid;
+  grid-template-rows: 1fr 1fr;
+  border-left: 1px solid var(--cd-border);
+  border-radius: 0 var(--cd-radius-sm) var(--cd-radius-sm) 0;
+  overflow: hidden;
+}
+
+.numeric-stepper-actions button {
+  padding: 0;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+  color: var(--cd-text-secondary);
+  background: transparent;
+  font-size: 9px;
+  line-height: 1;
+}
+
+.numeric-stepper-actions button + button {
+  border-top: 1px solid var(--cd-border);
+}
+
+.numeric-stepper-actions button:hover:not(:disabled) {
+  color: var(--cd-accent-soft);
+  background: rgba(var(--cd-accent-rgb), 0.14);
+}
+
 input,
 select,
 textarea {
@@ -1097,7 +1140,7 @@ input[type="range"] {
 }
 
 .app-footer.has-task .comfdex-signature {
-  margin-top: 4px;
+  display: none;
 }
 
 .app-footer .comfdex-signature {
@@ -1111,19 +1154,77 @@ input[type="range"] {
   font-size: var(--cd-text-xs);
 }
 
-.task-monitor-heading {
+
+.queue-toggle, .queue-line, .queue-detail, .queue-toolbar, .cloud-job-tabs {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  min-height: 20px;
+  gap: var(--cd-space-2);
 }
-
-.task-monitor-heading > span {
+.queue-toggle {
+  width: 100%;
+  padding: 4px 0;
+  flex-wrap: wrap;
+  background: transparent;
+  border: none;
+  font-size: var(--cd-text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--cd-text-secondary);
+  cursor: pointer;
+}
+.queue-toggle strong { color: var(--cd-text); margin-right: auto; }
+.queue-toggle:hover strong, .queue-toggle[aria-expanded="true"] strong { color: var(--cd-blue); }
+.queue-caption, .queue-line strong {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   min-width: 0;
-  overflow-wrap: anywhere;
-  line-height: 1.4;
 }
+.queue-caption { line-height: 1.6; }
+#task-drawer {
+  border: 1px solid var(--cd-border);
+  border-radius: var(--cd-radius-md);
+  background: var(--cd-panel-bg);
+  margin: 4px 0;
+}
+.queue-toolbar, .queue-row { padding: 7px 10px; }
+.queue-toolbar { justify-content: space-between; }
+.queue-scroll { overflow-y: auto; max-height: min(42vh, 420px); overscroll-behavior: contain; }
+.queue-row { border-top: 1px solid var(--cd-divider); }
+.queue-row:hover { background: var(--cd-surface-hover); }
+.queue-line strong { flex: 1; color: var(--cd-text); font-size: var(--cd-text-sm); }
+.queue-engine, .queue-status {
+  flex-shrink: 0;
+  padding: 2px 6px;
+  font-variant-numeric: tabular-nums;
+  background: var(--cd-secondary-bg);
+  border-radius: var(--cd-radius-sm);
+}
+.queue-engine.local, .queue-status.running { color: var(--cd-blue); }
+.queue-engine.cloud { color: var(--cd-accent-soft); background: rgba(var(--cd-accent-rgb), .12); }
+.queue-status.completed { color: var(--cd-green); }
+.queue-status.failed { color: var(--cd-red); }
+.queue-status.write-pending, .queue-warning { color: var(--cd-yellow); }
+.queue-detail { margin-top: 5px; }
+.queue-detail > span { flex: 1; overflow-wrap: anywhere; min-width: 0; line-height: 1.5; }
+.queue-detail button, .queue-toolbar button { flex-shrink: 0; font-size: var(--cd-text-xs); }
+.cloud-job-tabs { overflow-x: auto; padding: 10px; }
+.cloud-job-tabs button {
+  flex-shrink: 0;
+  background: var(--cd-secondary-bg);
+  border: 1px solid var(--cd-border);
+  color: var(--cd-text-secondary);
+  font-size: var(--cd-text-sm);
+  padding: 5px 9px;
+  border-radius: var(--cd-radius-pill);
+  cursor: pointer;
+}
+.cloud-job-tabs button:hover { background: var(--cd-secondary-hover); }
+.cloud-job-tabs button[aria-pressed="true"] {
+  border-color: var(--cd-accent-border);
+  background: rgba(var(--cd-accent-rgb), .12);
+  color: var(--cd-blue);
+}
+.cloud-job-label { padding: 0 12px 8px; overflow-wrap: anywhere; color: var(--cd-text-secondary); font-size: var(--cd-text-xs); }
 
 .interrupt-button {
   display: inline-flex;
@@ -1153,7 +1254,10 @@ input[type="range"] {
 }
 
 .task-meter {
-  padding-top: 6px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
 }
 
 .task-meter-track {
@@ -1187,11 +1291,7 @@ input[type="range"] {
   animation: meter-sheen 1.5s ease-in-out infinite;
 }
 
-.task-meter-caption {
-  display: flex;
-  justify-content: center;
-  padding-top: 3px;
-}
+.task-meter-caption { display: flex; }
 
 .task-meter-caption > span {
   font-variant-numeric: tabular-nums;

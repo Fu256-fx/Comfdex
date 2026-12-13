@@ -5,7 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import type { HostPlatform } from "../host/platform";
 import { DesktopPhotoshop } from "./photoshop";
-import { atomicWrite, desktopRuntimeTemp, openFolder, storage } from "./storage";
+import { atomicWrite, desktopRuntimeTemp, openFolder, storage, workspaceCacheRoot } from "./storage";
+import { workspaceArtifacts } from "./workspace-cache";
 
 const nativeFolder = app.isPackaged
   ? path.join(process.resourcesPath, "native")
@@ -13,7 +14,7 @@ const nativeFolder = app.isPackaged
 const updaterFolder = app.isPackaged
   ? path.join(process.resourcesPath, "updater")
   : path.join(__dirname, "updater");
-const photoshop = new DesktopPhotoshop(nativeFolder);
+const photoshop = new DesktopPhotoshop(nativeFolder, workspaceCacheRoot);
 const runtimeExits = new Set<Promise<void>>();
 
 function launchDetached(
@@ -55,7 +56,7 @@ function launchDetached(
 
 async function launchWorkflowRuntime(executablePath: string): Promise<string> {
   const directory = await realpath(path.dirname(executablePath));
-  const temp = await realpath(desktopRuntimeTemp());
+  const temp = await realpath(await desktopRuntimeTemp());
   if (path.dirname(directory) !== temp ||
       !/^comfdex-sdppp-[0-9a-f-]{36}$/.test(path.basename(directory)))
     return "工作流环境目录无效。";
@@ -104,6 +105,14 @@ function isProcessRunning(pid: number): boolean {
 }
 
 export const platform: HostPlatform = {
+  async workspaceArtifacts(clear) {
+    if (clear) {
+      await waitForWorkflowRuntimes();
+      if (runtimeExits.size) throw new Error("工作流环境正在退出，请稍后重试。");
+    }
+    return photoshop.serial(async () =>
+      workspaceArtifacts(await workspaceCacheRoot(), clear, app.getPath("temp")));
+  },
   photoshop: { external: photoshop },
   storage,
   shell: {

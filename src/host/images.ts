@@ -1,3 +1,4 @@
+import { withPhotoshop } from "./photoshop-queue";
 import { AppError } from "../core/errors";
 import {
   captureBounds,
@@ -51,7 +52,11 @@ export interface PixelCapture {
   bitDepth?: 8 | 16 | 32;
   mask?: Uint8Array;
 }
-export async function readInput(
+export function readInput(...args: Parameters<typeof readInputUnlocked>) {
+  return withPhotoshop(args[0], () => readInputUnlocked(...args));
+}
+
+async function readInputUnlocked(
   photoshop: any,
   sessionId: string,
   options: ImageInputOptions,

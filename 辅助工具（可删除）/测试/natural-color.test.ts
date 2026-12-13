@@ -13,7 +13,7 @@ import {
 import { writeResult } from "../../src/host/write-result";
 import { writeCloudSelection } from "../../src/host/write-cloud-selection";
 import { CloudJobs } from "../../src/host/cloud-jobs";
-import { BasicJobs } from "../../src/host/basic-jobs";
+import { BasicJobs, LocalJob } from "../../src/host/basic-jobs";
 import type { ApiWorkflow } from "../../src/types";
 import type { NaturalColorResult } from "../../src/core/natural-color";
 import {
@@ -592,20 +592,16 @@ test("cloud return uses same correction transaction, preserves selection alpha a
   assert.equal(h.document.selection, h.selection);
   assert.equal(h.calls.filter((c) => c.type === "modal").length, 1);
   const second = host();
-  const jobs = new CloudJobs(second.ps, {} as any, async () => ({}) as any);
-  Object.assign(jobs, {
-    job: { id: "cached", status: "completed", hasImage: true },
-    bytes: png,
-    mime: "image/png",
-    file: {},
-  });
-  const first = await jobs.writeSelection("cached", "one-click", "test", true);
-  const duplicate = await jobs.writeSelection(
-    "cached",
-    "one-click",
-    "test",
-    false,
-  );
+  const name = "comfdex-01234567-89ab-cdef-0123-456789abcdef-cloud.png";
+  const jobs = new CloudJobs(second.ps, {
+    folder: async () => ({ getEntries: async () => [
+      { name, isFile: true, getMetadata: async () => ({}) },
+    ] }),
+    read: async () => ({ file: {}, bytes: png }),
+  } as any, async () => ({}) as any);
+  const restored = await jobs.restoreLatest();
+  const first = await jobs.writeSelection(restored!.id, "one-click", "test", true);
+  const duplicate = await jobs.writeSelection(restored!.id, "one-click", "test", false);
   assert.deepEqual(duplicate, first);
   assert.equal(second.layers.length, 4);
   assert.equal(second.calls.filter((c) => c.type === "modal").length, 1);
@@ -728,7 +724,7 @@ test("basic outpaint without real generated overlap skips rather than creating e
       },
     };
   };
-  const jobs = new BasicJobs(h.ps, "test", undefined, async () => ({
+  const jobs = new LocalJob(h.ps, "test", undefined, async () => ({
     naturalColor: true,
     naturalColorSettings: DEFAULT_NATURAL_COLOR_SETTINGS,
   }));
@@ -774,7 +770,7 @@ test("real generated overlap produces nonidentity outpaint curves; neutral pairs
       pair.set(raw.subarray(y * 64 * 4, (y + 1) * 64 * 4), (y * 128 + 64) * 4);
     }
     const downloads: string[] = [];
-    const jobs = new BasicJobs(h.ps, "test", undefined, async () => ({
+    const jobs = new LocalJob(h.ps, "test", undefined, async () => ({
       naturalColor: enabled,
       naturalColorSettings: DEFAULT_NATURAL_COLOR_SETTINGS,
     }));
@@ -1276,6 +1272,65 @@ test("custom editing runs the selected output, refreshes PS main and mask, prese
     assert.match(jobs.get()!.message, /已完成自然校色/);
     assert.equal(h.layers[1].pixels[3], 0);
     assert.equal(h.layers[1].pixels[7], 128);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("selection-required imported workflows honor natural color for selection and document returns", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    for (const outputRange of ["selection", "document"] as const) {
+      for (const { enabled, mode, preserveColor } of [
+        { enabled: true, mode: "precisionCurves", preserveColor: false },
+        { enabled: true, mode: "actionLayers", preserveColor: false },
+        { enabled: false, mode: "precisionCurves", preserveColor: false },
+        { enabled: true, mode: "precisionCurves", preserveColor: true },
+      ] as const) {
+        const h = customFixture();
+        const getPixels = h.ps.imaging.getPixels;
+        h.ps.imaging.getPixels = async (request: any) => {
+          const result = await getPixels(request);
+          if (outputRange === "document" && request.layerID !== undefined) {
+            result.imageData.width = h.document.width;
+            result.imageData.height = h.document.height;
+          }
+          return result;
+        };
+        globalThis.fetch = h.fetcher;
+        const jobs = new BasicJobs(h.ps, "test", undefined, async () => ({
+          naturalColor: enabled,
+          naturalColorSettings: { ...DEFAULT_NATURAL_COLOR_SETTINGS, mode },
+        }));
+        jobs.start({
+          requestId: `selection-required-${outputRange}-${enabled}-${mode}-${preserveColor}`,
+          toolId: "workflow",
+          url: "http://localhost:8189",
+          path: "",
+          workflowText: JSON.stringify(h.graph),
+          profileId: "",
+          values: [],
+          fullReference: true,
+          workflowSelectionRequired: true,
+          workflowOutputRange: outputRange,
+          workflowPreserveColor: preserveColor,
+          workflowInputNodes: ["main"],
+          workflowOutputNode: "z",
+        });
+        await waitForJob(jobs, "completed");
+        const applied = enabled && !preserveColor;
+        const color = jobs.get()!.naturalColorResults?.[0];
+        assert.equal(
+          color?.status,
+          applied ? "applied" : "off",
+          `${outputRange} return must honor the saved natural color switch: ${jobs.get()!.message}`,
+        );
+        if (applied) assert.equal(color?.mode, mode);
+        assert.equal(h.layers.length, applied ? 4 : 2);
+        assert.equal(h.inspect().submissions, 1);
+        assert.deepEqual(h.inspect().submitted.reference, h.graph.reference);
+      }
+    }
   } finally {
     globalThis.fetch = originalFetch;
   }

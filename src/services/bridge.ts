@@ -54,6 +54,10 @@ export type HostOperation =
   | "relight.fullscreen.init"
   | "relight.fullscreen.sync"
   | "relight.fullscreen.finish"
+  | "tasks.list"
+  | "tasks.cancel"
+  | "tasks.retry"
+  | "tasks.clear"
   | "job.start"
   | "job.get"
   | "job.retry"
@@ -63,6 +67,10 @@ export type HostOperation =
   | "api.key.remove"
   | "api.models"
   | "api.chat"
+  | "agent.run"
+  | "agent.rollback"
+  | "workspace.cache.status"
+  | "workspace.cache.clear"
   | "api.configure"
   | "api.import"
   | "api.minimax.switch"
@@ -117,6 +125,22 @@ window.addEventListener("message", (event) => {
       progress.delta.length <= 20000
     )
       call.onProgress?.({ phase: "answer", delta: progress.delta });
+    else if (isPhotoshopHost() && progress?.phase === "baseline") {
+      const b = progress.baseline;
+      if (Number.isSafeInteger(b?.documentId) && b.documentId > 0 &&
+          typeof b.documentName === "string" && b.documentName.trim() && b.documentName.length <= 1024 &&
+          typeof b.snapshotName === "string" && b.snapshotName.trim() && b.snapshotName.length <= 255 &&
+          Number.isSafeInteger(b.createdAt) && b.createdAt >= 0) {
+        const {documentId, documentName, snapshotName, createdAt} = b;
+        call.onProgress?.({phase:"baseline", baseline:{documentId, documentName, snapshotName, createdAt}});
+      }
+    } else if (isPhotoshopHost() && progress?.phase === "tool") {
+      const {name, label, status, summary} = progress;
+      if (typeof name === "string" && typeof label === "string" &&
+          ["running","done","error"].includes(status) &&
+          (summary === undefined || typeof summary === "string"))
+        call.onProgress?.({phase:"tool", name, label, status, summary});
+    }
     return;
   }
   call.dispose();
@@ -137,7 +161,7 @@ export function isPhotoshopHost(): boolean {
 export async function requestHost<T>(
   op: HostOperation,
   payload?: unknown,
-  timeoutMs = 5000,
+  timeoutMs = op === "job.start" ? 120000 : 5000,
   onProgress?: (progress: ChatProgress) => void,
   signal?: AbortSignal,
 ): Promise<T> {
@@ -155,7 +179,7 @@ export async function requestHost<T>(
       signal?.removeEventListener("abort", stop);
     };
     const cancelHost = () => {
-      if (op !== "api.chat") return;
+      if (op !== "api.chat" && op !== "agent.run") return;
       try {
         window.uxpHost?.postMessage({ channel, direction: "cancel", id });
       } catch {
@@ -173,7 +197,7 @@ export async function requestHost<T>(
       reject(
         new AppError(
           "HOST_TIMEOUT",
-          op === "api.chat"
+          op === "api.chat" || op === "agent.run"
             ? "Photoshop 消息桥没有返回本次对话的结果，请重载 Comfdex 后重试。"
             : "Photoshop 消息桥未响应，请重载 Comfdex 插件；这不是 ComfyUI 服务超时。",
           true,

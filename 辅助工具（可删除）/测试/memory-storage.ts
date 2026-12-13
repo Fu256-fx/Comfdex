@@ -2,6 +2,7 @@ export function memoryFolder(
   name: string,
   files = new Map<string, any>(),
   parent = "C:\\Comfdex测试缓存",
+  remove?: () => void,
 ) {
   const folders = new Map<string, any>();
   const file = (filename: string) => ({
@@ -33,6 +34,10 @@ export function memoryFolder(
     isFolder: true,
     isFile: false,
     nativePath: `${parent}\\${name}`,
+    async delete() {
+      if (files.size || folders.size) throw Error("Folder is not empty");
+      remove?.();
+    },
     async getEntries() {
       return [...files.keys()].map(file).concat([...folders.values()]);
     },
@@ -54,7 +59,7 @@ export function memoryFolder(
       if (!folders.has(child))
         folders.set(
           child,
-          memoryFolder(child, new Map(), `${parent}\\${name}`),
+          memoryFolder(child, new Map(), `${parent}\\${name}`, () => folders.delete(child)),
         );
       return folders.get(child);
     },

@@ -23,6 +23,7 @@ import {
 } from "../core/config";
 import { readableError } from "../core/errors";
 import { CHAT_REQUEST_TIMEOUT_MS } from "../core/prompt-chat";
+import { cleanupSummary, confirmCleanup, type WorkspaceStatus, type CacheReceipt } from "./workspace-cache";
 import { Field } from "./fields";
 import { Icon } from "./icons";
 import { PanelDialog } from "./panel-dialog";
@@ -169,7 +170,7 @@ export function ConnectionSettings(props: SettingsProps) {
           hidden={tab !== "updates"}
           className={tab === "updates" ? `settings-enter-${tabDir}` : undefined}
         >
-          <UpdateSettings active={tab === "updates"} />
+          <UpdateSettings active={tab === "updates"} config={props.state.config} save={props.save} />
         </section>
       </div>
     </PanelDialog>
@@ -1127,11 +1128,8 @@ function Preferences({
   save,
   active,
 }: Pick<SettingsProps, "state" | "save"> & { active: boolean }) {
-  const [info, setInfo] = useState<{
-    path: string;
-    count: number;
-    bytes: number;
-  }>();
+  const [info, setInfo] = useState<WorkspaceStatus>();
+  const desktopCache = !!window.comfdexDesktop;
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
   const [soundVolumeDraft, setSoundVolumeDraft] = useState<number>();
@@ -1167,7 +1165,7 @@ function Preferences({
   }, [save]);
   useEffect(() => {
     if (active && isPhotoshopHost())
-      void requestHost<NonNullable<typeof info>>("cache.status")
+      void requestHost<WorkspaceStatus>(desktopCache ? "workspace.cache.status" : "cache.status",undefined,30000)
         .then(setInfo)
         .catch((error) =>
           setFeedback({ text: readableError(error), error: true }),
@@ -1176,22 +1174,21 @@ function Preferences({
   async function cacheAction(
     op: "cache.clear" | "cache.choose" | "cache.reset",
   ) {
+    if (desktopCache && op === "cache.clear" && !confirmCleanup()) return;
     setBusy(true);
     setFeedback(undefined);
     try {
-      const result = await requestHost<
-        NonNullable<typeof info> & {
-          removed?: number;
-          chatsRemoved?: number;
-          warning?: string;
-        }
-      >(op, undefined, op === "cache.choose" ? 300000 : 20000);
+      const result = await requestHost<CacheReceipt>(
+        desktopCache && op === "cache.clear" ? "workspace.cache.clear" : op,
+        undefined, op === "cache.choose" ? 300000 : 120000);
       setInfo(result);
       window.dispatchEvent(new Event("comfdex-cache-changed"));
+      if (desktopCache && op !== "cache.clear")
+        setInfo(await requestHost<WorkspaceStatus>("workspace.cache.status",undefined,30000));
       setFeedback({
         text:
           op === "cache.clear"
-            ? `图片与对话缓存已清理。${result.warning ?? ""}`
+            ? desktopCache ? cleanupSummary(result) : `图片与对话缓存已清理。${result.warning ?? ""}`
             : "缓存位置已更新。",
       });
     } catch (error) {
@@ -1223,10 +1220,10 @@ function Preferences({
         <div className="settings-preference-card">
           <div className="settings-card-heading">
             <div>
-              <h3>图片与对话缓存</h3>
+              <h3>{desktopCache ? "脚本与工作区缓存" : "图片与对话缓存"}</h3>
               <p>
                 {info
-                  ? `${info.count} 张图片 · ${(info.bytes / 1024 / 1024).toFixed(1)} MB`
+                  ? `${info.count} 张图片 · ${((info.bytes + (info.artifactBytes ?? 0)) / 1024 / 1024).toFixed(1)} MB`
                   : "保存在本机"}
               </p>
             </div>
@@ -1236,10 +1233,13 @@ function Preferences({
               onClick={() => void cacheAction("cache.clear")}
             >
               <Icon name="trash" size={14} />
-              清理缓存
+              {desktopCache ? "清理脚本与缓存" : "清理缓存"}
             </button>
           </div>
-          <p className="settings-caption">清理图片、对话与草稿，保留 SKILL</p>
+          {desktopCache && info && <p className="settings-caption">
+            脚本文件 {info.scripts ?? 0} · Agent 预览 {info.agent ?? 0} · 运行文件 {info.runtime ?? 0}
+          </p>}
+          <p className="settings-caption">清理图片、对话与草稿，保留密钥、设置、预设和 SKILL</p>
           <details className="settings-cache-location">
             <summary>缓存位置</summary>
             <p className="settings-cache-path" title={info?.path}>

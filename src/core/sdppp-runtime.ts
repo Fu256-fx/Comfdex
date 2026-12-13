@@ -1,5 +1,7 @@
 export type SdpppValue = string | number | boolean | null;
 export interface SdpppWidget {
+  type?: string;
+  inputType?: string;
   index: number;
   name?: string;
   outputType: string;

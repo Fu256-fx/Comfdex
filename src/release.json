@@ -1,4 +1,15 @@
 {
-  "version": "1.0.18",
-  "repository": "Fu256-fx/Comfdex"
+  "version": "1.0.20",
+  "repository": "Fu256-fx/Comfdex",
+  "updateMirror": {
+    "cnbRepository": "",
+    "mirrorBaseUrl": "",
+    "githubProxies": [
+      "https://cdn.gh-proxy.org",
+      "https://edgeone.gh-proxy.org",
+      "https://hk.gh-proxy.org",
+      "https://gh-proxy.com",
+      "https://ghfast.top"
+    ]
+  }
 }

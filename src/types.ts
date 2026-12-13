@@ -59,6 +59,7 @@ export interface ReferenceImage {
   noSelection?: boolean;
 }
 export interface BasicJobRequest {
+  expectedDocumentId?: number;
   requestId: string;
   url: string;
   path: string;
@@ -70,6 +71,7 @@ export interface BasicJobRequest {
   workflowInputNodes?: string[];
   workflowOutputNode?: string;
   workflowSelectionRequired?: boolean;
+  workflowOutputRange?: "selection" | "document";
   workflowPreserveColor?: boolean;
   workflowPreserveAlpha?: boolean;
   workflowPrimaryInputNode?: string;
@@ -79,8 +81,14 @@ export interface BasicJobRequest {
   values: { nodeId: string; field: string; value: string | number | boolean }[];
 }
 export interface BasicJob {
+  label?: string;
+  documentName?: string;
+  createdAt?: number;
+  queuePosition?: number;
+  engine?: "local" | "cloud";
   id: string;
   requestId?: string;
+  enqueued?: boolean;
   accepted?: boolean;
   toolId: string;
   status: TaskStatus;
@@ -97,6 +105,18 @@ export interface BasicJob {
   errorCode?: string;
   workflowOutputs?: Record<string, unknown>;
   naturalColorResults?: import("./core/natural-color").NaturalColorResult[];
+}
+export interface CloudJob extends BasicJob {
+  hasImage: boolean;
+  hasPhotoshopSource?: boolean;
+  serviceId?: string;
+  modelId?: string;
+  writing?: boolean;
+  returned?: boolean;
+}
+export interface TaskList {
+  local: BasicJob[];
+  cloud: CloudJob[];
 }
 export interface ImageInputRef {
   kind: InputSource;
@@ -196,7 +216,11 @@ export interface WorkflowDescriptor {
   profiles?: WorkflowProfile[];
   sdppp?: boolean;
   controls?: WorkflowControl[];
-  photoshopSelection?: { inputNode: string; outputNode: string };
+  photoshopSelection?: {
+    inputNode: string;
+    outputNode: string;
+    outputRange?: "selection" | "document";
+  };
 }
 export interface WorkflowDocument {
   workflow: ApiWorkflow;
@@ -215,6 +239,8 @@ export interface ValidationResult {
   outputs: string[];
 }
 export interface AppConfig {
+  updateSource?: "auto" | "mirror" | "github";
+  updateMirrorUrl?: string;
   schemaVersion: 1;
   comfyUrl: string;
   localOnly: boolean;

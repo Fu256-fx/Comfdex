@@ -14,6 +14,7 @@ export interface UpdaterPlatform {
 }
 
 export interface HostPlatform {
+  workspaceArtifacts?(clear: boolean): Promise<{scripts: number; agent: number; runtime: number; artifactBytes: number}>;
   entrypoints?: any;
   photoshop: any;
   storage: any;

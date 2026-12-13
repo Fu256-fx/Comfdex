@@ -1,10 +1,80 @@
 import { AppError } from "./errors";
 import releaseConfig from "../release.json";
+import type { AppConfig } from "../types";
 
 export const PLUGIN_VERSION = releaseConfig.version;
 export const UPDATE_REPOSITORY = releaseConfig.repository;
+type UpdateOptions = Pick<AppConfig, "updateSource" | "updateMirrorUrl"> & {
+  cnbRepository?: string;
+  githubProxies?: string[];
+  desktop?: boolean;
+};
+type MirrorDefaults = {
+  cnbRepository?: string;
+  mirrorBaseUrl?: string;
+  githubProxies?: string[];
+};
+const defaults =
+  (releaseConfig as { updateMirror?: MirrorDefaults }).updateMirror ?? {};
+export const defaultGithubProxies: readonly string[] = (
+  Array.isArray(defaults.githubProxies) ? defaults.githubProxies : []
+).flatMap((entry) => {
+  try {
+    const normalized = normalizeMirrorUrl(entry);
+    return normalized ? [normalized] : [];
+  } catch {
+    return [];
+  }
+});
+export const hasDefaultMirror = Boolean(
+  defaults.mirrorBaseUrl ||
+    defaults.cnbRepository ||
+    defaultGithubProxies.length,
+);
+
+export function normalizeMirrorUrl(raw: unknown): string {
+  if (raw == null || raw === "") return "";
+  if (typeof raw === "string") {
+    const text = raw.trim();
+    if (!text) return "";
+    if (/^https:\/\/[^/?#]+/i.test(text) && !/[\s\\?#@]/.test(text)) {
+      try {
+        const url = new URL(text);
+        if (
+          url.protocol === "https:" &&
+          url.hostname &&
+          !url.username &&
+          !url.password
+        )
+          return url.href.replace(/\/+$/, "");
+      } catch {
+        /* Report a single validation error below. */
+      }
+    }
+  }
+  throw new AppError(
+    "UPDATE_MIRROR",
+    "镜像地址需为 HTTPS 网址，不能包含账号、密码、查询参数或片段。",
+  );
+}
+
+export function mirrorBase(options: UpdateOptions = {}) {
+  const custom = normalizeMirrorUrl(
+    options.updateMirrorUrl || defaults.mirrorBaseUrl,
+  );
+  if (custom) return custom;
+  const repo = options.cnbRepository ?? defaults.cnbRepository;
+  if (!repo) return "";
+  if (!/^[\w-][\w.-]*(\/[\w-][\w.-]*)+$/.test(repo))
+    throw new AppError("UPDATE_MIRROR", "CNB 仓库路径无效。");
+  return `https://cnb.cool/${repo}/-/releases/download`;
+}
 
 export interface UpdateRelease {
+  source?: "github" | "mirror";
+  updateSource?: AppConfig["updateSource"];
+  cnbRepository?: string;
+  mirrorBaseUrl?: string;
   currentVersion: string;
   latestVersion: string;
   updateAvailable: boolean;
@@ -129,6 +199,7 @@ export function parseUpdateRelease(
   const published =
     typeof data.published_at === "string" ? Date.parse(data.published_at) : NaN;
   return {
+    source: "github",
     currentVersion: stableVersion(currentVersion),
     latestVersion,
     updateAvailable: isNewerVersion(latestVersion, currentVersion),
@@ -152,29 +223,96 @@ export function parseUpdateRelease(
   };
 }
 
-export async function checkForUpdate(
-  fetcher: typeof fetch = (url, init) => fetch(url, init),
-  timeoutMs = 12000,
+// Mirrors expose latest.json and v<version>/<filename> under the same base.
+// Only names are read from the manifest. Never follow an asset URL from JSON.
+function parseMirrorRelease(
+  value: unknown,
+  base: string,
+  desktop = false,
+): UpdateRelease {
+  const data = value as Record<string, unknown> | null;
+  if (
+    !data ||
+    (data.draft !== undefined && data.draft !== false) ||
+    (data.prerelease !== undefined && data.prerelease !== false)
+  )
+    throw new AppError("UPDATE_RELEASE", "镜像未返回正式版本。");
+  const version = stableVersion(data.tag_name ?? data.version);
+  const tag = "v" + version;
+  const result = parseUpdateRelease({
+    ...data,
+    draft: false,
+    prerelease: false,
+    tag_name: tag,
+    assets: [],
+  });
+  const assets = data.assets;
+  function asset(name: string) {
+    // A compact version-only manifest advertises the standard joint package.
+    if (assets === undefined)
+      return name.endsWith("-Windows-Update.zip") ? name : null;
+    if (!Array.isArray(assets)) return null;
+    return assets.some(
+      (a) =>
+        a === name ||
+        (a?.name === name &&
+          (a.state === undefined || a.state === "uploaded") &&
+          (a.size === undefined ||
+            (Number.isSafeInteger(a.size) && a.size > 0))),
+    )
+      ? name
+      : null;
+  }
+  const assetName = asset(`Comfdex-${version}-PLUGINS.zip`);
+  const bundleAssetName = asset(`Comfdex-${version}-Windows-Update.zip`);
+  const desktopInstallerName = asset(
+    `Comfdex-Desktop-${version}-Windows-x64.exe`,
+  );
+  if (!bundleAssetName && (desktop || !assetName))
+    throw new AppError("UPDATE_RELEASE", "镜像缺少更新包。");
+  const url = (name: string | null) => name && `${base}/${tag}/${name}`;
+  return {
+    ...result,
+    source: "mirror",
+    assetName,
+    bundleAssetName,
+    desktopInstallerName,
+    downloadUrl: url(assetName),
+    bundleDownloadUrl: url(bundleAssetName),
+    desktopInstallerUrl: url(desktopInstallerName),
+  };
+}
+
+async function fetchRelease(
+  fetcher: typeof fetch,
+  timeoutMs: number,
+  mirror = "",
+  desktop = false,
+  githubProxy = "",
 ): Promise<UpdateRelease> {
-  repositoryUrl();
   const controller =
     typeof AbortController === "undefined" ? undefined : new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const officialApiUrl = `https://api.github.com/repos/${UPDATE_REPOSITORY}/releases/latest`;
+  const requestUrl = mirror
+    ? `${mirror}/latest.json`
+    : githubProxy
+      ? `${githubProxy}/${officialApiUrl}`
+      : officialApiUrl;
   try {
     const request = async () => {
-      const response = await fetcher(
-        `https://api.github.com/repos/${UPDATE_REPOSITORY}/releases/latest`,
-        {
-          headers: {
-            Accept: "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-          },
-          signal: controller?.signal,
-          redirect: "error",
-          credentials: "omit",
-          cache: "no-store",
-        },
-      );
+      const response = await fetcher(requestUrl, {
+        headers: mirror
+          ? { Accept: "application/json" }
+          : {
+              Accept: "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+            },
+        signal: controller?.signal,
+        redirect: "error",
+        credentials: "omit",
+        cache: "no-store",
+      });
       if (response.status === 404)
         throw new AppError(
           "UPDATE_NOT_PUBLISHED",
@@ -206,7 +344,9 @@ export async function checkForUpdate(
           "GitHub 未返回有效的更新信息，请稍后重试。",
         );
       }
-      return parseUpdateRelease(data);
+      if (mirror) return parseMirrorRelease(data, mirror, desktop);
+      const parsed = parseUpdateRelease(data);
+      return githubProxy ? { ...parsed, source: "mirror" as const } : parsed;
     };
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
@@ -231,4 +371,78 @@ export async function checkForUpdate(
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+export async function checkForUpdate(
+  fetcher: typeof fetch = (url, init) => fetch(url, init),
+  timeoutMs = 12000,
+  options: UpdateOptions = {},
+): Promise<UpdateRelease> {
+  repositoryUrl();
+  const updateSource = options.updateSource ?? "auto";
+  const cnbRepository = options.cnbRepository ?? defaults.cnbRepository ?? "";
+  let fallback = false;
+  if (updateSource !== "github") {
+    const base = mirrorBase(options);
+    if (base) {
+      try {
+        const release = await fetchRelease(
+          fetcher,
+          Math.min(5000, timeoutMs),
+          base,
+          options.desktop,
+        );
+        return {
+          ...release,
+          updateSource,
+          cnbRepository,
+          mirrorBaseUrl: normalizeMirrorUrl(
+            options.updateMirrorUrl || defaults.mirrorBaseUrl,
+          ),
+        };
+      } catch {
+        // Use a fresh timeout and abort controller for the official fallback.
+        fallback = true;
+      }
+    } else {
+      const proxies = (
+        options.githubProxies ?? [...defaultGithubProxies]
+      ).flatMap((entry) => {
+        try {
+          const normalized = normalizeMirrorUrl(entry);
+          return normalized ? [normalized] : [];
+        } catch {
+          return [];
+        }
+      });
+      if (proxies.length) {
+        for (const proxy of proxies) {
+          try {
+            const release = await fetchRelease(
+              fetcher,
+              Math.min(4500, timeoutMs),
+              "",
+              options.desktop,
+              proxy,
+            );
+            return {
+              ...release,
+              updateSource,
+              cnbRepository,
+              mirrorBaseUrl: "",
+            };
+          } catch {
+            // Try the next acceleration node before falling back to GitHub official.
+          }
+        }
+        fallback = true;
+      }
+    }
+  }
+  return {
+    ...(await fetchRelease(fetcher, timeoutMs)),
+    updateSource: fallback ? "github" : updateSource,
+    cnbRepository,
+    mirrorBaseUrl: "",
+  };
 }

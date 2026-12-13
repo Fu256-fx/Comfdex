@@ -1,12 +1,13 @@
 import { AppError, readableError } from "../core/errors";
 import { createUuid } from "../core/id";
-import type { BasicJob, ReferenceImage } from "../types";
+import type { BasicJob, CloudJob, ReferenceImage } from "../types";
 import type { CloudSource } from "../core/cloud-source";
 import type { ApiDiscoveryAdapter } from "../services/api-center";
 import type { GrsTask } from "../services/grsai";
 import type { ImageCache } from "./image-cache";
-import { decodeBase64 } from "../core/base64";
+import { decodeBase64, encodeBase64 } from "../core/base64";
 import { imageServiceError } from "../services/image-errors";
+import { withPhotoshop } from "./photoshop-queue";
 import { writeCloudSelection } from "./write-cloud-selection";
 import type { CloudWriteReceipt } from "./write-cloud-selection";
 import type { ResultWriteOptions } from "../core/natural-color";
@@ -20,12 +21,7 @@ export interface CloudRequest {
   imageSize: string;
   images?: string[];
 }
-export interface CloudJob extends BasicJob {
-  hasImage: boolean;
-  hasPhotoshopSource?: boolean;
-  serviceId?: string;
-  modelId?: string;
-}
+export type { CloudJob } from "../types";
 export interface CloudOutput {
   write(
     bytes: Uint8Array,
@@ -37,7 +33,157 @@ export interface CloudOutput {
 }
 export type CloudStartResult = CloudJob & { sourceImage?: ReferenceImage };
 
+type AdapterFor = (id: string) => Promise<ApiDiscoveryAdapter>;
+
 export class CloudJobs {
+  private entries = new Map<string, CloudEntry>();
+  private pending: CloudEntry[] = [];
+  private running = new Set<CloudEntry>();
+  private restored = false;
+
+  constructor(
+    private photoshop: any,
+    private cache: ImageCache,
+    private adapterFor: AdapterFor,
+    private output?: CloudOutput,
+    private concurrency = 4,
+  ) {
+    if (!Number.isSafeInteger(concurrency) || concurrency < 1)
+      throw new RangeError("Invalid cloud concurrency");
+  }
+  private create() {
+    return new CloudEntry(
+      this.photoshop,
+      this.cache,
+      this.adapterFor,
+      this.output,
+    );
+  }
+  private entry(id: string) {
+    const entry = this.entries.get(id);
+    if (!entry) throw new AppError("GRS_TASK", "云端任务不存在或已清理。");
+    return entry;
+  }
+  list() {
+    return Array.from(this.entries.values(), (entry) => entry.get()!);
+  }
+  get() {
+    return (
+      this.running.values().next().value?.get() ??
+      this.pending[0]?.get() ??
+      this.list().pop() ??
+      null
+    );
+  }
+  hasActive() {
+    return (
+      !!this.running.size ||
+      [...this.entries.values()].some((entry) => !entry.finished())
+    );
+  }
+  clearCompleted(keep = 0) {
+    const done = [...this.entries.entries()].filter(([, entry]) =>
+      entry.finished(),
+    );
+    for (const [id] of done.slice(0, Math.max(0, done.length - keep)))
+      this.entries.delete(id);
+  }
+  clearResult() {
+    if (this.hasActive())
+      throw new AppError("TASK_BUSY", "请等待云端任务完成。");
+    for (const entry of this.entries.values()) entry.clearResult();
+  }
+  async restoreLatest() {
+    if (this.entries.size || this.restored) return this.get();
+    const entry = this.create();
+    const job = await entry.restoreLatest();
+    if (!this.entries.size && !this.restored && job) {
+      this.restored = true;
+      this.entries.set(job.id, entry);
+    }
+    return this.get();
+  }
+  accepted(requestId: string) {
+    for (const entry of this.entries.values()) {
+      const previous = entry.accepted(requestId);
+      if (previous) return previous;
+    }
+  }
+  start(
+    request: CloudRequest,
+    source?: CloudSource | null,
+    sourceImage?: ReferenceImage,
+  ): CloudStartResult {
+    const previous = this.accepted(request.requestId);
+    if (previous) return previous;
+    const entry = this.create();
+    const job = entry.prepare(request, source, sourceImage);
+    this.restored = true;
+    this.entries.set(job.id, entry);
+    this.pending.push(entry);
+    this.drain();
+    return { ...entry.get()!, sourceImage };
+  }
+  private drain() {
+    while (this.running.size < this.concurrency && this.pending.length) {
+      const entry = this.pending.shift()!;
+      this.running.add(entry);
+      void entry.execute().finally(() => {
+        this.running.delete(entry);
+        this.clearCompleted(20);
+        this.drain();
+      });
+    }
+    this.pending.forEach((entry, i) => entry.wait(i + 1));
+  }
+  async retry(id: string) {
+    const entry = this.entry(id);
+    entry.prepareRetry(id);
+    this.pending.push(entry);
+    this.drain();
+    return entry.get();
+  }
+  end(id: string) {
+    const entry = this.entry(id);
+    const result = entry.end(id);
+    this.pending = this.pending.filter((item) => item !== entry);
+    this.clearCompleted(20);
+    this.drain();
+    return result;
+  }
+  preview(id: string) {
+    return this.entry(id).preview(id);
+  }
+  image(id: string) {
+    return this.entry(id).image(id);
+  }
+  async open(id: string) {
+    try {
+      return await this.entry(id).open(id);
+    } finally {
+      this.clearCompleted(20);
+    }
+  }
+  async writeSelection(
+    id: string,
+    requestId: string,
+    sessionId: string,
+    naturalColor: boolean | ResultWriteOptions = false,
+  ) {
+    try {
+      return await this.entry(id).writeSelection(
+        id,
+        requestId,
+        sessionId,
+        naturalColor,
+      );
+    } finally {
+      this.clearCompleted(20);
+    }
+  }
+}
+
+class CloudEntry {
   private job: CloudJob | null = null;
   private request?: CloudRequest;
   private baseUrl = "";
@@ -50,31 +196,49 @@ export class CloudJobs {
   private writePromise?: Promise<CloudWriteReceipt>;
   private writeRequestId = "";
   private writeReceipt?: CloudWriteReceipt;
-  private writeBlocked = false;
+  private opening = false;
   private source?: CloudSource | null;
   private sourceImage?: ReferenceImage;
   constructor(
     private photoshop: any,
     private cache: ImageCache,
-    private adapterFor: (id: string) => Promise<ApiDiscoveryAdapter>,
+    private adapterFor: AdapterFor,
     private output?: CloudOutput,
   ) {}
+  finished() {
+    return (
+      !this.writePromise &&
+      !this.opening &&
+      !!this.job &&
+      ["completed", "failed", "cancelled"].includes(this.job.status)
+    );
+  }
+  wait(position: number) {
+    this.job!.queuePosition = position;
+    this.state("queued", "排队中（第 " + position + " 位）");
+  }
   private ended(): boolean {
     return this.ending || this.job?.status === "cancelled";
   }
   private finishRun() {
     this.runActive = false;
     if (this.request) this.request.images = undefined;
+    if (this.ending || this.job?.status === "failed") {
+      this.source = undefined;
+      this.sourceImage = undefined;
+    }
     if (this.ending && this.job) {
       this.bytes = undefined;
       this.file = undefined;
+      const unsubmitted = !!this.job.queuePosition && !this.remote;
       this.remote = undefined;
       Object.assign(this.job, {
         status: "cancelled",
         hasImage: false,
         canRetry: false,
-        message:
-          "已结束本机跟踪，已提交的云端任务可能继续处理，可在服务商控制台查看。",
+        message: unsubmitted
+          ? "已取消排队。"
+          : "已结束本机跟踪，已提交的云端任务可能继续处理，可在服务商控制台查看。",
       });
     }
   }
@@ -133,6 +297,9 @@ export class CloudJobs {
               : "image/webp";
         this.job = {
           id: pattern.exec(entry.name)![1],
+          engine: "cloud",
+          label: "云端缓存",
+          createdAt: entry.modified,
           toolId: "cloud",
           status: "completed",
           hasImage: true,
@@ -170,36 +337,23 @@ export class CloudJobs {
     if (requestId && this.request?.requestId === requestId && this.job)
       return { ...this.get()!, sourceImage: this.sourceImage };
   }
-  start(
+  prepare(
     request: CloudRequest,
     source?: CloudSource | null,
     sourceImage?: ReferenceImage,
   ): CloudStartResult {
-    const accepted = this.accepted(request.requestId);
-    if (accepted) return accepted;
-    if (
-      this.runActive ||
-      this.writePromise ||
-      (this.job &&
-        !["completed", "failed", "cancelled"].includes(this.job.status))
-    )
-      throw new AppError(
-        "TASK_BUSY",
-        "已有云端任务，请等待完成或处理已有结果。",
-      );
     if (!request.requestId || !request.serviceId)
       throw new AppError("CLOUD_INPUT", "请先选择服务与模型。");
-    this.request = { ...request };
+    this.request = { ...request, images: request.images?.slice() };
     this.source = source;
     this.sourceImage = sourceImage;
-    this.bytes = undefined;
-    this.file = undefined;
-    this.remote = undefined;
-    this.ending = false;
-    this.writeReceipt = undefined;
-    this.writeRequestId = "";
     this.job = {
       id: createUuid(),
+      requestId: request.requestId,
+      engine: "cloud",
+      createdAt: Date.now(),
+      label: request.modelId,
+      documentName: source?.document.name,
       toolId: "cloud",
       status: "validating",
       message: "正在连接图像服务…",
@@ -209,16 +363,26 @@ export class CloudJobs {
       modelId: request.modelId,
       canRetry: false,
     };
+    return { ...this.job, sourceImage };
+  }
+  async execute() {
+    delete this.job!.queuePosition;
     this.runActive = true;
-    void this.run()
-      .catch((error) => {
-        this.state("failed", readableError(error));
-        if (this.job)
-          this.job.errorCode =
-            error instanceof AppError ? error.code : "CLOUD_ERROR";
-      })
-      .finally(() => this.finishRun());
-    return { ...this.get()!, sourceImage };
+    try {
+      if (this.remote) {
+        this.state("downloading", "正在获取原云端任务…");
+        await this.collect();
+      } else {
+        this.state("validating", "正在连接图像服务…");
+        await this.run();
+      }
+    } catch (error) {
+      this.state("failed", readableError(error));
+      this.job!.errorCode =
+        error instanceof AppError ? error.code : "CLOUD_ERROR";
+    } finally {
+      this.finishRun();
+    }
   }
   private async run() {
     const adapter = await this.adapterFor(this.request!.serviceId);
@@ -404,11 +568,12 @@ export class CloudJobs {
       if (this.job) {
         this.job.errorCode =
           error instanceof AppError ? error.code : "CLOUD_DOWNLOAD";
-        if (this.job.status === "failed") this.job.canRetry = false;
+        this.job.canRetry =
+          this.job.status === "write-pending" && !!this.remote?.id;
       }
     }
   }
-  async retry(id: string) {
+  prepareRetry(id: string) {
     if (
       !this.job ||
       this.job.id !== id ||
@@ -419,10 +584,8 @@ export class CloudJobs {
         "GRS_RETRY",
         "当前没有可重试的云端任务 ID，请检查服务商控制台。",
       );
-    this.state("downloading", "正在获取原云端任务…");
-    this.runActive = true;
-    void this.collect().finally(() => this.finishRun());
-    return this.get();
+    delete this.job.errorCode;
+    this.job.canRetry = false;
   }
   end(id: string) {
     if (
@@ -437,33 +600,15 @@ export class CloudJobs {
     );
     this.ending = true;
     if (!this.runActive) this.finishRun();
+    delete this.job.queuePosition;
     return this.get();
   }
   preview(id: string) {
     if (!this.job || this.job.id !== id || !this.bytes || !this.file)
       throw new AppError("GRS_IMAGE", "当前没有可预览结果。");
-    const alphabet =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const chunks: string[] = [];
-    let chunk = "";
-    for (let i = 0; i < this.bytes.length; i += 3) {
-      const a = this.bytes[i],
-        b = this.bytes[i + 1] ?? 0,
-        c = this.bytes[i + 2] ?? 0;
-      chunk +=
-        alphabet[a >> 2] +
-        alphabet[((a & 3) << 4) | (b >> 4)] +
-        (i + 1 < this.bytes.length
-          ? alphabet[((b & 15) << 2) | (c >> 6)]
-          : "=") +
-        (i + 2 < this.bytes.length ? alphabet[c & 63] : "=");
-      if (chunk.length >= 8192) {
-        chunks.push(chunk);
-        chunk = "";
-      }
-    }
-    chunks.push(chunk);
-    return { dataUrl: `data:${this.mime};base64,${chunks.join("")}` };
+    return {
+      dataUrl: "data:" + this.mime + ";base64," + encodeBase64(this.bytes),
+    };
   }
   image(id: string) {
     if (!this.job?.hasImage || this.job.id !== id || !this.bytes)
@@ -476,11 +621,6 @@ export class CloudJobs {
     sessionId: string,
     naturalColor: boolean | ResultWriteOptions = false,
   ): Promise<CloudWriteReceipt> {
-    if (this.writeBlocked)
-      throw new AppError(
-        "PS_ROLLBACK",
-        "上次回传及撤销未完成，请先检查文档图层后重载插件，避免重复回写。",
-      );
     if (
       !this.job ||
       this.job.id !== id ||
@@ -505,45 +645,53 @@ export class CloudJobs {
       return { ...this.writeReceipt, bounds: { ...this.writeReceipt.bounds } };
     this.writeRequestId = requestId;
     this.writeReceipt = undefined;
-    this.writePromise = this.output
-      ? this.output.write(
-          this.bytes,
-          this.mime,
-          this.source ?? null,
-          naturalColor,
-        )
-      : writeCloudSelection(
-          this.photoshop,
-          sessionId,
-          this.cache,
-          this.bytes,
-          this.mime,
-          naturalColor,
-          this.source,
-        );
+    this.job.writing = true;
+    this.writePromise = withPhotoshop(this.photoshop, () =>
+      this.output
+        ? this.output.write(
+            this.bytes!,
+            this.mime,
+            this.source ?? null,
+            naturalColor,
+          )
+        : writeCloudSelection(
+            this.photoshop,
+            sessionId,
+            this.cache,
+            this.bytes!,
+            this.mime,
+            naturalColor,
+            this.source,
+          ),
+    );
     try {
       const receipt = await this.writePromise;
       this.writeReceipt = receipt;
+      this.job.returned = true;
       return { ...receipt, bounds: { ...receipt.bounds } };
-    } catch (error) {
-      if (error instanceof AppError && error.code === "PS_ROLLBACK")
-        this.writeBlocked = true;
-      throw error;
     } finally {
+      this.job.writing = false;
       this.writePromise = undefined;
     }
   }
   async open(id: string) {
-    if (this.writePromise)
-      throw new AppError("TASK_BUSY", "正在回传图片，请等待完成。");
+    if (this.writePromise || this.opening)
+      throw new AppError("TASK_BUSY", "正在打开或回传图片，请等待完成。");
     if (!this.job || this.job.id !== id || !this.file)
       throw new AppError("GRS_IMAGE", "当前没有可打开结果。");
-    if (this.output) await this.output.open(this.file);
-    else
-      await this.photoshop.core.executeAsModal(
-        () => this.photoshop.app.open(this.file),
-        { commandName: "Comfdex 打开云端生成图片" },
+    this.opening = true;
+    try {
+      await withPhotoshop(this.photoshop, () =>
+        this.output
+          ? this.output.open(this.file)
+          : this.photoshop.core.executeAsModal(
+              () => this.photoshop.app.open(this.file),
+              { commandName: "Comfdex 打开云端生成图片" },
+            ),
       );
+    } finally {
+      this.opening = false;
+    }
     return { opened: true };
   }
 }

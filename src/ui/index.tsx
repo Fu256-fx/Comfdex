@@ -31,6 +31,8 @@ import type {
   WorkflowDescriptor,
   ServerWorkflow,
   BasicJob,
+  TaskList,
+  CloudJob,
   BasicWorkflowSource,
   CustomBasicTool,
 } from "../types";
@@ -91,13 +93,56 @@ function App() {
   const colorWriteActive = useRef(false);
   const [storageError, setStorageError] = useState("");
   const [host, setHost] = useState<HostInfo | null>(null);
-  const [job, setJob] = useState<BasicJob | null>(null);
+  const [tasks, setTasks] = useState<TaskList>({ local: [], cloud: [] });
+  const [selectedCloud, setSelectedCloud] = useState("");
+  const [writingCloud, setWritingCloud] = useState<string[]>([]);
+  const taskRevision = useRef(0);
+  const job = tasks.local.find((item) =>
+    !["completed", "cancelled", "failed", "write-pending"].includes(item.status)
+  ) ?? tasks.local[tasks.local.length - 1] ?? null;
+  function setJob(next: BasicJob) {
+    taskRevision.current++;
+    setTasks((previous) => {
+      const key = next.engine ?? "local";
+      const items = previous[key];
+      return {
+        ...previous,
+        [key]: items.some((item) => item.id === next.id)
+          ? items.map((item) => item.id === next.id ? next : item)
+          : [...items, next],
+      };
+    });
+  }
+  async function refreshTasks() {
+    const revision = ++taskRevision.current;
+    try {
+      const result = await requestHost<TaskList | null>("tasks.list");
+      if (revision === taskRevision.current) {
+        setTasks({
+          local: Array.isArray(result?.local) ? result.local : [],
+          cloud: Array.isArray(result?.cloud) ? result.cloud : [],
+        });
+        setJobError("");
+      }
+    } catch (error) {
+      if (revision === taskRevision.current) setJobError(readableError(error));
+    }
+  }
+  async function writeCloud(cloud: CloudJob) {
+    setWritingCloud((ids) => [...ids, cloud.id]);
+    try {
+      // Keep the same token across tabs, the drawer and bridge timeouts.
+      const receipt = await requestHost<import("../host/write-cloud-selection").CloudWriteReceipt>(
+        "cloud.writeSelection", { id: cloud.id, requestId: "return-" + cloud.id }, 120000,
+      );
+      await refreshTasks();
+      return receipt;
+    } finally {
+      setWritingCloud((ids) => ids.filter((id) => id !== cloud.id));
+    }
+  }
   const [jobError, setJobError] = useState("");
   const seenJobs = useRef(new Set<string>());
-  const soundedJobs = useRef(new Set<string>());
-  useEffect(() => {
-    if (job) void updateSdpppJob(job);
-  }, [job?.id, job?.status, job?.accepted]);
   useEffect(() => {
     document.addEventListener("pointerdown", armCompletionSound);
     document.addEventListener("keydown", armCompletionSound);
@@ -107,45 +152,30 @@ function App() {
     };
   }, []);
   useEffect(() => {
-    if (!job) return;
-    if (!["completed", "failed", "cancelled"].includes(job.status))
-      seenJobs.current.add(job.id);
-    if (
-      job.status === "completed" &&
-      seenJobs.current.has(job.id) &&
-      !soundedJobs.current.has(job.id)
-    ) {
-      soundedJobs.current.add(job.id);
-      if (state.config.completionSound !== false)
+    for (const item of tasks.local) void updateSdpppJob(item);
+    const active = new Set<string>();
+    for (const item of [...tasks.local, ...tasks.cloud]) {
+      if (!["completed", "failed", "cancelled"].includes(item.status))
+        active.add(item.id);
+      if (item.status === "completed" && seenJobs.current.has(item.id) && state.config.completionSound !== false)
         void playCompletionSound(state.config.completionSoundVolume).catch(() =>
           setNotice("结果已完成。音效未能播放，可在设置中点击试听。"),
         );
     }
-  }, [
-    job?.id,
-    job?.status,
-    state.config.completionSound,
-    state.config.completionSoundVolume,
-  ]);
+    seenJobs.current = active;
+  }, [tasks, state.config.completionSound, state.config.completionSoundVolume]);
   useEffect(() => {
     if (!isPhotoshopHost()) return;
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
-      try {
-        const result = await requestHost<BasicJob | null>("job.get");
-        if (alive) {
-          setJob(result);
-          setJobError("");
-        }
-      } catch (error) {
-        if (alive) setJobError(readableError(error));
-      }
-      if (alive) timer = setTimeout(poll, 1500);
+      await refreshTasks();
+      if (alive) timer = setTimeout(poll, 1000);
     }
     void poll();
     return () => {
       alive = false;
+      taskRevision.current++;
       clearTimeout(timer);
     };
   }, []);
@@ -415,7 +445,7 @@ function App() {
     <NaturalColorControl
       enabled={state.config.naturalColor !== false}
       busy={
-        !loaded || colorSaving || !!storageError || job?.status === "writing"
+        !loaded || colorSaving || !!storageError || job?.status === "writing" || !!writingCloud.length
       }
       onChange={(enabled) => {
         if (colorWriteActive.current) return;
@@ -436,7 +466,6 @@ function App() {
     return <WorkflowPanel
       active={active}
       boundWorkflow={boundWorkflow}
-      job={job}
       onJob={setJob}
       prompt={workflowPrompt}
       setPrompt={setWorkflowPrompt}
@@ -754,7 +783,11 @@ function App() {
                       {returnOptions}
                       <CloudPanel
                         active={section === "cloud"}
-                        job={job}
+                        jobs={tasks.cloud}
+                        selectedId={selectedCloud}
+                        selectJob={setSelectedCloud}
+                        writing={writingCloud}
+                        writeCloud={writeCloud}
                         onJob={setJob}
                         openSettings={showSettings}
                         state={state}
@@ -790,20 +823,17 @@ function App() {
           </button>
         </div>
       )}
-      <footer className={`app-footer ${job ? "has-task" : ""}`}>
+      <footer className={tasks.local.length || tasks.cloud.length ? "app-footer has-task" : "app-footer"}>
         <TaskProgress
-          job={job}
+          tasks={tasks}
           error={jobError}
           notify={setNotice}
-          interrupt={async () => {
-            if (job)
-              setJob(
-                await requestHost<BasicJob>("job.interrupt", { id: job.id }),
-              );
-          }}
-          retry={async () => {
-            if (job)
-              setJob(await requestHost<BasicJob>("job.retry", { id: job.id }));
+          refresh={refreshTasks}
+          writing={writingCloud}
+          writeCloud={writeCloud}
+          viewCloud={(id) => {
+            setSelectedCloud(id);
+            navigate("cloud");
           }}
         />
         <span className="comfdex-signature">Crafted by Wenzi.</span>
@@ -843,7 +873,6 @@ function App() {
 function WorkflowPanel({
   active,
   boundWorkflow,
-  job,
   onJob,
   prompt,
   setPrompt,
@@ -862,7 +891,6 @@ function WorkflowPanel({
 }: {
   active: boolean;
   boundWorkflow?: BasicWorkflowSource;
-  job: BasicJob | null;
   onJob: (job: BasicJob) => void;
   prompt: string;
   setPrompt: (value: string) => void;
@@ -1251,7 +1279,6 @@ function WorkflowPanel({
           name={name}
           presetId={presetId}
           host={host}
-          job={job}
           onJob={onJob}
           onSave={boundWorkflow ? undefined : onSave}
           notify={notify}
@@ -1355,7 +1382,11 @@ function WorkflowPanel({
               </select>
             </Field>}
             {photoshopSelection && (
-              <p className="field-note">框选含白边区域，原位回写新图层</p>
+              <p className="field-note">
+                {photoshopSelection.outputRange === "document"
+                  ? "框选要精修的脸部，整图降噪后原位回写新图层"
+                  : "框选含白边区域，原位回写新图层"}
+              </p>
             )}
             <button
               className="primary-button full"
@@ -1365,9 +1396,7 @@ function WorkflowPanel({
                 !serverUrl ||
                 !catalog ||
                 !validation.valid ||
-                !selectedOutput ||
-                (!!job &&
-                  !["completed", "failed", "cancelled"].includes(job.status))
+                !selectedOutput
               }
               onClick={async () => {
                 if (startActive.current || !activeWorkflow || !selectedOutput)
@@ -1412,13 +1441,14 @@ function WorkflowPanel({
                       requestId: startToken.current,
                       toolId: "workflow",
                       url: serverUrl,
-                      path: "",
+                      path: name,
                       workflowText: JSON.stringify(graph),
                       profileId: "",
                       values: [],
                       fullReference:
                         !!photoshopSelection || (usePsInput && imageNodes.length > 0 && fullReference),
                       workflowSelectionRequired: !!photoshopSelection,
+                      workflowOutputRange: photoshopSelection?.outputRange,
                       workflowInputNodes: [
                         ...new Set([
                           ...(captureAtRun && selectedInput
@@ -1432,6 +1462,8 @@ function WorkflowPanel({
                   );
                   startToken.current = "";
                 } catch (error) {
+                  if (!(error instanceof AppError && ["HOST_TIMEOUT", "HOST_BRIDGE"].includes(error.code)))
+                    startToken.current = "";
                   setImportError(readableError(error));
                 } finally {
                   startActive.current = false;

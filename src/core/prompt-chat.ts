@@ -30,7 +30,23 @@ export function isChatThinkingLevel(
     value === "off" || value === "low" || value === "high" || value === "xhigh"
   );
 }
+export type ChatMode = "chat" | "work";
+export interface ToolLog {
+  name: string;
+  label: string;
+  ok: boolean;
+  summary: string;
+}
+export interface TurnBaseline {
+  documentId: number;
+  documentName: string;
+  snapshotName: string;
+  createdAt: number;
+  rolledBack?: boolean;
+}
 export type ChatProgress =
+  | { phase: "tool"; name: string; label: string; status: "running" | "done" | "error"; summary?: string }
+  | { phase: "baseline"; baseline: Omit<TurnBaseline, "rolledBack"> }
   | { phase: "thinking" }
   | { phase: "answer"; delta: string };
 export interface ChatStopSignal {
@@ -46,6 +62,9 @@ export const CHAT_REQUEST_TIMEOUT_MS = 630000;
 export const MAX_CHAT_IMAGES = 4;
 export const CHAT_IMAGE_SIDE = 1536;
 export interface ChatMessage {
+  mode?: ChatMode;
+  toolLogs?: ToolLog[];
+  baseline?: TurnBaseline;
   id: string;
   role: "user" | "assistant";
   text: string;
@@ -55,6 +74,7 @@ export interface ChatMessage {
   incomplete?: true;
 }
 export interface PromptConversation {
+  mode?: ChatMode;
   id: string;
   title: string;
   modelKey: string;
@@ -220,6 +240,18 @@ export function validateChatCache(value: unknown): ChatCacheData {
   )
     return fail();
   const ids = new Set<string>();
+  const mode = (v: unknown) => v === undefined || v === "chat" || v === "work";
+  const named = (v: unknown, limit: number) =>
+    typeof v === "string" && v.length <= limit && !!v.trim();
+  const validBaseline = (b: TurnBaseline) =>
+    b && Number.isSafeInteger(b.documentId) && b.documentId > 0 &&
+    named(b.documentName, 1024) && named(b.snapshotName, 255) &&
+    Number.isSafeInteger(b.createdAt) && b.createdAt >= 0 &&
+    (b.rolledBack === undefined || typeof b.rolledBack === "boolean");
+  function copyBaseline({documentId, documentName, snapshotName, createdAt, rolledBack}: TurnBaseline) {
+    return { documentId, documentName, snapshotName, createdAt,
+      ...(rolledBack === undefined ? {} : { rolledBack }) };
+  }
   const usedSkills = new Map<string, ChatSkillSnapshot>();
   function rememberSkill(ref: unknown): boolean {
     if (typeof ref !== "string" || !/^[a-zA-Z0-9-]{1,100}$/.test(ref))
@@ -246,6 +278,7 @@ export function validateChatCache(value: unknown): ChatCacheData {
   for (const c of data.conversations) {
     if (
       !c ||
+      !mode(c.mode) ||
       !text(c.id, 100) ||
       !c.id ||
       ids.has(c.id) ||
@@ -268,6 +301,12 @@ export function validateChatCache(value: unknown): ChatCacheData {
       c.messages.some(
         (m) =>
           !m ||
+          !mode(m.mode) ||
+          (m.baseline !== undefined && (m.role !== "assistant" || !validBaseline(m.baseline))) ||
+          (m.toolLogs !== undefined && (m.role !== "assistant" ||
+            !Array.isArray(m.toolLogs) || m.toolLogs.length > 100 ||
+            m.toolLogs.some(t => !t || !named(t.name, 100) || !named(t.label, 200) ||
+              typeof t.ok !== "boolean" || !text(t.summary, 2000)))) ||
           !text(m.id, 100) ||
           !["user", "assistant"].includes(m.role) ||
           !text(m.text, 20000) ||
@@ -300,6 +339,7 @@ export function validateChatCache(value: unknown): ChatCacheData {
       ? { skillSnapshots: Object.fromEntries(usedSkills) }
       : {}),
     conversations: data.conversations.map((c) => ({
+      ...(c.mode && { mode: c.mode }),
       id: c.id,
       title: c.title,
       modelKey: c.modelKey,
@@ -313,6 +353,10 @@ export function validateChatCache(value: unknown): ChatCacheData {
       images: c.images.map(copyImage),
       updatedAt: c.updatedAt,
       messages: c.messages.map((m) => ({
+        ...(m.mode && { mode: m.mode }),
+        ...(m.baseline && { baseline: copyBaseline(m.baseline) }),
+        ...(m.toolLogs && { toolLogs: m.toolLogs.map(({name, label, ok, summary}) =>
+          ({name, label, ok, summary})) }),
         id: m.id,
         role: m.role,
         text: m.text,

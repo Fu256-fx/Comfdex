@@ -166,7 +166,7 @@ class SdpppRuntime {
 const runtimes = new Map<string, SdpppRuntime>();
 const jobs = new Map<
   string,
-  { runtime: SdpppRuntime; revision: number; generation: number; settled: boolean; output: boolean }
+  { runtime: SdpppRuntime; revision: number; generation: number; settled?: Promise<unknown>; output: boolean }
 >();
 export function getSdpppRuntime(serverUrl: string, scope: SdpppScope) {
   const endpoint = new URL(normalizeComfyUrl(serverUrl));
@@ -186,7 +186,6 @@ export function trackSdpppJob(runtime: SdpppRuntime, id: string) {
       runtime,
       revision: runtime.revision,
       generation: runtime.generation,
-      settled: false,
       output: false,
     });
   runtime.pendingRequest = "";
@@ -201,15 +200,16 @@ export async function updateSdpppJob(job: BasicJob) {
   try {
     if (
       !tracked.settled &&
-      (job.accepted ||
+      (job.enqueued || job.accepted ||
         ["completed", "failed", "cancelled"].includes(job.status))
     ) {
-      tracked.settled = true;
-      await tracked.runtime.call(
-        job.accepted || job.status === "completed" ? "committed" : "rejected",
-        { promptId: job.promptId },
+      // The editor can serialize its next graph once the host owns this snapshot.
+      tracked.settled = tracked.runtime.call(
+        job.enqueued || job.accepted || job.status === "completed" ? "committed" : "rejected",
+        { promptId: job.promptId ?? job.id },
       );
     }
+    await tracked.settled;
     if (job.status === "completed" && job.workflowOutputs && !tracked.output) {
       tracked.output = true;
       if (tracked.runtime.generation === tracked.generation && tracked.runtime.revision === tracked.revision)

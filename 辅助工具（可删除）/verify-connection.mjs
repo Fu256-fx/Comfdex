@@ -612,7 +612,7 @@ try {
   await page.getByRole("button", { name: "测试 LLM", exact: true }).click();
   await page.getByRole("status").filter({ hasText: "LLM 连接成功" }).waitFor();
   await page.getByRole("button", { name: "关闭设置", exact: true }).click();
-  await page.getByRole("tab", { name: /提示词生成器/ }).click();
+  await page.getByRole("tab", { name: /AI Agent/ }).click();
   await page
     .getByLabel("对话输入", { exact: true })
     .fill("柔和光线下的红色布料");

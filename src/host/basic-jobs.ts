@@ -11,7 +11,11 @@ import type {
 import { normalizeComfyUrl } from "../core/config";
 import { parseWorkflow, parseWorkflowJson } from "../core/workflows";
 import { createUuid } from "../core/id";
-import { captureBounds, defaultImageInput } from "../core/image-input";
+import {
+  captureBounds,
+  defaultImageInput,
+  to8BitPixels,
+} from "../core/image-input";
 import { decodePng, prepareResult } from "../core/image-result";
 import { outpaintMask } from "../core/outpaint-mask";
 import {
@@ -43,13 +47,155 @@ import type {
   GeneratedAsset,
 } from "../types";
 
+import { checkRollback, withPhotoshop } from "./photoshop-queue";
+
+type ColorOptions = () => Promise<boolean | ResultWriteOptions>;
+const finished = (job: BasicJob) =>
+  ["completed", "cancelled", "failed"].includes(job.status);
+
 export class BasicJobs {
-  private job: BasicJob | null = null;
-  private requestId = "";
+  private entries = new Map<string, LocalJob>();
+  private pending: LocalJob[] = [];
+  private active?: LocalJob;
+  private latest?: LocalJob;
+
+  constructor(
+    private photoshop: any,
+    private sessionId: string,
+    private cache?: ImageCache,
+    private naturalColorEnabled?: ColorOptions,
+  ) {}
+
+  get(): BasicJob | null {
+    const entry = this.active ?? this.pending[0] ?? this.latest;
+    return entry?.get() ?? this.list().pop() ?? null;
+  }
+  list() {
+    return Array.from(this.entries.values(), (entry) => entry.get());
+  }
+  hasActive() {
+    return (
+      !!this.active ||
+      [...this.entries.values()].some(
+        (entry) => entry.capturing || !finished(entry.job),
+      )
+    );
+  }
+  clearCompleted(keep = 0) {
+    const done = [...this.entries.values()].filter(
+      (entry) => !entry.capturing && finished(entry.job),
+    );
+    for (const entry of done.slice(0, Math.max(0, done.length - keep))) {
+      this.entries.delete(entry.job.id);
+      if (entry === this.latest) this.latest = undefined;
+    }
+  }
+  canWriteSdppp() {
+    return this.active?.canWriteSdppp() ?? false;
+  }
+  recordNaturalColor(result: NaturalColorResult) {
+    this.active?.recordNaturalColor(result);
+  }
+
+  // Synchronous callers can observe/cancel validation. RPC callers wait only
+  // for the snapshot, even when another prompt is still running.
+  start(request: BasicJobRequest) {
+    return this.add(request).get();
+  }
+  async enqueue(request: BasicJobRequest) {
+    const entry = this.add(request);
+    await entry.ready;
+    return entry.get();
+  }
+  private add(request: BasicJobRequest) {
+    for (const entry of this.entries.values())
+      if (request.requestId === entry.job.requestId) return entry;
+    checkRollback(this.photoshop);
+    const entry = new LocalJob(
+      this.photoshop,
+      this.sessionId,
+      this.cache,
+      this.naturalColorEnabled,
+    );
+    entry.prepare(request);
+    this.entries.set(entry.job.id, entry);
+    this.pending.push(entry);
+    this.drain();
+    void entry.ready.then(() => {
+      if (finished(entry.job)) this.removePending(entry);
+      this.clearCompleted(20);
+    });
+    return entry;
+  }
+  private removePending(entry: LocalJob) {
+    this.pending = this.pending.filter((item) => item !== entry);
+    this.drain();
+  }
+  private drain() {
+    if (!this.active && this.pending.length) {
+      const entry = this.pending.shift()!;
+      this.active = entry;
+      delete entry.job.queuePosition;
+      void entry.execute().finally(() => {
+        // An unconfirmed interrupt keeps ownership until the user retries it.
+        if (!entry.job.cancelFailed) this.release(entry);
+      });
+    }
+    this.pending.forEach(({ job }, index) => {
+      if (finished(job)) return;
+      job.status = "queued";
+      job.queuePosition = index + 1;
+      job.message = "排队中（前方 " + job.queuePosition + " 个任务）";
+    });
+  }
+  private release(entry: LocalJob) {
+    if (entry !== this.active) return;
+    this.active = undefined;
+    this.latest = entry;
+    this.clearCompleted(20);
+    this.drain();
+  }
+  interrupt(id: string) {
+    return this.cancel(id);
+  }
+  async cancel(id: string) {
+    const entry = this.entries.get(id);
+    if (!entry) throw new AppError("TASK_INTERRUPT", "找不到该任务。");
+    if (
+      this.pending.includes(entry) ||
+      (entry.job.status === "write-pending" && entry.job.output)
+    ) {
+      entry.cancelPending();
+      this.removePending(entry);
+      this.clearCompleted(20);
+      return entry.get();
+    }
+    const result = await entry.interrupt(id);
+    if (!entry.runActive && !entry.job.cancelFailed) this.release(entry);
+    return result;
+  }
+  async retry(id: string) {
+    checkRollback(this.photoshop);
+    const entry = this.entries.get(id);
+    if (!entry || entry.job.status !== "write-pending" || !entry.job.canRetry)
+      throw new AppError("TASK_RETRY", "当前任务没有可重试的结果。");
+    entry.resume();
+    this.pending.push(entry);
+    this.drain();
+    return entry.get();
+  }
+}
+
+export class LocalJob {
+  job!: BasicJob;
+  ready!: Promise<void>;
+  capturing = false;
+  private action?: () => Promise<void>;
   private captured?: PixelCapture;
   private target?: Bounds;
   private outputRegion?: Bounds;
   private croppedOutput = false;
+  private wholeDocumentOutput = false;
   private outputNode?: string;
   private losslessWorkflow = false;
   private preserveSceneColor = false;
@@ -71,29 +217,25 @@ export class BasicJobs {
   };
   private result?: ReturnType<typeof prepareResult>;
   private retryAction?: () => Promise<void>;
-  private rollbackFailed = false;
   private client?: ComfyClient;
   private unsubscribe?: () => void;
   private cancelled = false;
-  private runActive = false;
+  runActive = false;
   private cancelOperation?: Promise<void>;
   constructor(
     private photoshop: any,
     private sessionId: string,
     private cache?: ImageCache,
-    private naturalColorEnabled: () => Promise<
-      boolean | ResultWriteOptions
-    > = async () => false,
+    private naturalColorEnabled: ColorOptions = async () => false,
   ) {}
-  get(): BasicJob | null {
-    return this.job ? { ...this.job } : null;
+  get(): BasicJob {
+    return { ...this.job };
   }
   recordNaturalColor(result: NaturalColorResult) {
-    if (this.job)
-      this.job.naturalColorResults = [
-        ...(this.job.naturalColorResults ?? []),
-        result,
-      ];
+    this.job.naturalColorResults = [
+      ...(this.job.naturalColorResults ?? []),
+      result,
+    ];
   }
   private async colorWriteOptions(): Promise<ResultWriteOptions> {
     if (this.preserveSceneColor) return { naturalColor: false };
@@ -105,7 +247,6 @@ export class BasicJobs {
       this.losslessWorkflow &&
       this.runActive &&
       !this.cancelled &&
-      !!this.job &&
       ["queued", "running"].includes(this.job.status)
     );
   }
@@ -119,83 +260,152 @@ export class BasicJobs {
       writing: 98,
       completed: 100,
     };
-    if (this.job)
-      Object.assign(this.job, {
-        status,
-        message,
-        progress: Math.max(this.job.progress ?? 0, stages[status] ?? 0),
-      });
+    Object.assign(this.job, {
+      status,
+      message,
+      canRetry: status === "write-pending" && !!this.retryAction,
+      progress: Math.max(this.job.progress ?? 0, stages[status] ?? 0),
+    });
   }
-  start(request: BasicJobRequest): BasicJob {
-    if (request.requestId === this.requestId && this.job) return this.get()!;
-    if (
-      this.runActive ||
-      (this.job &&
-        !["completed", "failed", "cancelled"].includes(this.job.status))
-    )
-      throw new AppError(
-        "TASK_BUSY",
-        "已有任务正在处理，请等待完成或处理待回写结果。",
-      );
-    if (this.rollbackFailed)
-      throw new AppError("PS_ROLLBACK", "请先检查回写图层并重载插件。");
+  prepare(request: BasicJobRequest) {
     normalizeComfyUrl(request.url);
     if (
       (!tools.some((tool) => tool.id === request.toolId) &&
         request.toolId !== "workflow") ||
+      typeof request.requestId !== "string" ||
       !request.requestId ||
-      !Array.isArray(request.values)
+      !Array.isArray(request.values) ||
+      request.values.some(
+        (value) =>
+          !value ||
+          typeof value.nodeId !== "string" ||
+          typeof value.field !== "string" ||
+          !["string", "number", "boolean"].includes(typeof value.value) ||
+          (typeof value.value === "number" && !Number.isFinite(value.value)),
+      ) ||
+      (request.workflowInputNodes !== undefined &&
+        !Array.isArray(request.workflowInputNodes))
     )
       throw new AppError("TASK_INPUT", "运行参数不完整，请重新读取工作流。");
-    this.requestId = request.requestId;
-    this.cancelled = false;
-    this.runActive = true;
-    this.captured = undefined;
-    this.result = undefined;
-    this.croppedOutput = false;
-    this.outputRegion = undefined;
-    this.outputNode = undefined;
+    request = {
+      ...request,
+      values: request.values.map((value) => ({ ...value })),
+      workflowInputNodes: request.workflowInputNodes?.slice(),
+    };
     const preparedWorkflow = ["workflow", "relight"].includes(request.toolId);
-    this.losslessWorkflow = preparedWorkflow && request.losslessWorkflow === true;
+    if (request.workflowText !== undefined && !preparedWorkflow)
+      parseWorkflowJson(request.workflowText);
+    this.losslessWorkflow =
+      preparedWorkflow && request.losslessWorkflow === true;
+    // Selection is an input requirement, independent of the user's color preference.
     this.preserveSceneColor =
-      preparedWorkflow &&
-      (request.workflowSelectionRequired === true || request.workflowPreserveColor === true);
-    this.workflowCanvas = undefined;
-    this.outpaintCalibration = undefined;
-    this.batch = undefined;
-    this.retryAction = undefined;
+      preparedWorkflow && request.workflowPreserveColor === true;
     this.job = {
       id: createUuid(),
       requestId: request.requestId,
       toolId: request.toolId,
+      engine: "local",
+      label:
+        tools.find((tool) => tool.id === request.toolId)?.name ||
+        request.path ||
+        "自定义工作流",
+      createdAt: Date.now(),
       status: "validating",
       message: "正在校验工作流…",
       progress: 0,
     };
-    void this.run(request)
+    this.capturing = true;
+    this.ready = this.snapshot(request)
       .catch((error) => this.fail(error))
-      .finally(() => this.finishRun());
-    return this.get()!;
+      .finally(() => {
+        this.capturing = false;
+        if (this.cancelled || finished(this.job)) this.dispose();
+      });
+  }
+  private async snapshot(request: BasicJobRequest) {
+    if (["workflow", "relight"].includes(request.toolId)) {
+      await this.prepareCustom(request);
+    } else {
+      const captured = await readInput(this.photoshop, this.sessionId, {
+        ...defaultImageInput(),
+        range:
+          request.fullReference ||
+          ["remove", "outpaint"].includes(request.toolId)
+            ? "document"
+            : "selection",
+      });
+      this.captured = captured;
+      this.target = captureBounds(captured.document, defaultImageInput());
+      this.outputRegion = captured.region;
+      if (request.toolId === "remove" && !captured.document.selection)
+        throw new AppError("PS_SELECTION", "对象移除需要先框选要移除的内容。");
+      if (request.toolId === "outpaint" && !captured.document.selection)
+        throw new AppError(
+          "PS_SELECTION",
+          "扩图需要先圈选待补区域，可包含一部分原图。",
+        );
+      this.action = () => this.run(request);
+    }
+    if (request.expectedDocumentId !== undefined && this.captured?.document.id !== request.expectedDocumentId)
+      throw new AppError("PS_DOCUMENT_CHANGED","活动文档已切换，请回到本轮原文档。");
+    this.job.enqueued = !this.cancelled;
+    this.job.documentName = this.captured?.document.name;
+    if (this.captured) this.job.noSelection = !this.captured.document.selection;
+  }
+  resume() {
+    this.action = this.retryAction;
+    this.state("downloading", "正在恢复已有任务…");
+  }
+  async execute() {
+    this.runActive = true;
+    if (!this.retryAction) this.state("validating", "正在校验工作流…");
+    else this.state("downloading", "正在恢复已有任务…");
+    try {
+      await this.ready;
+      if (!this.action || this.cancelled || finished(this.job)) return;
+      checkRollback(this.photoshop);
+      await this.action();
+    } catch (error) {
+      this.fail(error);
+    } finally {
+      this.action = undefined;
+      await this.cancelOperation?.catch(() => {});
+      this.finishRun();
+    }
+  }
+  cancelPending() {
+    this.cancelled = true;
+    delete this.job.queuePosition;
+    this.state("cancelled", this.job.output ? "已取消回写。" : "已取消排队。");
+    this.dispose();
+  }
+  private dispose() {
+    this.action = undefined;
+    this.captured = undefined;
+    this.result = undefined;
+    this.retryAction = undefined;
+    this.batch = undefined;
+    this.workflowCanvas = undefined;
+    this.outpaintCalibration = undefined;
+    if (!this.job.cancelFailed) this.client = undefined;
   }
   private fail(error: unknown) {
     if (this.cancelled) {
       this.cancelState();
       return;
     }
-    const stage = this.job?.message.replace(/…$/, "") ?? "运行";
+    const stage = this.capturing
+      ? "读取任务输入"
+      : this.job.message.replace(/…$/, "");
+    delete this.job.queuePosition;
     this.state("failed", `${stage}失败。${readableError(error)}`);
   }
   private finishRun() {
     this.unsubscribe?.();
     this.unsubscribe = undefined;
     this.runActive = false;
-    if (this.cancelled) {
-      this.cancelState();
-      this.result = undefined;
-      this.captured = undefined;
-      this.retryAction = undefined;
-      this.batch = undefined;
-    }
+    if (this.cancelled) this.cancelState();
+    if (this.cancelled || finished(this.job)) this.dispose();
   }
   private async checkpoint() {
     await this.cancelOperation;
@@ -215,11 +425,11 @@ export class BasicJobs {
   }
   private async cancelBackend() {
     try {
-      if (this.job!.promptId && this.client)
-        await this.client.interrupt(this.job!.promptId);
-      this.job!.cancelFailed = false;
+      if (this.job.promptId && this.client)
+        await this.client.interrupt(this.job.promptId);
+      this.job.cancelFailed = false;
     } catch (error) {
-      this.job!.cancelFailed = true;
+      this.job.cancelFailed = true;
       throw error;
     } finally {
       this.cancelState();
@@ -227,14 +437,13 @@ export class BasicJobs {
   }
   async interrupt(id: string): Promise<BasicJob> {
     if (
-      !this.job ||
       this.job.id !== id ||
       ["writing", "completed", "failed", "cancelled"].includes(this.job.status)
     )
       throw new AppError("TASK_INTERRUPT", "当前阶段无法打断。");
     if (this.cancelOperation) {
       await this.cancelOperation;
-      return this.get()!;
+      return this.get();
     }
     this.cancelled = true;
     this.retryAction = undefined;
@@ -243,39 +452,18 @@ export class BasicJobs {
     try {
       await this.cancelOperation;
       if (!this.runActive) this.finishRun();
-      return this.get()!;
-    } catch (error) {
-      throw error;
+      return this.get();
     } finally {
       this.cancelOperation = undefined;
     }
   }
-  async retry(id: string): Promise<BasicJob> {
-    if (
-      !this.job ||
-      this.job.id !== id ||
-      this.job.status !== "write-pending" ||
-      !this.retryAction ||
-      this.rollbackFailed
-    )
-      throw new AppError("TASK_RETRY", "当前任务没有可重试的结果。");
-    const action = this.retryAction;
-    this.state("downloading", "正在恢复已有任务…");
-    this.runActive = true;
-    void action()
-      .catch((error) => this.fail(error))
-      .finally(() => this.finishRun());
-    return this.get()!;
-  }
   private async run(request: BasicJobRequest) {
     const client = new ComfyClient(
       request.url,
-      `${this.sessionId}-${this.job!.id}`,
+      `${this.sessionId}-${this.job.id}`,
     );
     this.client = client;
-    if (request.toolId === "workflow") return this.runCustom(request, client);
     const tool = tools.find((tool) => tool.id === request.toolId)!;
-    if (tool.id === "relight") return this.runCustom(request, client, tool.name);
     if (!request.workflowText) {
       const files = await client.listWorkflows();
       if (!files.some((file) => file.path === request.path))
@@ -351,26 +539,9 @@ export class BasicJobs {
         "TASK_IMAGE",
         "工作流需要声明一个 LoadImage 图片入口。",
       );
-    this.state("uploading", "正在读取当前选区…");
-    const captured = await readInput(this.photoshop, this.sessionId, {
-      ...defaultImageInput(),
-      range:
-        request.fullReference || ["remove", "outpaint"].includes(request.toolId)
-          ? "document"
-          : "selection",
-    });
-    this.captured = captured;
+    this.state("uploading", "正在上传已读取的图片…");
+    const captured = this.captured!;
     await this.checkpoint();
-    this.job!.noSelection = !captured.document.selection;
-    this.target = captureBounds(captured.document, defaultImageInput());
-    this.outputRegion = captured.region;
-    if (request.toolId === "remove" && !captured.document.selection)
-      throw new AppError("PS_SELECTION", "对象移除需要先框选要移除的内容。");
-    if (request.toolId === "outpaint" && !captured.document.selection)
-      throw new AppError(
-        "PS_SELECTION",
-        "扩图需要先圈选待补区域，可包含一部分原图。",
-      );
     if (request.toolId === "outpaint") {
       if (!selectionOutpaint)
         captured.mask = outpaintMask(
@@ -526,10 +697,10 @@ export class BasicJobs {
                 image: composite.inputs.image,
                 original: composite.inputs.original,
                 region: composite.inputs.region,
-                x: this.target.x,
-                y: this.target.y,
-                width: this.target.width,
-                height: this.target.height,
+                x: this.target!.x,
+                y: this.target!.y,
+                width: this.target!.width,
+                height: this.target!.height,
               },
             };
             graph[rawNode] = {
@@ -556,10 +727,10 @@ export class BasicJobs {
             mask: selectionOutpaint
               ? [selectionOutpaint[0], 5]
               : ["comfdex_selection", 0],
-            x: this.target.x,
-            y: this.target.y,
-            width: this.target.width,
-            height: this.target.height,
+            x: this.target!.x,
+            y: this.target!.y,
+            width: this.target!.width,
+            height: this.target!.height,
           },
         };
         node.inputs.images = [cropId, 0];
@@ -572,13 +743,13 @@ export class BasicJobs {
         node.inputs.filename_prefix = `Comfdex/${tool.id}`;
     await this.submit(graph, catalog, client, tool.name);
   }
-  private async runCustom(request: BasicJobRequest, client: ComfyClient, label = "自定义编辑") {
+  private async prepareCustom(request: BasicJobRequest) {
     if (typeof request.workflowText !== "string" || request.values.length)
       throw new AppError(
         "TASK_WORKFLOW",
         "自定义工作流内容不完整，请重新选择。",
       );
-    let graph = parseWorkflow(request.workflowText);
+    const graph = parseWorkflow(request.workflowText);
     if (this.losslessWorkflow && request.workflowCanvasText) {
       const canvas = parseWorkflowJson(request.workflowCanvasText) as any;
       if (!Array.isArray(canvas?.nodes) || !Array.isArray(canvas?.links))
@@ -616,27 +787,33 @@ export class BasicJobs {
         "TASK_IMAGE",
         "回传对齐入口已变化，请重新读取工作流。",
       );
-    const catalog = await client.getNodes();
-    await this.checkpoint();
-    if (this.losslessWorkflow && !this.outputNode) {
-      await this.submit(graph, catalog, client, "自定义工作流");
-      return;
-    }
-    this.state("uploading", "正在确认取图范围与回传位置…");
     const primary =
       request.workflowPrimaryInputNode ??
       Object.keys(graph).find((id) => graph[id].class_type === "LoadImage");
+    this.action = () => this.runCustom(request, graph, inputNodes, primary);
+    if (this.losslessWorkflow && !this.outputNode) return;
+    this.wholeDocumentOutput = request.workflowOutputRange === "document";
+    if (
+      this.wholeDocumentOutput &&
+      (!primary || !inputNodes.includes(primary) || !this.outputNode)
+    )
+      throw new AppError(
+        "TASK_IMAGE",
+        "整图回传需要 Photoshop 主图输入和图片输出。",
+      );
     const node = primary ? graph[primary] : undefined;
     const source = this.losslessWorkflow
       ? node?._meta?.comfdex_source
       : undefined;
     let captured: PixelCapture;
     if (source && !inputNodes.length) {
-      const current = this.photoshop.external
-        ? (await this.photoshop.external.inspect(this.sessionId)).document
-        : this.photoshop.app.documents.length
-        ? inspectDocument(this.photoshop.app.activeDocument, this.sessionId)
-        : undefined;
+      const current = await withPhotoshop(this.photoshop, async () =>
+        this.photoshop.external
+          ? (await this.photoshop.external.inspect(this.sessionId)).document
+          : this.photoshop.app.documents.length
+            ? inspectDocument(this.photoshop.app.activeDocument, this.sessionId)
+            : undefined,
+      );
       const expected = source.document;
       const area = source.bounds;
       if (
@@ -672,19 +849,48 @@ export class BasicJobs {
         this.sessionId,
         {
           ...defaultImageInput(),
-          range: request.fullReference ? "document" : "selection",
+          range:
+            request.fullReference || this.wholeDocumentOutput
+              ? "document"
+              : "selection",
         },
         request.workflowSelectionRequired,
+        this.wholeDocumentOutput,
       );
     }
     this.captured = captured;
     this.target =
-      source && !inputNodes.length
+      this.wholeDocumentOutput || (source && !inputNodes.length)
         ? { ...captured.region }
         : captureBounds(captured.document, defaultImageInput());
     this.outputRegion = captured.region;
-    this.job!.noSelection = !captured.document.selection;
+  }
+  private async runCustom(
+    request: BasicJobRequest,
+    graph: ApiWorkflow,
+    inputNodes: string[],
+    primary?: string,
+  ) {
+    const client = new ComfyClient(
+      request.url,
+      this.sessionId + "-" + this.job.id,
+    );
+    this.client = client;
+    const catalog = await client.getNodes();
     await this.checkpoint();
+    if (this.losslessWorkflow && !this.outputNode)
+      return this.submit(graph, catalog, client, "自定义工作流");
+    const label = request.toolId === "relight" ? this.job.label! : "自定义编辑";
+    this.state("uploading", "正在准备已读取的图片…");
+    const captured = this.captured!;
+    // Decide the server transfer depth after capture, without re-reading PS.
+    if (
+      captured.image16 &&
+      !(catalog.ComfdexLoadImage16 && catalog.ComfdexSaveImage16)
+    ) {
+      captured.image = to8BitPixels(captured.image16);
+      captured.image16 = undefined;
+    }
     if (inputNodes.length) {
       const input = await uploadCapture(captured, client, this.cache);
       for (const id of new Set(inputNodes)) {
@@ -700,21 +906,31 @@ export class BasicJobs {
         graph = bindCapturedInput(graph, id, "image", input);
       }
     }
+    const received16Bit = !!captured.image16;
     captured.image = new Uint8Array();
+    captured.image16 = undefined;
     graph = selectWorkflowProfile(graph, undefined, {
       preserveBranches: this.losslessWorkflow,
     });
-    if (this.losslessWorkflow)
+    if (this.losslessWorkflow || this.wholeDocumentOutput)
       graph = restoreWorkflowOutputSize(
         graph,
         primary,
         this.outputNode,
         catalog,
-        request.workflowPreserveAlpha === true,
-        request.toolId === "relight",
+        this.wholeDocumentOutput || request.workflowPreserveAlpha === true,
+        this.wholeDocumentOutput || request.toolId === "relight",
       );
-    if (request.toolId === "relight" && request.preserve16Bit)
-      graph = upgradeRelightGraphTo16Bit(graph, primary, this.outputNode, catalog);
+    if (
+      (request.toolId === "relight" && request.preserve16Bit) ||
+      (this.wholeDocumentOutput && received16Bit)
+    )
+      graph = upgradeRelightGraphTo16Bit(
+        graph,
+        primary,
+        this.outputNode,
+        catalog,
+      );
     // Custom graphs keep their processing nodes and additional references.
     // Only explicit PS inputs and the owned output filename are replaced.
     if (!this.losslessWorkflow)
@@ -734,8 +950,9 @@ export class BasicJobs {
         ? `${this.captured.document.selection ? "选区已读取" : "当前无选区，使用整幅画布"}，正在提交…`
         : "正在提交工作流…",
     );
-    const requestedId = createUuid();
-    this.job!.promptId = requestedId;
+    // SDPPP acknowledges this same ID when the host accepts its snapshot.
+    const requestedId = this.job.id;
+    this.job.promptId = requestedId;
     const progress = new JobProgress(graph);
     let submitted;
     try {
@@ -745,8 +962,8 @@ export class BasicJobs {
         requestedId,
         this.workflowCanvas,
       );
-      this.job!.accepted = true;
-      this.job!.promptId = submitted.promptId;
+      this.job.accepted = true;
+      this.job.promptId = submitted.promptId;
       if (this.cancelled) {
         await this.cancelOperation?.catch(() => {});
         await this.cancelBackend();
@@ -759,7 +976,7 @@ export class BasicJobs {
         !["COMFY_TIMEOUT", "COMFY_NETWORK"].includes(error.code)
       )
         throw error;
-      this.job!.promptId = requestedId;
+      this.job.promptId = requestedId;
       this.retryAction = () => this.collect(client, requestedId, label);
       this.state(
         "write-pending",
@@ -767,17 +984,18 @@ export class BasicJobs {
       );
       return;
     }
-    this.job!.promptId = submitted.promptId;
+    this.job.promptId = submitted.promptId;
     try {
       this.unsubscribe = client.subscribe(submitted.promptId, (event) => {
         if (
           this.cancelled ||
           this.cancelOperation ||
-          this.job?.promptId !== event.promptId
+          this.job.status !== "running" ||
+          this.job.promptId !== event.promptId
         )
           return;
         Object.assign(this.job, progress.update(event));
-        if (event.phase) this.job!.message = `正在${event.phase}…`;
+        if (event.phase) this.job.message = `正在${event.phase}…`;
       });
     } catch {
       // HTTP polling still completes the task when WebSocket is unavailable.
@@ -786,6 +1004,8 @@ export class BasicJobs {
     await this.collect(client, submitted.promptId, label);
   }
   private async collect(client: ComfyClient, promptId: string, label: string) {
+    await this.checkpoint();
+    this.state("running", "ComfyUI 正在排队或生成…");
     const deadline = Date.now() + 45 * 60 * 1000;
     try {
       if (this.losslessWorkflow && !this.outputNode) {
@@ -803,19 +1023,17 @@ export class BasicJobs {
           result = await client.getWorkflowResult(promptId);
         }
         await this.checkpoint();
-        this.job!.workflowOutputs = result;
+        this.job.workflowOutputs = result;
         this.retryAction = undefined;
         this.state(
           "completed",
-          `工作流已完成。${naturalColorSummary(this.job!.naturalColorResults)}`,
+          `工作流已完成。${naturalColorSummary(this.job.naturalColorResults)}`,
         );
         return;
       }
       let outputs = await client.getOutputs(promptId);
       while (!outputs.length) {
         await this.checkpoint();
-        if (this.job!.status !== "running")
-          this.state("running", "ComfyUI 正在排队或生成，可继续操作其他面板…");
         if (Date.now() > deadline)
           throw new AppError(
             "TASK_WAIT",
@@ -838,7 +1056,7 @@ export class BasicJobs {
           "OUTPUT_FORMAT",
           "回写需要 SaveImage 输出 PNG 图片。",
         );
-      this.job!.output = output;
+      this.job.output = output;
       if (this.outpaintCalibration) {
         this.outpaintCalibration.rawAsset = outputs.find(
           (asset) =>
@@ -852,7 +1070,7 @@ export class BasicJobs {
         );
       }
       if (this.losslessWorkflow)
-        this.job!.workflowOutputs = await client.getWorkflowResult(promptId);
+        this.job.workflowOutputs = await client.getWorkflowResult(promptId);
       if (this.losslessWorkflow && selectedOutputs.length > 1) {
         this.batch = { assets: selectedOutputs, index: 0, layerIds: [] };
         this.retryAction = () => this.writeBatch(client, label);
@@ -862,7 +1080,7 @@ export class BasicJobs {
       this.state("downloading", "正在下载并对齐结果…");
       const bytes = await client.download(output);
       await this.checkpoint();
-      await this.cache?.write(bytes, `comfdex-${this.job!.id}-result.png`);
+      await this.cache?.write(bytes, `comfdex-${this.job.id}-result.png`);
       const region = this.outputRegion;
       const decoded = decodePng(
         bytes,
@@ -906,7 +1124,7 @@ export class BasicJobs {
       image,
       this.outputRegion!,
       target,
-      this.losslessWorkflow || this.croppedOutput
+      this.losslessWorkflow || this.croppedOutput || this.wholeDocumentOutput
         ? undefined
         : this.captured!.mask,
     );
@@ -916,7 +1134,7 @@ export class BasicJobs {
     while (batch.index < batch.assets.length) {
       await this.checkpoint();
       const asset = batch.assets[batch.index];
-      this.job!.output = asset;
+      this.job.output = asset;
       if (!this.result) {
         this.state(
           "downloading",
@@ -926,7 +1144,7 @@ export class BasicJobs {
         await this.checkpoint();
         await this.cache?.write(
           bytes,
-          `comfdex-${this.job!.id}-result-${batch.index + 1}.png`,
+          `comfdex-${this.job.id}-result-${batch.index + 1}.png`,
         );
         this.result = this.alignResult(decodePng(bytes));
       }
@@ -955,23 +1173,23 @@ export class BasicJobs {
           },
         );
         batch.layerIds.push(layerId);
-        this.job!.layerIds = [...batch.layerIds];
-        this.job!.layerId = layerId;
+        this.job.layerIds = [...batch.layerIds];
+        this.job.layerId = layerId;
         batch.index++;
         this.result = undefined;
       } catch (error) {
-        this.rollbackFailed =
-          error instanceof AppError && error.code === "PS_ROLLBACK";
         this.state(
           "write-pending",
           `${readableError(error)} 已保留第 ${batch.index + 1} 张结果，重试不会重复已写入的图层。`,
         );
+        if (error instanceof AppError && error.code === "PS_ROLLBACK")
+          this.job.canRetry = false;
         return;
       }
     }
     this.state(
       "completed",
-      `已回传 ${batch.layerIds.length} 张。${naturalColorSummary(this.job!.naturalColorResults)}`,
+      `已回传 ${batch.layerIds.length} 张。${naturalColorSummary(this.job.naturalColorResults)}`,
     );
     this.captured = undefined;
     this.batch = undefined;
@@ -984,7 +1202,7 @@ export class BasicJobs {
       const colorOptions = await this.colorWriteOptions();
       let image = this.result!;
       let outpaintOptions: ResultWriteOptions = {};
-      if (this.job!.toolId === "outpaint" && colorOptions.naturalColor) {
+      if (this.job.toolId === "outpaint" && colorOptions.naturalColor) {
         const probe = this.outpaintCalibration;
         if (!probe) {
           outpaintOptions = {
@@ -1061,7 +1279,7 @@ export class BasicJobs {
         }
       }
       let color: NaturalColorResult | undefined;
-      this.job!.layerId = await writeResult(
+      this.job.layerId = await writeResult(
         this.photoshop,
         this.sessionId,
         this.captured!.document,
@@ -1085,9 +1303,9 @@ export class BasicJobs {
       this.captured = undefined;
       this.retryAction = undefined;
     } catch (error) {
-      this.rollbackFailed =
-        error instanceof AppError && error.code === "PS_ROLLBACK";
       this.state("write-pending", readableError(error));
+      if (error instanceof AppError && error.code === "PS_ROLLBACK")
+        this.job.canRetry = false;
     }
   }
 }

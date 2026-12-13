@@ -5,12 +5,15 @@ import {
   readdir,
   rename,
   rm,
+  rmdir,
   stat,
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { AppError } from "../core/errors";
+import { ImageCache } from "../host/image-cache";
+import { runtimeName, workspaceFolder } from "./workspace-cache";
 
 const binary = "binary";
 export async function atomicWrite(file: string, value: string | Uint8Array) {
@@ -61,6 +64,9 @@ class DesktopFolder {
   readonly isFile = false;
   readonly isFolder = true;
   constructor(readonly nativePath: string) {}
+  async delete() {
+    await rmdir(this.nativePath);
+  }
   get name() {
     return path.basename(this.nativePath);
   }
@@ -95,8 +101,11 @@ export async function openFolder(directory: string) {
   await mkdir(directory, { recursive: true });
   return new DesktopFolder(directory);
 }
-export const desktopRuntimeTemp = () =>
-  path.resolve(app.getPath("temp"), "comfdex-desktop-runtime");
+export async function workspaceCacheRoot(): Promise<string> {
+  return (await new ImageCache(storage).folder()).nativePath;
+}
+export const desktopRuntimeTemp = async () =>
+  workspaceFolder(await workspaceCacheRoot(), runtimeName);
 
 async function dataFolder() {
   return openFolder(app.getPath("userData"));
@@ -114,7 +123,7 @@ export const storage = {
   formats: { binary },
   localFileSystem: {
     getDataFolder: dataFolder,
-    getTemporaryFolder: () => openFolder(desktopRuntimeTemp()),
+    getTemporaryFolder: async () => openFolder(await desktopRuntimeTemp()),
     getPluginFolder: () => new DesktopFolder(app.isPackaged ? process.resourcesPath : __dirname),
     async getFolder() {
       const selection = await dialog.showOpenDialog({

@@ -16,6 +16,9 @@ const updaterFolder = path.join(staging, "updater");
 const runtimeFolder = path.join(staging, "runtime");
 const dependencies = path.join(here, "node_modules");
 const plugin = path.join(root, "Comfdex");
+const relativeOutput = path.relative(plugin, output);
+if (!relativeOutput || (!path.isAbsolute(relativeOutput) && relativeOutput !== ".." && !relativeOutput.startsWith(".." + path.sep)))
+  throw Error("Desktop output must be outside the Comfdex plugin folder.");
 const { version } = JSON.parse(await readFile(path.join(root, "src/release.json"), "utf8"));
 const development = JSON.parse(await readFile(path.join(here, "package.json"), "utf8"));
 const mode = process.argv[2];
@@ -46,12 +49,18 @@ if (mode === "start") {
   processHandle.on("exit", (code) => { process.exitCode = code ?? 1; });
 } else {
   if (process.platform !== "win32") throw Error("The desktop Photoshop bridge builds on Windows.");
-  await import("./build-updater.mjs");
+  const { compileUpdater } = await import("./build-updater.mjs");
   await Promise.all([
     mkdir(nativeFolder, { recursive: true }),
     mkdir(webview, { recursive: true }),
     mkdir(updaterFolder, { recursive: true }),
   ]);
+  compileUpdater(
+    path.join(updaterFolder, "ComfdexUpdater.exe"),
+    [path.join(root, "src/updater/UpdaterWindow.cs")],
+    "ComfdexUpdate.UpdaterWindow",
+    "winexe",
+  );
   const compiler = path.join(process.env.WINDIR, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
   const bridge = path.join(nativeFolder, "ComfdexPhotoshopBridge.exe");
   const nativeSource = path.join(root, "desktop", "native");
@@ -88,8 +97,6 @@ if (mode === "start") {
       `/out:${bridge}`, path.join(nativeSource, "PhotoshopBridge.cs"),
     ], { windowsHide: true }),
     copyFile(path.join(nativeSource, "photoshop.jsx"), path.join(nativeFolder, "photoshop.jsx")),
-    copyFile(path.join(plugin, "updater", "ComfdexUpdater.exe"), path.join(updaterFolder, "ComfdexUpdater.exe")),
-    copyFile(path.join(plugin, "updater", "ComfdexUpdater.exe.config"), path.join(updaterFolder, "ComfdexUpdater.exe.config")),
     cp(path.join(plugin, "runtime"), runtimeFolder, { recursive: true }),
     copyFile(path.join(root, "desktop", "index.html"), path.join(webview, "index.html")),
     copyFile(path.join(plugin, "icons", "comfdex-48.png"), path.join(webview, "icon.png")),

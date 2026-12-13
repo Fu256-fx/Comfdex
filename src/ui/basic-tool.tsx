@@ -82,6 +82,7 @@ export function BasicToolDetail({
   const [selectedPath, setSelectedPath] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
   const startId = useRef("");
+  const loadedText = useRef("");
   const request = useRef(0);
   const file = binding ? undefined : resolveToolWorkflow(tool, serverWorkflows);
   const relight = tool.id === "relight";
@@ -106,6 +107,7 @@ export function BasicToolDetail({
       .then((text) => {
         const parsed = parseToolWorkflow(text, tool.id, catalog);
         if (request.current !== current) return;
+        loadedText.current = text;
         setDocument(parsed);
         setProfileId((previous) =>
           parsed.descriptor.profiles?.some((profile) => profile.id === previous)
@@ -390,7 +392,7 @@ export function BasicToolDetail({
             className="primary-button full"
             disabled={
               starting || bindingBusy || loading || !document ||
-              needsReference || !isPhotoshopHost() || busy
+              needsReference || !isPhotoshopHost()
             }
             onClick={async () => {
               if (starting || !document || (!file && !binding)) return;
@@ -407,7 +409,7 @@ export function BasicToolDetail({
                     requestId: startId.current,
                     url: serverUrl,
                     path: binding?.name ?? file!.path,
-                    workflowText: binding?.text,
+                    workflowText: loadedText.current,
                     toolId: tool.id,
                     profileId,
                     fullReference,
@@ -422,6 +424,8 @@ export function BasicToolDetail({
                 );
                 startId.current = "";
               } catch (failure) {
+                if (!(failure instanceof AppError && ["HOST_TIMEOUT", "HOST_BRIDGE"].includes(failure.code)))
+                  startId.current = "";
                 setError(readableError(failure));
               } finally {
                 setStarting(false);

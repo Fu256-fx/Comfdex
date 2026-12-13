@@ -197,7 +197,8 @@ test("ending cloud tracking during submission drains the request without caching
   const job = jobs.start(request);
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(jobs.end(job.id)!.status, "cancelling");
-  assert.throws(() => jobs.start({ ...request, requestId: "too-early" }), /已有云端任务/);
+  assert.equal(jobs.hasActive(), true);
+  assert.equal(jobs.start(request).status, "cancelling");
   resolveSubmission({ id: "mock-remote", status: "succeeded", results: [{ url: "https://unused.invalid/result.png" }] });
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(jobs.get()!.status, "cancelled");

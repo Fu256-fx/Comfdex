@@ -11,9 +11,10 @@ import { bindCapturedInput } from "../core/workflow-document";
 import { readableError } from "../core/errors";
 import { createUuid } from "../core/id";
 import { isPhotoshopHost, requestHost } from "../services/bridge";
-import { getSdpppRuntime, trackSdpppJob } from "../services/sdppp-runtime";
+import { getSdpppRuntime, trackSdpppJob, updateSdpppJob } from "../services/sdppp-runtime";
 import { ImageInputPicker } from "./workflow-controls";
 import { Field } from "./fields";
+import { NumericStepper, sdpppNumber } from "./numeric-stepper";
 import type {
   ApiWorkflow,
   CapturedInput,
@@ -24,6 +25,7 @@ import type {
 } from "../types";
 
 const supported = new Set([
+  "int", "INT", "integer", "INTEGER", "float", "FLOAT",
   "toggle",
   "number",
   "slider",
@@ -75,7 +77,6 @@ export function SdpppPanel({
   scope = "workflow",
   presetId,
   host,
-  job,
   onJob,
   onSave,
   notify,
@@ -87,7 +88,6 @@ export function SdpppPanel({
   scope?: SdpppScope;
   presetId: string;
   host?: HostInfo | null;
-  job: BasicJob | null;
   onJob: (job: BasicJob) => void;
   onSave?: (preset: WorkflowPreset) => Promise<void>;
   notify: (message: string) => void;
@@ -240,13 +240,7 @@ export function SdpppPanel({
           </p>
         )}
         <fieldset
-          disabled={
-            busy ||
-            loading ||
-            (!!job &&
-              !job.accepted &&
-              ["validating", "queued"].includes(job.status))
-          }
+          disabled={busy || loading}
           className="sdppp-controls"
         >
           {state?.nodes.map((node) => (
@@ -362,24 +356,21 @@ export function SdpppPanel({
                                 void change(node, widget, event.target.value);
                             }}
                           />
+                        ) : typeof widget.value === "number" ? (
+                          <NumericStepper
+                            label={label}
+                            value={widget.value}
+                            {...sdpppNumber(widget, node.type)}
+                            onChange={(next) => void change(node, widget, next)}
+                          />
                         ) : (
                           <input
                             aria-label={label}
-                            type={
-                              typeof widget.value === "number"
-                                ? "number"
-                                : "text"
-                            }
-                            min={widget.options?.min}
-                            max={widget.options?.max}
-                            step={widget.options?.step ?? "any"}
+                            type="text"
                             defaultValue={String(widget.value ?? "")}
                             key={`${key}:${widget.value}`}
                             onBlur={(event) => {
-                              const value =
-                                typeof widget.value === "number"
-                                  ? Number(event.target.value)
-                                  : event.target.value;
+                              const value = event.target.value;
                               if (value !== widget.value)
                                 void change(node, widget, value);
                             }}
@@ -440,9 +431,7 @@ export function SdpppPanel({
               busy ||
               loading ||
               !!blocked.length ||
-              !isPhotoshopHost() ||
-              (!!job &&
-                !["completed", "failed", "cancelled"].includes(job.status))
+              !isPhotoshopHost()
             }
             onClick={async () => {
               if (active.current) return;
@@ -488,7 +477,7 @@ export function SdpppPanel({
                   requestId: submitted.current,
                   toolId: "workflow",
                   url,
-                  path: "",
+                  path: name,
                   workflowText: JSON.stringify(graph),
                   workflowCanvasText: prepared.workflowCanvasText,
                   profileId: "",
@@ -500,6 +489,7 @@ export function SdpppPanel({
                   losslessWorkflow: true,
                 });
                 trackSdpppJob(runtime, started.id);
+                await updateSdpppJob(started);
                 onJob(started);
                 submitted.current = "";
               } catch (failure) {
@@ -510,6 +500,7 @@ export function SdpppPanel({
                   )
                 ) {
                   runtime.pendingRequest = "";
+                  submitted.current = "";
                   await call("rejected").catch(() => {});
                 }
                 setError(readableError(failure));

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import type { BasicJob, StoredState, ReferenceImage } from "../types";
+import type { StoredState, ReferenceImage } from "../types";
 import type { CloudJob, CloudStartResult } from "../host/cloud-jobs";
 import type { CloudWriteReceipt } from "../host/write-cloud-selection";
 import { naturalColorMessage } from "../core/natural-color";
@@ -9,6 +9,7 @@ import { isPhotoshopHost, requestHost } from "../services/bridge";
 import { createUuid } from "../core/id";
 import { readableError } from "../core/errors";
 import { Field } from "./fields";
+import { taskStatus } from "./task-progress";
 import { Icon } from "./icons";
 
 export function CloudPanel({
@@ -16,7 +17,11 @@ export function CloudPanel({
   state,
   prompt,
   setPrompt,
-  job,
+  jobs,
+  selectedId,
+  selectJob,
+  writing,
+  writeCloud,
   onJob,
   openSettings,
   saveSelection,
@@ -25,8 +30,12 @@ export function CloudPanel({
   state: StoredState;
   prompt: string;
   setPrompt: (value: string) => void;
-  job: BasicJob | null;
-  onJob: (value: BasicJob | null) => void;
+  jobs: CloudJob[];
+  selectedId: string;
+  selectJob: (id: string) => void;
+  writing: string[];
+  writeCloud: (job: CloudJob) => Promise<CloudWriteReceipt>;
+  onJob: (value: CloudJob) => void;
   openSettings: (serviceId?: string) => void;
   saveSelection: (key: string) => Promise<void>;
 }) {
@@ -50,18 +59,8 @@ export function CloudPanel({
   const [aspect, setAspect] = useState("auto");
   const [imageSize, setImageSize] = useState("auto");
   const [starting, setStarting] = useState(false);
-  const [opening, setOpening] = useState(false);
-  const [returning, setReturning] = useState(false);
-  const [returned, setReturned] = useState(false);
-  const [returnFeedback, setReturnFeedback] = useState<{
-    text: string;
-    error?: boolean;
-  }>();
-  const returnToken = useRef("");
-  const resultAction = useRef(false);
-  const [preview, setPreview] = useState("");
   const [useSelection, setUseSelection] = useState(true);
-  const [sourceImage, setSourceImage] = useState<ReferenceImage>();
+  const sources = useRef(new Map<string, ReferenceImage>());
   const [references, setReferences] = useState<ReferenceImage[]>([]);
   const [imageBusy, setImageBusy] = useState(false);
   const requestId = useRef("");
@@ -69,13 +68,9 @@ export function CloudPanel({
   const desktop = window.comfdexDesktop === true;
   useEffect(() => {
     const clear = () => {
-      setSourceImage(undefined);
+      sources.current.clear();
       setReferences([]);
-      setPreview("");
       requestId.current = "";
-      returnToken.current = "";
-      setReturned(false);
-      setReturnFeedback(undefined);
     };
     window.addEventListener("comfdex-cache-changed", clear);
     return () => window.removeEventListener("comfdex-cache-changed", clear);
@@ -96,12 +91,29 @@ export function CloudPanel({
     ? imageSize
     : options.sizes[0];
   const configured = !!selected && credentials[selected.service.id] === true;
-  const running =
-    !!job && !["completed", "failed", "cancelled"].includes(job.status);
-  const cloud = job?.toolId === "cloud" ? (job as CloudJob) : null;
+  const cloud =
+    jobs.find((job) => job.id === selectedId) ?? jobs[jobs.length - 1];
+  const sourceImage = cloud && sources.current.get(cloud.id);
+  const result = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    for (const id of sources.current.keys())
+      if (!jobs.some((job) => job.id === id)) sources.current.delete(id);
+  }, [jobs]);
+  useEffect(() => {
+    if (!active || !selectedId) return;
+    const tabs = result.current?.querySelector(".cloud-job-tabs");
+    const current = tabs?.querySelector<HTMLButtonElement>(
+      '[aria-pressed="true"]',
+    );
+    if (current && tabs)
+      tabs.scrollLeft +=
+        current.getBoundingClientRect().left -
+        tabs.getBoundingClientRect().left;
+    if (cloud?.hasImage) result.current?.scrollIntoView({ block: "nearest" });
+  }, [selectedId, active]);
   useEffect(() => {
     let alive = true;
-    if (active && native && !running && !cloud?.hasImage)
+    if (active && native && !jobs.length)
       void requestHost<CloudJob | null>("cloud.restore", undefined, 20000)
         .then((restored) => {
           if (alive && restored?.hasImage) onJob(restored);
@@ -110,38 +122,7 @@ export function CloudPanel({
     return () => {
       alive = false;
     };
-  }, [active, native, running, cloud?.hasImage]);
-  useEffect(() => {
-    returnToken.current = "";
-    setReturned(false);
-    setReturnFeedback(undefined);
-  }, [cloud?.id]);
-  async function returnToPhotoshop() {
-    if (!cloud?.hasImage || returned || resultAction.current) return;
-    resultAction.current = true;
-    setReturning(true);
-    setReturnFeedback(undefined);
-    returnToken.current ||= createUuid();
-    try {
-      const receipt = await requestHost<CloudWriteReceipt>(
-        "cloud.writeSelection",
-        { id: cloud.id, requestId: returnToken.current },
-        120000,
-      );
-      setReturned(true);
-      setReturnFeedback({
-        text: `已回贴到新图层。${naturalColorMessage(receipt.naturalColor)}`,
-      });
-    } catch (error) {
-      setReturnFeedback({
-        text: `回贴失败。${readableError(error)}`,
-        error: true,
-      });
-    } finally {
-      setReturning(false);
-      resultAction.current = false;
-    }
-  }
+  }, [active, native, jobs.length]);
   useEffect(() => {
     let alive = true;
     if (!active) return;
@@ -215,25 +196,6 @@ export function CloudPanel({
       setImageBusy(false);
     }
   }
-  useEffect(() => {
-    let alive = true;
-    setPreview("");
-    if (cloud?.hasImage)
-      void requestHost<{ dataUrl: string }>(
-        "cloud.preview",
-        { id: cloud.id },
-        20000,
-      )
-        .then((result) => {
-          if (alive) setPreview(result.dataUrl);
-        })
-        .catch((error) => {
-          if (alive) setFeedback({ text: readableError(error), error: true });
-        });
-    return () => {
-      alive = false;
-    };
-  }, [cloud?.id, cloud?.hasImage]);
   function select(key: string) {
     setModelKey(key);
     setFeedback(undefined);
@@ -251,7 +213,7 @@ export function CloudPanel({
             <select
               aria-label="云端服务"
               value={selected?.service.id ?? ""}
-              disabled={!imageServices.length || starting || running}
+              disabled={!imageServices.length || starting}
               onChange={(event) => {
                 const model = models.find(
                   (item) => item.service.id === event.target.value,
@@ -273,7 +235,7 @@ export function CloudPanel({
             <select
               aria-label="云端图像模型"
               value={selected?.model.id ?? ""}
-              disabled={!selected || starting || running}
+              disabled={!selected || starting}
               onChange={(event) => {
                 if (selected)
                   select(`${selected.service.id}:${event.target.value}`);
@@ -329,7 +291,6 @@ export function CloudPanel({
                 checked={useSelection}
                 disabled={
                   starting ||
-                  running ||
                   imageBusy ||
                   (!useSelection && references.length > 5)
                 }
@@ -340,9 +301,7 @@ export function CloudPanel({
             {desktop ? (
               <button
                 className="text-button"
-                disabled={
-                  imageBusy || starting || running || references.length >= 6
-                }
+                disabled={imageBusy || starting || references.length >= 6}
                 onClick={() => void imageAction(true, true)}
               >
                 打开本地图片
@@ -371,7 +330,6 @@ export function CloudPanel({
                 !native ||
                 imageBusy ||
                 starting ||
-                running ||
                 references.length + (useSelection ? 1 : 0) >= 6
               }
               onClick={() => void imageAction(true)}
@@ -384,7 +342,6 @@ export function CloudPanel({
                 !native ||
                 imageBusy ||
                 starting ||
-                running ||
                 references.length + (useSelection ? 1 : 0) >= 6
               }
               onClick={() => void imageAction(false)}
@@ -401,7 +358,7 @@ export function CloudPanel({
                   <button
                     className="icon-button"
                     aria-label={`移除参考图 ${index + 1}`}
-                    disabled={starting || running || imageBusy}
+                    disabled={starting || imageBusy}
                     onClick={() =>
                       setReferences((previous) =>
                         previous.filter((item) => item.name !== image.name),
@@ -475,11 +432,8 @@ export function CloudPanel({
           className="primary-button full"
           disabled={
             starting ||
-            returning ||
-            opening ||
             imageBusy ||
             (!useSelection && !references.length) ||
-            running ||
             !selected ||
             !prompt.trim() ||
             !native ||
@@ -508,8 +462,9 @@ export function CloudPanel({
                   },
                   120000,
                 );
+              if (sourceImage) sources.current.set(started.id, sourceImage);
               onJob(started);
-              setSourceImage(sourceImage);
+              selectJob(started.id);
               requestId.current = "";
             } catch (error) {
               if (
@@ -527,101 +482,159 @@ export function CloudPanel({
           }}
         >
           <Icon name="spark" size={16} />
-          {starting ? "正在启动…" : running && cloud ? "正在生成…" : "生成图片"}
+          {starting ? "正在启动…" : "生成图片"}
         </button>
       </div>
-      {cloud?.hasImage && (
-        <div className="cloud-result">
-          <div className="cloud-result-heading">
-            <span>生成结果</span>
-            <button
-              className="text-button"
-              disabled={opening || returning || starting || running}
-              onClick={async () => {
-                if (resultAction.current) return;
-                resultAction.current = true;
-                setOpening(true);
-                setFeedback(undefined);
-                try {
-                  if (desktop) {
-                    const { saved } = await requestHost<{ saved: boolean }>(
-                      "cloud.save",
-                      { id: cloud.id },
-                      300000,
-                    );
-                    if (saved) setReturnFeedback({ text: "图片已保存。" });
-                  } else {
-                    await requestHost("cloud.open", { id: cloud.id }, 45000);
-                    setReturnFeedback({
-                      text: "结果已在 Photoshop 新文档中打开。",
-                    });
-                  }
-                } catch (error) {
-                  setReturnFeedback({
-                    text: readableError(error),
-                    error: true,
-                  });
-                } finally {
-                  setOpening(false);
-                  resultAction.current = false;
-                }
-              }}
-            >
-              <Icon name="layers" size={14} />
-              {desktop
-                ? opening
-                  ? "正在保存…"
-                  : "保存图片"
-                : opening
-                  ? "正在打开…"
-                  : "在 PS 中打开"}
-            </button>
+      {cloud && (
+        <div className="cloud-result" ref={result}>
+          <div className="cloud-job-tabs" aria-label="云端任务">
+            {jobs.map((item, index) => (
+              <button
+                key={item.id}
+                aria-pressed={item.id === cloud.id}
+                title={[item.label, item.documentName, item.message]
+                  .filter(Boolean)
+                  .join(" · ")}
+                onClick={() => selectJob(item.id)}
+              >
+                {index + 1} · {taskStatus(item)}
+              </button>
+            ))}
           </div>
-          {returnFeedback && (
-            <p
-              className={`cloud-return-feedback ${returnFeedback.error ? "is-error" : ""}`}
-              role={returnFeedback.error ? "alert" : "status"}
-            >
-              {returnFeedback.text}
-            </p>
-          )}
-          {preview ? (
-            <>
-              <img
-                className="cloud-result-image"
-                src={preview}
-                alt="云端生成结果"
-              />
-              <div className="cloud-result-actions">
-                <button
-                  className="primary-button full"
-                  disabled={
-                    returned ||
-                    returning ||
-                    opening ||
-                    starting ||
-                    running ||
-                    !native
-                  }
-                  aria-busy={returning}
-                  onClick={() => void returnToPhotoshop()}
-                >
-                  <Icon name="layers" size={16} />
-                  {returning
-                    ? "正在回贴…"
-                    : returned
-                      ? "已回贴到新图层"
-                      : cloud.hasPhotoshopSource
-                        ? "回贴到 PS 新图层"
-                        : "回贴到 PS 当前文档"}
-                </button>
-              </div>
-            </>
+          <div className="cloud-job-label">
+            {[cloud.label, cloud.documentName].filter(Boolean).join(" · ")}
+          </div>
+          {cloud.hasImage ? (
+            <CloudResult
+              key={cloud.id}
+              cloud={cloud}
+              writeCloud={writeCloud}
+              returning={!!cloud.writing || writing.includes(cloud.id)}
+            />
           ) : (
-            <p className="cloud-request-note">正在读取图片…</p>
+            <p className="cloud-return-feedback" role="status">
+              {cloud.message}
+            </p>
           )}
         </div>
       )}
     </div>
+  );
+}
+
+function CloudResult({
+  cloud,
+  writeCloud,
+  returning,
+}: {
+  cloud: CloudJob;
+  writeCloud: (job: CloudJob) => Promise<CloudWriteReceipt>;
+  returning: boolean;
+}) {
+  const [preview, setPreview] = useState("");
+  const [opening, setOpening] = useState(false);
+  const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
+  const desktop = window.comfdexDesktop === true;
+  const busy = opening || returning;
+  async function act(action: "save" | "open" | "write") {
+    setFeedback(undefined);
+    setOpening(true);
+    try {
+      if (action === "save") {
+        const { saved } = await requestHost<{ saved: boolean }>(
+          "cloud.save",
+          { id: cloud.id },
+          300000,
+        );
+        if (saved) setFeedback({ text: "图片已保存。" });
+      } else if (action === "open") {
+        await requestHost("cloud.open", { id: cloud.id }, 120000);
+        setFeedback({ text: "结果已在 Photoshop 新文档中打开。" });
+      } else {
+        const receipt = await writeCloud(cloud);
+        setFeedback({
+          text: "已回贴到新图层。" + naturalColorMessage(receipt.naturalColor),
+        });
+      }
+    } catch (error) {
+      setFeedback({ text: readableError(error), error: true });
+    } finally {
+      setOpening(false);
+    }
+  }
+  useEffect(() => {
+    let alive = true;
+    setPreview("");
+    if (cloud?.hasImage)
+      void requestHost<{ dataUrl: string }>(
+        "cloud.preview",
+        { id: cloud.id },
+        20000,
+      )
+        .then((result) => {
+          if (alive) setPreview(result.dataUrl);
+        })
+        .catch((error) => {
+          if (alive) setFeedback({ text: readableError(error), error: true });
+        });
+    return () => {
+      alive = false;
+    };
+  }, [cloud?.id, cloud?.hasImage]);
+
+  return (
+    <>
+      <div className="cloud-result-heading">
+        <span>生成结果</span>
+        <button
+          className="text-button"
+          disabled={busy}
+          onClick={() => void act("open")}
+        >
+          在 PS 中打开
+        </button>
+        {desktop && (
+          <button
+            className="text-button"
+            disabled={busy}
+            onClick={() => void act("save")}
+          >
+            保存图片
+          </button>
+        )}
+      </div>
+      {feedback && (
+        <p
+          className={
+            "cloud-return-feedback" + (feedback.error ? " is-error" : "")
+          }
+          role={feedback.error ? "alert" : "status"}
+        >
+          {feedback.text}
+        </p>
+      )}
+      {preview ? (
+        <img className="cloud-result-image" src={preview} alt="云端生成结果" />
+      ) : (
+        !feedback?.error && <p className="cloud-request-note">正在读取图片…</p>
+      )}
+      <div className="cloud-result-actions">
+        <button
+          className="primary-button full"
+          disabled={cloud.returned || busy || !isPhotoshopHost()}
+          aria-busy={returning}
+          onClick={() => void act("write")}
+        >
+          <Icon name="layers" size={16} />
+          {returning
+            ? "正在回贴…"
+            : cloud.returned
+              ? "已回贴到新图层"
+              : cloud.hasPhotoshopSource
+                ? "回贴到 PS 新图层"
+                : "回贴到 PS 当前文档"}
+        </button>
+      </div>
+    </>
   );
 }

@@ -16,7 +16,7 @@ export const sections: {
   },
   {
     id: "prompt",
-    label: "提示词生成器",
+    label: "AI Agent",
     icon: "chat",
   },
   {

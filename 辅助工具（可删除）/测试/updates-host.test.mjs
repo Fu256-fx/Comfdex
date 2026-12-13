@@ -7,11 +7,15 @@ import {
 } from "./update-host.mjs";
 
 test("update host uses the pinned repository, deduplicates checks and rejects injected download URLs", async () => {
-  let resolveFetch;
+  let resolveFetch, markFetched;
+  const fetched = new Promise((resolve) => {
+    markFetched = resolve;
+  });
   const host = await createUpdateHost({
     fetcher: async () =>
       new Promise((resolve) => {
         resolveFetch = resolve;
+        markFetched();
       }),
   });
   assert.equal(host.requests.length, 0);
@@ -27,6 +31,7 @@ test("update host uses the pinned repository, deduplicates checks and rejects in
   assert.equal(host.opened.length, 0);
   const first = host.send("update.check", { repository: "evil/other" });
   const second = host.send("update.check");
+  await fetched;
   resolveFetch(Response.json(fixtureRelease()));
   assert.equal((await first).result.updateAvailable, true);
   assert.equal((await second).ok, true);

@@ -1,11 +1,12 @@
 import { build } from "esbuild";
+import { execFileSync } from "node:child_process";
 import { readFile, writeFile, mkdir, copyFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.dirname(here);
 await import("./version.mjs");
-await import("./build-updater.mjs");
+execFileSync(process.execPath, [path.join(here, "build-updater.mjs")], { stdio: "inherit" });
 await import("./build-sdppp-runtime.mjs");
 const plugin = path.join(root, "Comfdex");
 await import("./make-icons.mjs");

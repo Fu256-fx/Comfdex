@@ -12,6 +12,94 @@ import { chatThinkingOptions } from "./chat-thinking";
 import { DEEPSEEK_BASE_URL, LEGACY_DEEPSEEK_BASE_URL } from "./deepseek";
 export type ApiCapability = "chat" | "vision" | "image-generate" | "image-edit";
 export type ApiProtocol = "openai-compatible" | "google-genai" | "grsai";
+export interface ToolDefinition {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+export interface ToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
+export interface ToolMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  text: string;
+  images?: string[];
+  toolCalls?: ToolCall[];
+  toolCallId?: string;
+  name?: string;
+}
+export interface ToolStep {
+  messages: ToolMessage[];
+  modelId: string;
+  tools: ToolDefinition[];
+  uploadConsent: boolean;
+  thinkingLevel?: ChatThinkingLevel;
+}
+
+// Keep provider-specific thought signatures within one adapter session only.
+type Replay = { parts?: unknown[]; reasoning?: string };
+function toolBody(step: ToolStep, google: boolean, replay: WeakMap<ToolCall[], Replay>) {
+  const messages: any[] = [];
+  const system: string[] = [];
+  let previews: string[] = [];
+  let responses: unknown[] = [];
+  const inline = (url: string) => ({
+    inlineData: { mimeType: "image/png", data: url.split(",")[1] },
+  });
+  const vision = (url: string) => ({ type: "image_url", image_url: { url } });
+  for (const [i, m] of step.messages.entries()) {
+    const original = m.toolCalls && replay.get(m.toolCalls);
+    if (m.role === "tool") {
+      if (google) {
+        responses.push({ functionResponse: {
+          name: m.name, response: { result: m.text },
+          ...(!m.toolCallId?.startsWith("generated-") && { id: m.toolCallId }),
+        } });
+      } else {
+        messages.push({ role: "tool", tool_call_id: m.toolCallId, content: m.text });
+      }
+      previews.push(...(m.images ?? []));
+      // Parallel calls must all have responses before a follow-up user image.
+      if (step.messages[i + 1]?.role !== "tool") {
+        if (google) messages.push({role: "user", parts: [...responses, ...previews.map(inline)]});
+        else if (previews.length) messages.push({role: "user", content: previews.map(vision)});
+        responses = [];
+        previews = [];
+      }
+    } else if (google) {
+      if (m.role === "system") system.push(m.text);
+      else messages.push({
+        role: m.role === "assistant" ? "model" : "user",
+        parts: original?.parts ?? [
+          ...(m.text ? [{ text: m.text }] : []),
+          ...(m.images ?? []).map(inline),
+          ...(m.toolCalls ?? []).map(c => ({functionCall: {
+            name: c.name, args: c.arguments, ...(!c.id.startsWith("generated-") && {id: c.id}),
+          }})),
+        ],
+      });
+    } else {
+      messages.push({
+        role: m.role,
+        content: m.images?.length ? [{type: "text", text: m.text}, ...m.images.map(vision)] : m.text || null,
+        ...(original?.reasoning && { reasoning_content: original.reasoning }),
+        ...(m.toolCalls?.length && { tool_calls: m.toolCalls.map(c => ({
+          type: "function", id: c.id, function: { name: c.name, arguments: JSON.stringify(c.arguments) },
+        })) }),
+      });
+    }
+  }
+  return google ? {
+    contents: messages,
+    ...(system.length && { systemInstruction: {parts: [{text: system.join("\n")}]}}),
+    tools: [{ functionDeclarations: step.tools }],
+  } : {
+    model: step.modelId, messages,
+    tools: step.tools.map(fn => ({type: "function", function: fn})),
+  };
+}
 export interface ApiModel {
   id: string;
   label: string;
@@ -465,6 +553,63 @@ export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
       throw new AppError("API_IMAGE_TASK", "云端任务标识无效。");
     return this.request(`/api/result?id=${encodeURIComponent(id)}`);
   }
+  private replay = new WeakMap<ToolCall[], Replay>();
+  async executeToolStep(step: ToolStep, signal?: ChatStopSignal): Promise<{text: string; toolCalls: ToolCall[]}> {
+    const service = validateApiService(this.service);
+    const model = service.models.find(m => m.id === step.modelId && m.capabilities.includes("chat"));
+    if (!model || service.protocol === "grsai")
+      throw new AppError("API_MODEL", "请使用支持工具调用的对话模型。");
+    const level = step.thinkingLevel ?? DEFAULT_CHAT_THINKING_LEVEL;
+    if (!isChatThinkingLevel(level)) throw new AppError("API_THINKING", "思考强度无效。");
+    if (!Array.isArray(step.messages) || step.messages.length > 100 ||
+        !step.messages.some(m => m.role === "user") ||
+        step.messages.some(m => !["system","user","assistant","tool"].includes(m.role) ||
+          typeof m.text !== "string" || m.text.length > (m.role === "tool" ? 160000 : m.role === "system" ? 110000 : 20000) ||
+          (!m.text.trim() && !m.toolCalls?.length) ||
+          (m.images && (!Array.isArray(m.images) || m.images.length > 4 || !["user","tool"].includes(m.role)))))
+      throw new AppError("API_MESSAGES", "工具对话格式或长度不正确。");
+    const images = step.messages.flatMap(m => m.images ?? []);
+    if (images.length && (!model.capabilities.includes("vision") || !step.uploadConsent ||
+        images.length > 12 || images.some(url => typeof url !== "string" || url.length > 25 * 1024 * 1024 ||
+        !/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(url))))
+      throw new AppError("API_VISION", "请检查看图能力、附图数量或图片授权。");
+    const google = service.protocol === "google-genai";
+    const path = google
+      ? `/models/${encodeURIComponent(step.modelId.replace(/^models\//, ""))}:generateContent`
+      : "/chat/completions";
+    const thinking = chatThinkingOptions(service, step.modelId, level);
+    const prepared = thinking.guidance && step.thinkingLevel !== undefined
+      ? {...step,messages:[{role:"system" as const,text:thinking.guidance},...step.messages]} : step;
+    const data = await this.request(path, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...toolBody(prepared, google, this.replay), ...thinking.parameters }),
+    }, 180000, undefined, undefined, signal);
+    const message = data?.choices?.[0]?.message;
+    const parts = google ? data?.candidates?.[0]?.content?.parts : message?.content;
+    const text = typeof parts === "string" ? parts : Array.isArray(parts) ?
+      parts.filter(p => !p.thought && typeof p.text === "string").map(p => p.text).join("") : "";
+    const raw = google ? (parts ?? []).filter((p: any) => p.functionCall) : message?.tool_calls ?? [];
+    const invalid = () => new AppError("API_CHAT_RESPONSE", "模型返回的文本或工具调用格式不正确。");
+    if (!Array.isArray(raw) || raw.length > 24 || (!raw.length && !text.trim()) || text.length > 20000)
+      throw invalid();
+    const ids = new Set<string>();
+    const toolCalls = raw.map((entry, i): ToolCall => {
+      const fn = google ? entry?.functionCall : entry?.function;
+      const id = google ? fn?.id ?? `generated-${step.messages.length}-${i}` : entry?.id;
+      let args = google ? fn?.args ?? {} : fn?.arguments;
+      if (typeof args === "string") {
+        try { args = JSON.parse(args); } catch { throw invalid(); }
+      }
+      if (!args || typeof args !== "object" || Array.isArray(args) || typeof id !== "string" ||
+          !id || ids.has(id) || typeof fn?.name !== "string" || !/^[\w-]{1,100}$/.test(fn.name))
+        throw invalid();
+      ids.add(id);
+      return {id, name: fn.name, arguments: args};
+    });
+    if (toolCalls.length) this.replay.set(toolCalls, google ? {parts} : {reasoning: message.reasoning_content});
+    return {text, toolCalls};
+  }
+
   async execute(
     request: UnifiedApiRequest,
     onProgress?: (progress: ChatProgress) => void,

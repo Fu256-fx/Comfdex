@@ -100,8 +100,9 @@ export class ImageCache {
       throw new AppError("OUTPUT_SIZE", "图片超过 100 MB。");
     return { file, bytes };
   }
-  async clear() {
+  async clear(clearArtifacts?: () => Promise<{scripts:number;agent:number;runtime:number}>) {
     const folder = await this.folder();
+    const artifacts = await clearArtifacts?.();
     let removed = 0,
       chatsRemoved = 0;
     for (const entry of await folder.getEntries()) {
@@ -116,6 +117,9 @@ export class ImageCache {
         else removed++;
       }
     }
-    return { removed, chatsRemoved, ...(await this.status()) };
+    return { removed, chatsRemoved, ...(await this.status()), ...(artifacts && {
+      scriptsRemoved:artifacts.scripts, previewsRemoved:artifacts.agent,
+      runtimeRemoved:artifacts.runtime, scripts:0, agent:0, runtime:0, artifactBytes:0,
+    }) };
   }
 }

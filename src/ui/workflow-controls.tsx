@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { catalogNumber, NumericStepper } from "./numeric-stepper";
 import { defaultImageInput } from "../core/image-input";
 import { readableError } from "../core/errors";
 import { comboOptions } from "../core/workflows";
@@ -564,19 +565,20 @@ export function WorkflowControls({
                   onChange(control.nodeId, control.field, event.target.value)
                 }
               />
+            ) : typeof value === "number" ? (
+              <NumericStepper
+                label={control.label}
+                value={value}
+                {...catalogNumber(schema)}
+                onChange={(next) => onChange(control.nodeId, control.field, next)}
+              />
             ) : (
               <input
                 aria-label={control.label}
-                type={typeof value === "number" ? "number" : "text"}
+                type="text"
                 value={String(value ?? "")}
                 onChange={(event) =>
-                  onChange(
-                    control.nodeId,
-                    control.field,
-                    typeof value === "number"
-                      ? Number(event.target.value)
-                      : event.target.value,
-                  )
+                  onChange(control.nodeId, control.field, event.target.value)
                 }
               />
             )}

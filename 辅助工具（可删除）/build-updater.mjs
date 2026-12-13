@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync } from "node:fs";
-import { readFile, mkdir, writeFile } from "node:fs/promises";
+import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -12,13 +12,6 @@ const release = JSON.parse(
 );
 if (!/^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/.test(release.repository))
   throw Error("Invalid release repository");
-await mkdir(path.join(here, "临时"), { recursive: true });
-await mkdir(path.join(root, "Comfdex/updater"), { recursive: true });
-const metadata = path.join(here, "临时/UpdaterMetadata.cs");
-await writeFile(
-  metadata,
-  `namespace ComfdexUpdate { internal static class ProductInfo { internal const string Repository = "${release.repository}"; } }\n`,
-);
 const compiler = path.join(
   process.env.WINDIR || "C:/Windows",
   "Microsoft.NET/Framework64/v4.0.30319/csc.exe",
@@ -32,6 +25,21 @@ const references = [
   "System.Drawing.dll",
 ];
 export function compileUpdater(output, sources, main, kind = "exe") {
+  mkdirSync(path.dirname(output), { recursive: true });
+  const metadata = path.join(here, "临时/UpdaterMetadata.cs");
+  mkdirSync(path.dirname(metadata), { recursive: true });
+  const mirror = release.updateMirror ?? {};
+  const proxies = (Array.isArray(mirror.githubProxies) ? mirror.githubProxies : [])
+    .filter((item) => typeof item === "string" && item.trim())
+    .map((item) => JSON.stringify(item.trim().replace(/\/+$/, "")));
+  writeFileSync(metadata, `namespace ComfdexUpdate {
+  internal static class ProductInfo {
+    internal const string Repository = ${JSON.stringify(release.repository)};
+    internal const string CnbRepository = ${JSON.stringify(mirror.cnbRepository ?? "")};
+    internal const string MirrorBaseUrl = ${JSON.stringify(mirror.mirrorBaseUrl ?? "")};
+    internal static readonly string[] GithubProxies = new string[] { ${proxies.join(", ")} };
+  }
+}\n`);
   execFileSync(
     compiler,
     [
@@ -54,10 +62,12 @@ export function compileUpdater(output, sources, main, kind = "exe") {
     `${output}.config`,
   );
 }
-compileUpdater(
-  path.join(root, "Comfdex/updater/ComfdexUpdater.exe"),
-  [path.join(root, "src/updater/UpdaterWindow.cs")],
-  "ComfdexUpdate.UpdaterWindow",
-  "winexe",
-);
-console.log("Built bundled Windows automatic updater (no process started).");
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  compileUpdater(
+    path.join(root, "Comfdex/updater/ComfdexUpdater.exe"),
+    [path.join(root, "src/updater/UpdaterWindow.cs")],
+    "ComfdexUpdate.UpdaterWindow",
+    "winexe",
+  );
+  console.log("Built bundled Windows automatic updater (no process started).");
+}

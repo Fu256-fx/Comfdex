@@ -1,3 +1,4 @@
+import { withPhotoshop } from "./photoshop-queue";
 import { AppError } from "../core/errors";
 import { canWriteToDocument } from "../services/tasks";
 import { inspectDocument } from "./images";
@@ -10,7 +11,11 @@ import type {
   ResultWriteOptions,
 } from "../core/natural-color";
 
-export async function writeResult(
+export function writeResult(...args: Parameters<typeof writeResultUnlocked>) {
+  return withPhotoshop(args[0], () => writeResultUnlocked(...args));
+}
+
+async function writeResultUnlocked(
   photoshop: any,
   sessionId: string,
   source: DocumentRef,
