@@ -14,6 +14,7 @@ const server = createPreviewServer();
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 let browser,
   page,
+  closing = false,
   mode = "new",
   releaseFetches = 0;
 const errors = [],
@@ -37,11 +38,15 @@ try {
       if (mode === "no-asset") data.assets = [];
       return Response.json(data);
     },
-    onResponse: (message) =>
-      void page.evaluate(
-        (data) => window.dispatchEvent(new MessageEvent("message", { data })),
-        message,
-      ),
+    onResponse: (message) => {
+      if (closing || !page || page.isClosed()) return;
+      void page
+        .evaluate(
+          (data) => window.dispatchEvent(new MessageEvent("message", { data })),
+          message,
+        )
+        .catch(() => {});
+    },
   });
   await page.exposeFunction("__updatesHost", host.receive);
   await page.addInitScript(() => {
@@ -85,6 +90,12 @@ try {
   );
   for (const width of [320, 400, 960]) {
     await page.setViewportSize({ width, height: 760 });
+    await page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve)),
+        ),
+    );
     assert.equal(
       await page
         .locator(".connection-settings")
@@ -125,7 +136,14 @@ try {
   checks.push(
     "Up-to-date, missing installation asset, unpublished release and offline states clear stale download controls",
   );
+  const openedBefore = host.opened.length;
   await page.getByRole("button", { name: "项目主页", exact: true }).click();
+  for (
+    let deadline = Date.now() + 10000;
+    host.opened.length === openedBefore && Date.now() < deadline;
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
   await page.waitForFunction(
     () => !document.querySelector("#settings-updates button.primary-button:disabled"),
   );
@@ -142,6 +160,7 @@ try {
     JSON.stringify({ passed: checks.length, checks, errors }, null, 2),
   );
 } finally {
+  closing = true;
   await browser?.close();
   await new Promise((resolve) => server.close(resolve));
 }
