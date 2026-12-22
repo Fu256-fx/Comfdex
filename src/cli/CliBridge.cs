@@ -247,9 +247,9 @@ internal static class CliBridge
         Timeout = Math.Min(600000, Math.Max(1000, request.timeout));
         if (String.IsNullOrEmpty(request.engine))
             return new { engines = Engines.Select(id => new { engine = id, path = Locate(config, id) }).ToArray() };
+        FixedProxy.RequireReachable(request.proxy);
         string file = Locate(config, request.engine);
         if (file == "") return new { code = "CLI_MISSING", error = "未找到 " + request.engine + "。" };
-        FixedProxy.RequireReachable(request.proxy);
         if (!file.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
             (config.nativeOnly || System.Text.RegularExpressions.Regex.IsMatch(File.ReadAllText(file), @"(?i)(?:all|https?|grpc|no)_proxy|node_use_env_proxy|openai_base_url|anthropic_base_url|agy_llm_gateway")))
             throw new ProxyException("PROXY_OVERRIDE", "独立代理已锁定，请选择 CLI 的 exe 文件。");

@@ -418,7 +418,7 @@ test("Windows shared helper accepts independent concurrent jobs, rejects login a
       return JSON.parse(await waitFile(path.join(dir,"response.json")));
     };
     const results=await Promise.all([submit({action:"login",engine:"agy",proxy:"http://127.0.0.1:1"}),
-      submit({config:{enabled:false}}),submit({config,engine:"codex",args:[],prompt:"",timeout:5000})]);
+      submit({config:{enabled:false}}),submit({config:{...config,commands:{codex:exe}},engine:"codex",args:[],prompt:"",timeout:5000})]);
     assert.deepEqual(results.map(x=>x.code),["PROXY_BROWSER","CLI_DISABLED","PROXY_REQUIRED"]);
     assert.equal(child.exitCode,null);
   } finally {
@@ -533,7 +533,8 @@ test("Windows native Work routes all three CLIs through scoped stdio MCP with re
     await writeFile(path.join(root,"client.cjs"),String.raw`
 const fs=require("node:fs"),path=require("node:path"),cp=require("node:child_process"),assert=require("node:assert/strict");
 const argv=process.argv.slice(2), readline=require("node:readline");
-const command=path.resolve("..","ComfdexCliBridge.exe");
+const command=fs.realpathSync.native(path.resolve("..","ComfdexCliBridge.exe"));
+const real=p=>fs.realpathSync.native(p);
 const send=(stream,msg)=>stream.write(JSON.stringify({jsonrpc:"2.0",...msg})+"\n");
 async function tool(){
  const mcp=cp.spawn(command,["--mcp"],{windowsHide:true});
@@ -562,7 +563,7 @@ if(argv[0]==="acp"){
  input.on("line",async line=>{
   const {id,method,params,result}=JSON.parse(line);
   if(method==="initialize")ok(id,{protocolVersion:1,agentCapabilities:{promptCapabilities:{image:true}}});
-  if(method==="session/new"){assert.equal(params.mcpServers[0].command,command);ok(id,{sessionId});}
+  if(method==="session/new"){assert.equal(real(params.mcpServers[0].command),command);ok(id,{sessionId});}
   if(method==="session/set_model"){assert.equal(params.modelId,"gemini-4-neon-medium");ok(id,{});}
   if(method==="session/prompt"){
     assert.equal(params.prompt[1].type,"image");
@@ -584,7 +585,7 @@ if(argv[0]==="acp"){
  } else {
    const cfg=JSON.parse(fs.readFileSync(argv[argv.indexOf("--mcp-config")+1],"utf8"));
    assert.deepEqual(Object.keys(cfg.mcpServers),["comfdex"]);
-   assert.equal(cfg.mcpServers.comfdex.command,command);
+   assert.equal(real(cfg.mcpServers.comfdex.command),command);
    assert.ok(argv.includes("--strict-mcp-config")&&argv.includes("mcp__comfdex"));
  }
  fs.readFileSync(0,"utf8");
