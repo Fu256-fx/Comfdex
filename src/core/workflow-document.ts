@@ -1,18 +1,103 @@
+import { imagePreviewGraph } from "./image-preview";
 import { AppError } from "./errors";
 import { comboOptions, parseWorkflow, parseWorkflowJson } from "./workflows";
 import { hasComfdexDeclaration } from "./sdppp-runtime";
+import { isNativeNodeId, isStudioPath, isWindowSize } from "./native-window-target";
 import type {
   ApiWorkflow,
+  CanvasWorkflowDocument,
+  InvocationMode,
   NodeCatalog,
   NodeDefinition,
+  PsBlendMode,
   WorkflowDescriptor,
   WorkflowDocument,
+  WorkflowInvocationSpec,
+  WorkflowOutputLayerSpec,
   WorkflowProfile,
+  WorkflowPreviewSpec,
   WorkflowControl,
   CapturedInput,
 } from "../types";
 const IMAGE_LOADERS = new Set(["LoadImage", "ComfdexLoadImage16"]);
 const IMAGE_SAVERS = new Set(["SaveImage", "ComfdexSaveImage16", "PreviewImage"]);
+export const PS_BLEND_MODES = new Set<PsBlendMode>([
+  "normal",
+  "screen",
+  "multiply",
+  "linearDodge",
+  "overlay",
+  "softLight",
+]);
+
+function parseOutputLayers(
+  raw: unknown,
+  workflow?: ApiWorkflow,
+): WorkflowOutputLayerSpec[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw) || !raw.length || raw.length > 32)
+    throw new AppError("WORKFLOW_PROFILE", "工作流的多图层输出声明格式不正确。");
+  const layers: WorkflowOutputLayerSpec[] = [];
+  for (const [index, entry] of raw.entries()) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry))
+      throw new AppError("WORKFLOW_PROFILE", `outputs[${index}] 格式不正确。`);
+    const item = entry as Record<string, unknown>;
+    const nodeId = typeof item.nodeId === "string" ? item.nodeId.trim() : "";
+    if (!nodeId || (workflow && !IMAGE_SAVERS.has(workflow[nodeId]?.class_type)))
+      throw new AppError(
+        "WORKFLOW_PROFILE",
+        `outputs[${index}] 需要指向有效的 SaveImage / PreviewImage 输出节点。`,
+      );
+    const name =
+      item.name === undefined
+        ? undefined
+        : typeof item.name === "string" && item.name.trim() && item.name.trim().length <= 120
+          ? item.name.trim()
+          : (() => {
+              throw new AppError("WORKFLOW_PROFILE", `outputs[${index}] 的图层名称格式不正确。`);
+            })();
+    const blendMode =
+      item.blendMode === undefined
+        ? undefined
+        : typeof item.blendMode === "string" && PS_BLEND_MODES.has(item.blendMode as PsBlendMode)
+          ? (item.blendMode as PsBlendMode)
+          : (() => {
+              throw new AppError("WORKFLOW_PROFILE", `outputs[${index}] 的混合模式不受支持。`);
+            })();
+    const opacity =
+      item.opacity === undefined
+        ? undefined
+        : typeof item.opacity === "number" && Number.isFinite(item.opacity) && item.opacity >= 0 && item.opacity <= 100
+          ? item.opacity
+          : (() => {
+              throw new AppError("WORKFLOW_PROFILE", `outputs[${index}] 的不透明度需在 0–100 之间。`);
+            })();
+    const extractMode =
+      item.extractMode === undefined
+        ? undefined
+        : item.extractMode === "screen-diff"
+          ? ("screen-diff" as const)
+          : (() => {
+              throw new AppError("WORKFLOW_PROFILE", `outputs[${index}] 的提取模式不受支持。`);
+            })();
+    layers.push({
+      nodeId,
+      ...(name !== undefined && { name }),
+      ...(blendMode !== undefined && { blendMode }),
+      ...(opacity !== undefined && { opacity }),
+      ...(extractMode !== undefined && { extractMode }),
+    });
+  }
+  return layers;
+}
+
+function parseOutputGroup(raw: unknown): string | boolean | undefined {
+  if (raw === undefined || raw === null || raw === false) return undefined;
+  if (raw === true) return true;
+  if (typeof raw === "string" && raw.trim() && raw.trim().length <= 120)
+    return raw.trim();
+  throw new AppError("WORKFLOW_PROFILE", "工作流的图层组声明 outputGroup 格式不正确。");
+}
 export function updateWorkflowInput(
   workflow: ApiWorkflow,
   nodeId: string,
@@ -245,7 +330,7 @@ function canvasNodeTitle(node: CanvasNode): string {
     : (node.title ?? node.type);
 }
 
-function fieldSchema(
+export function fieldSchema(
   definition: NodeDefinition | undefined,
   field: string,
   values: Record<string, unknown>,
@@ -267,13 +352,95 @@ function fieldSchema(
   return nested?.required?.[child] ?? nested?.optional?.[child];
 }
 
+export const invocationModes: readonly InvocationMode[] = ["nodes", "studio", "native-window", "sdppp"];
+
+export function parseInvocationSpec(value: unknown): WorkflowInvocationSpec | undefined {
+  if (value === undefined) return;
+  const spec = value as WorkflowInvocationSpec;
+  if (!spec || typeof spec !== "object" || Array.isArray(spec) ||
+      Object.keys(spec).some((key) => !["mode", "studioPath", "entryNode", "inputNode", "outputNode", "windowSize"].includes(key)) ||
+      (spec.mode !== undefined && !invocationModes.includes(spec.mode)) ||
+      (spec.studioPath !== undefined && !isStudioPath(spec.studioPath)) ||
+      [spec.entryNode, spec.inputNode, spec.outputNode].some((id) => id !== undefined && !isNativeNodeId(id)) ||
+      (spec.windowSize !== undefined && !isWindowSize(spec.windowSize)))
+    throw new AppError("WORKFLOW_INVOCATION", "原始调用的模式、节点、窗口尺寸或本机 Studio 路径无效。");
+  return { ...spec };
+}
+
+/** An imported workflow can choose a built-in view or a same-origin studio. */
+export function parsePreviewSpec(spec:unknown,workflow:ApiWorkflow = {},profiles?:WorkflowProfile[]):WorkflowPreviewSpec|undefined{
+  if(spec===undefined)return;
+  if (spec !== true && (!spec || typeof spec !== "object" || Array.isArray(spec)))
+    throw new AppError("WORKFLOW_PREVIEW","预览模块请填写 true 或配置对象。");
+  // A third-party page may declare only its local path. Validate it through
+  // the same allowlist as explicit native windows, never an external URL.
+  const page = typeof spec === "object" && spec !== null && "studioPath" in spec;
+  const p={ version:1, module:page ? "native" : "image", ...(spec === true ? {} : spec) } as WorkflowPreviewSpec;
+  if(String(p.module)==="live")p.module="image";
+  const fail=(message:string):never=>{throw new AppError("WORKFLOW_PREVIEW","预览模块"+message);};
+  if(!p||typeof p!=="object"||p.version!==1||!["atmosphere","glow","relight","image","native"].includes(p.module))
+    fail("只支持 version 1 的 atmosphere、glow、relight、image/live 或 native。");
+  if(p.title!==undefined&&(typeof p.title!=="string"||p.title.length>60))fail("标题无效。");
+  if (p.module === "native") {
+    if (Object.keys(p).some((key) => !["version", "module", "title", "studioPath", "entryNode", "inputNode", "outputNode", "windowSize"].includes(key)))
+      fail("含有未支持的字段。");
+    const { module, version, title, ...invocation } = p;
+    try { parseInvocationSpec(invocation); }
+    catch { fail("的节点、窗口尺寸或本机 Studio 路径无效。"); }
+    return { ...p };
+  }
+  if(Object.keys(p).some(k=>!["version","module","inputNode","outputNode","effectNode","title","profileId","live"].includes(k)))fail("含有未支持的字段。");
+  if(p.live!==undefined&&typeof p.live!=="boolean")fail("的 live 需要布尔值。");
+  if(p.profileId!==undefined&&(typeof p.profileId!=="string"||!profiles?.some(x=>x.id===p.profileId)))fail("引用了不存在的分支。");
+  const node=(key:string|undefined,types:string[])=>typeof key==="string"&&Object.prototype.hasOwnProperty.call(workflow,key)&&types.includes(workflow[key].class_type);
+  const loaders = ["ComfdexLoadImage16","LoadImage"];
+  const savers = ["ComfdexSaveImage16","SaveImage","PreviewImage"];
+  const candidates = (id:string|undefined, types:string[], label:string) => {
+    if (id !== undefined) {
+      if (!node(id,types)) fail(`的${label}节点「${String(id)}」不存在或类型不符，请指定 ${types.join(" / ")}。`);
+      return [id];
+    }
+    return types.flatMap(type=>Object.keys(workflow).filter(key=>workflow[key].class_type===type));
+  };
+  const inputs=candidates(p.inputNode,loaders,"输入");
+  const outputs=candidates(p.outputNode,savers,"输出");
+  if (!inputs.length || !outputs.length) fail("需要 LoadImage 输入和 SaveImage 或 PreviewImage 输出。");
+  if(p.module==="atmosphere" && p.effectNode && !node(p.effectNode,["LMNaturalAtmosphere"]))fail("缺少自然光雾节点。");
+  if(p.module==="glow"&&!node(p.effectNode,["ComfdexCinematicGlow","CinematicLensGlow"]))fail("缺少影视辉光节点。");
+  if(p.module==="relight"&&!node(p.effectNode,["ComfdexRelight","RelightingNode"]))fail("缺少二次打光节点。");
+  if(p.module==="image"&&p.effectNode!==undefined)fail("通用预览无需 effectNode。");
+  const branch = selectWorkflowProfile(workflow, profiles?.find(x => x.id === p.profileId) ?? profiles?.[0]);
+  let reachable:ApiWorkflow | undefined;
+  pairs: for(const outputNode of outputs) for(const inputNode of inputs) {
+    try {
+      const selected=imagePreviewGraph(branch,inputNode,outputNode,false);
+      if (p.effectNode && !selected[p.effectNode]) continue;
+      if(p.module==="atmosphere"&&!p.effectNode){
+        const effect=Object.keys(selected).find(id=>selected[id].class_type==="LMNaturalAtmosphere");
+        if(!effect)continue;
+        p.effectNode=effect;
+      }
+      reachable=selected;
+      Object.assign(p,{inputNode,outputNode});
+      break pairs;
+    } catch { /* Another branch may be connected. */ }
+  }
+  if (!reachable) return fail("的主图或效果节点未连接到指定分支输出，请核对 inputNode 和 outputNode。");
+  if (p.module === "glow" && p.effectNode) {
+    const ctx = reachable[p.effectNode].inputs.glow_context;
+    if (!Array.isArray(ctx) || reachable[String(ctx[0])]?.class_type !== "ComfdexGlowPrepare")
+      fail("的辉光节点需要连接 ComfdexGlowPrepare。");
+  }
+  return {...p};
+}
+
 export function readWorkflowDescriptor(
   value: any,
   workflow: ApiWorkflow,
   sdppp: boolean,
 ): WorkflowDescriptor {
   const explicit = value?.declaration === "comfdex";
-  if (explicit && value.schemaVersion !== 1)
+  if (explicit && value.schemaVersion !== 1 && !(value.preview && value.schemaVersion === undefined))
     throw new AppError(
       "WORKFLOW_PROFILE",
       `Comfdex 声明的 schemaVersion 为 ${String(value.schemaVersion)}，当前支持版本 1。`,
@@ -312,6 +479,12 @@ export function readWorkflowDescriptor(
       if (
         !control ||
         typeof control.label !== "string" ||
+        [control.unit,control.group].some(v=>v!==undefined && typeof v!=="string") ||
+        [control.min,control.max,control.step].some(v=>v!==undefined && !Number.isFinite(v)) ||
+        (control.step!==undefined && control.step<=0) ||
+        (control.min!==undefined && control.max!==undefined && control.min>control.max) ||
+        (control.default!==undefined && typeof control.default!==typeof workflow[control.nodeId]?.inputs?.[control.field]) ||
+        (control.controlType!==undefined && !["range","slider","seed","color","toggle","select","text"].includes(control.controlType)) ||
         (control.hint !== undefined && typeof control.hint !== "string") ||
         (control.options &&
           (!Array.isArray(control.options) ||
@@ -366,10 +539,24 @@ export function readWorkflowDescriptor(
   const declaration = explicit
     ? {
         declaration: "comfdex" as const,
+
         ...(photoshopSelection && { photoshopSelection }),
       }
     : {};
-  if (!value?.profiles) return { ...declaration, sdppp, controls };
+  const invocation = parseInvocationSpec(value?.invocation);
+  const outputs = parseOutputLayers(value?.outputs, workflow);
+  const outputGroup = parseOutputGroup(value?.outputGroup);
+  const metadata = {
+    ...(invocation && { invocation }),
+    ...(outputs && { outputs }),
+    ...(outputGroup !== undefined && { outputGroup }),
+  };
+  const previewFields = (preview?: WorkflowPreviewSpec) => !preview ? {} :
+    preview.module === "native" ? { nativePreview: preview } : { preview };
+  if (!value?.profiles) {
+    const preview = parsePreviewSpec(value?.preview, workflow);
+    return { ...declaration, ...metadata, ...previewFields(preview), sdppp, controls };
+  }
   if (value.schemaVersion !== 1 || !Array.isArray(value.profiles))
     throw new AppError("WORKFLOW_PROFILE", "工作流的模型分支声明格式不正确。");
   const ids = new Set<string>();
@@ -413,6 +600,12 @@ export function readWorkflowDescriptor(
     for (const control of profile.controls) {
       if (
         typeof control.label !== "string" ||
+        [control.unit,control.group].some(v=>v!==undefined && typeof v!=="string") ||
+        [control.min,control.max,control.step].some(v=>v!==undefined && !Number.isFinite(v)) ||
+        (control.step!==undefined && control.step<=0) ||
+        (control.min!==undefined && control.max!==undefined && control.min>control.max) ||
+        (control.default!==undefined && typeof control.default!==typeof workflow[control.nodeId]?.inputs?.[control.field]) ||
+        (control.controlType!==undefined && !["range","slider","seed","color","toggle","select","text"].includes(control.controlType)) ||
         !["string", "number", "boolean"].includes(
           typeof workflow[control.nodeId].inputs[control.field],
         ) ||
@@ -435,11 +628,14 @@ export function readWorkflowDescriptor(
         );
     }
   }
+  const preview = parsePreviewSpec(value.preview, workflow, value.profiles);
   const declared = new Set(
     controls.map((control) => `${control.nodeId}:${control.field}`),
   );
   return {
     ...declaration,
+    ...metadata,
+    ...previewFields(preview),
     profiles: value.profiles.map((profile: WorkflowProfile) => ({
       ...profile,
       controls: profile.controls.filter((control) =>
@@ -464,15 +660,21 @@ export function parseWorkflowDocument(
   text: string,
   catalog?: NodeCatalog,
 ): WorkflowDocument {
-  const value: any = parseWorkflowJson(text);
+  return readWorkflowDocument(parseWorkflowJson(text), catalog);
+}
+
+function readWorkflowDocument(value: any, catalog?: NodeCatalog): WorkflowDocument {
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new AppError("WORKFLOW_FORMAT", "请选择 ComfyUI 工作流 JSON。");
+  const metadata = value.extra?.comfdex;
   if (!Array.isArray(value.nodes)) {
-    const workflow = parseWorkflow(text);
+    const graph = { ...value };
+    if (metadata && !value.extra.class_type) delete graph.extra;
+    const workflow = parseWorkflow(JSON.stringify(graph));
     return {
       workflow,
       descriptor: readWorkflowDescriptor(
-        undefined,
+        metadata,
         workflow,
         Object.values(workflow).some((node) =>
           /sdppp|sd-ppp/i.test(node.class_type),
@@ -480,14 +682,35 @@ export function parseWorkflowDocument(
       ),
     };
   }
-  if (!value.nodes.length || !Array.isArray(value.links))
+  if (!isCanvasDocument(value))
     throw new AppError("WORKFLOW_UI_FORMAT", "节点画布格式为空或缺少连线。");
-  if (!catalog)
-    throw new AppError(
-      "WORKFLOW_CATALOG",
-      "请先连接 ComfyUI，读取节点列表后再导入节点画布格式。",
-    );
-  const graph = activeCanvasGraph(value, catalog);
+  // Static Canvas widgets include names and primitive types in recent exports.
+  // Legacy positional-only custom nodes still require object_info.
+  if (!catalog) {
+    const fallback:NodeCatalog=Object.create(null);
+    for(const node of value.nodes as CanvasNode[]){
+      const required:Record<string,unknown[]>=Object.create(null);
+      for (const input of node.inputs??[]) if(input.widget){
+        if(!input.type)throw new AppError("WORKFLOW_CATALOG",`节点 ${node.type} 缺少控件类型，请先连接 ComfyUI 读取节点列表。`);
+        required[input.name]=[input.type];
+      }
+      if(!Object.keys(required).length){
+        const fields: Record<string,string[]>={
+          LoadImage:["image"],ComfdexLoadImage16:["image","file_path"],
+          SaveImage:["filename_prefix"],ComfdexSaveImage16:["filename_prefix","output_format","direct_output_path","preview_max_edge"],
+        };
+        const names=Object.prototype.hasOwnProperty.call(fields,node.type)?fields[node.type]:[];
+        for (const field of names)required[field]=[field==="preview_max_edge"?"INT":"STRING"];
+      }
+      fallback[node.type]={input:{required},output_node:IMAGE_SAVERS.has(node.type)};
+    }
+    catalog=fallback;
+  }
+  if (value.definitions?.subgraphs?.length)
+    throw new AppError("WORKFLOW_WIDGETS", "画布包含需要 ComfyUI 前端展开的子图。");
+  const links = (value.links ?? []).map((link: any) => Array.isArray(link) ? link :
+    [link.id, link.origin_id, link.origin_slot, link.target_id, link.target_slot, link.type]);
+  const graph = activeCanvasGraph({ ...value, links }, catalog);
   const workflow: ApiWorkflow = {};
   for (const node of graph.nodes) {
     if (!catalog[node.type])
@@ -528,8 +751,13 @@ export function parseWorkflowDocument(
         `节点 ${node.type} 缺少控件映射，请导出 API 格式后导入。`,
       );
     for (const widget of widgets) {
-      const schema = fieldSchema(catalog[node.type], widget.name, inputs);
+      const canvasType="type" in widget ? String(widget.type) : "";
+      const schema = fieldSchema(catalog[node.type], widget.name, inputs) ??
+        (["STRING","INT","FLOAT","BOOLEAN","COMBO","GHCOLOR"].includes(canvasType)?[canvasType]:undefined);
       if ((schema?.[1] as { forceInput?: boolean })?.forceInput) continue;
+      if (!schema && "widget" in widget && widget.widget &&
+          !["Power Lora Loader (rgthree)", "easy showAnything", "Image Comparer (rgthree)"].includes(node.type))
+        throw new AppError("WORKFLOW_WIDGETS", `节点 ${node.type} 包含前端自定义控件。`);
       if (
         schema &&
         !Array.isArray(schema[0]) &&
@@ -553,7 +781,8 @@ export function parseWorkflowDocument(
         inputs[widget.name] = values[cursor++];
         if (
           (schema?.[1] as { control_after_generate?: boolean })
-            ?.control_after_generate
+            ?.control_after_generate ||
+          (/^(noise_)?seed$/.test(widget.name) && ["randomize","fixed","increment","decrement"].includes(String(values[cursor])))
         )
           cursor++;
       } else if (values && widget.name in values)
@@ -577,6 +806,7 @@ export function parseWorkflowDocument(
       inputs,
       _meta: {
         title: canvasNodeTitle(node),
+        ...(mappedWidgets.length && { comfdex_widgets:Object.fromEntries(mappedWidgets.filter(input=>input.type).map(input=>[input.name,String(input.type)])) }),
         ...(typeof node.properties?.["#sdppp_label"] === "string"
           ? { comfdex_hint: node.properties["#sdppp_label"] as string }
           : {}),
@@ -602,21 +832,53 @@ export function parseWorkflowDocument(
         value: condition.value,
       };
   }
-  const sdppp = value.nodes.some(
-    (node: CanvasNode) =>
-      /sdppp|sd-ppp/i.test(node.type) ||
-      Object.keys(node.properties ?? {}).some((key) => /sdppp/i.test(key)),
-  );
+  const sdppp = canvasHasSdppp(value.nodes);
   return {
     workflow: parsed,
     descriptor: readWorkflowDescriptor(
       hasComfdexDeclaration(value)
-        ? { ...value.extra.comfdex, declaration: "comfdex" }
-        : { controls },
+        ? { ...metadata, declaration: "comfdex" }
+        : { ...metadata, controls },
       parsed,
       !hasComfdexDeclaration(value) && sdppp,
     ),
   };
+}
+
+function isCanvasDocument(value: any): boolean {
+  return Array.isArray(value?.nodes) && value.nodes.length > 0 && value.nodes.length <= 2000 &&
+    value.nodes.every((node: CanvasNode) => isNativeNodeId(String(node?.id ?? "")) &&
+      typeof node?.type === "string" && !!node.type.trim()) &&
+    (Array.isArray(value.links) || (Number(value.version) >= 1 && value.links == null));
+}
+
+function canvasHasSdppp(nodes: CanvasNode[]): boolean {
+  return nodes.some(
+    (node: CanvasNode) =>
+      /sdppp|sd-ppp/i.test(node.type) ||
+      Object.keys(node.properties ?? {}).some((key) => /sdppp/i.test(key)),
+  );
+}
+
+/** Preserve a valid Canvas document when static graph conversion is unavailable. */
+export function parseWorkflowDocumentForInvocation(text: string, catalog?: NodeCatalog): WorkflowDocument | CanvasWorkflowDocument {
+  const value = parseWorkflowJson(text) as any;
+  try {
+    return readWorkflowDocument(value, catalog);
+  } catch (error) {
+    if (!isCanvasDocument(value) || !(error instanceof AppError) ||
+        !["WORKFLOW_CATALOG", "WORKFLOW_NODE", "WORKFLOW_WIDGETS", "WORKFLOW_LINK", "WORKFLOW_CYCLE", "WORKFLOW_COUNT"].includes(error.code)) throw error;
+    const metadata = value.extra?.comfdex;
+    const preview = metadata?.preview?.module === "native" ? parsePreviewSpec(metadata.preview) : undefined;
+    const invocation = parseInvocationSpec(metadata?.invocation);
+    return {
+      format: "canvas",
+      canvas: value,
+      parseFallbackReason: error.message,
+      descriptor: { nativePreview: preview?.module === "native" ? preview : undefined,
+        invocation, sdppp: !hasComfdexDeclaration(value) && canvasHasSdppp(value.nodes) },
+    };
+  }
 }
 
 export function prepareBasicWorkflow(

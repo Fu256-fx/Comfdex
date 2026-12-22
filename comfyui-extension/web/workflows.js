@@ -4028,7 +4028,7 @@ function decodePng(bytes, expectedSize) {
       height = view.getUint32(offset + 12);
       depth = data[8];
       color = data[9];
-      if (!width || !height || width * height > 4e7 && (width !== expectedSize?.width || height !== expectedSize.height || width * height > 1e8) || data[10] || data[11] || data[12])
+      if (!width || !height || width * height > 4e7 && (width !== expectedSize?.width || height !== expectedSize.height || width * height > 16e7) || data[10] || data[11] || data[12])
         throw invalid();
     }
     if (type === "PLTE") palette = data;

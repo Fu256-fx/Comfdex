@@ -152,6 +152,7 @@ function capture(config) {
     var area = config.area || intersection(selected, source);
     if (area.width * area.height > 100000000)
         fail("PS_BOUNDS", "取图范围超过 1 亿像素，请缩小选区。");
+    var targetPath = options.kind === "layer" && config.layerId ? layerPath(original, config.layerId) : null;
     var copy;
     try {
         copy = original.duplicate("Comfdex Pixel Transfer " + new Date().getTime(), options.kind !== "layer");
@@ -165,7 +166,11 @@ function capture(config) {
             copy.activeChannels = copy.componentChannels;
         }
         app.activeDocument = copy;
-        if (options.kind === "layer") keepOnly(copy.activeLayer);
+        if (options.kind === "layer") {
+            var target = targetPath ? atPath(copy, targetPath) : copy.activeLayer;
+            keepOnly(target);
+            if (targetPath && target.typename === "ArtLayer" && target.grouped) target.grouped = false;
+        }
         normalize(copy, config.keep16);
         crop(copy, area);
         png(copy, config.image);
@@ -231,16 +236,17 @@ function adjustment(doc, resultGroup, plan, pixelId) {
     target.putClass(C("AdjL"));
     command.putReference(C("null"), target);
     var layer = new ActionDescriptor();
-    layer.putString(C("Nm  "), "耀AI · 自然校色 · " + plan.name + " [T" + pixelId + "]");
+    layer.putString(C("Nm  "), "吻君 · 自然校色 · " + plan.name + " [T" + pixelId + "]");
     var type = new ActionDescriptor();
     if (plan.kind === "curves") {
         layer.putObject(C("Type"), C("Crvs"), curveData(plan.adjustments));
     } else if (plan.kind === "balance") {
         var names = ["shadowLevels", "midtoneLevels", "highlightLevels"];
+        var zones = [plan.shadows || [0,0,0], plan.levels, plan.highlights || [0,0,0]];
         for (var index = 0; index < names.length; index++) {
             var levels = new ActionList();
             for (var channel = 0; channel < 3; channel++)
-                levels.putInteger(index === 1 ? plan.levels[channel] : 0);
+                levels.putInteger(zones[index][channel]);
             type.putList(S(names[index]), levels);
         }
         type.putBoolean(S("preserveLuminosity"), true);
@@ -273,6 +279,23 @@ function adjustment(doc, resultGroup, plan, pixelId) {
 
 var writeTask;
 
+function applyLayerBlend(layer, blendMode, opacity) {
+    if (blendMode && blendMode !== "normal") {
+        var modes = {
+            screen: BlendMode.SCREEN,
+            multiply: BlendMode.MULTIPLY,
+            linearDodge: BlendMode.LINEARDODGE,
+            overlay: BlendMode.OVERLAY,
+            softLight: BlendMode.SOFTLIGHT
+        };
+        if (!modes[blendMode]) fail("PS_BLEND", "不支持该混合模式。");
+        layer.blendMode = modes[blendMode];
+    }
+    if (typeof opacity === "number" && opacity >= 0 && opacity <= 100 && opacity < 100) {
+        layer.opacity = opacity;
+    }
+}
+
 function doWrite() {
     var task = writeTask;
     var selection;
@@ -294,6 +317,7 @@ function doWrite() {
         var current = bounds(art.bounds);
         art.translate(task.config.bounds.x + oldBounds.x - current.x,
             task.config.bounds.y + oldBounds.y - current.y);
+        applyLayerBlend(art, task.config.blendMode, task.config.opacity);
         var resultGroup;
         if (task.config.adjustments.length) {
             resultGroup = task.document.layerSets.add();
@@ -327,6 +351,109 @@ function doWrite() {
 function writeInHistory() {
     try { doWrite(); }
     catch (error) { writeTask.failure = error; }
+}
+
+function doWriteLayers() {
+    var task = writeTask;
+    var selection;
+    if (selectionBounds(task.document)) {
+        selection = task.document.channels.add();
+        task.document.selection.store(selection);
+        task.document.activeChannels = task.document.componentChannels;
+        task.document.selection.deselect();
+    }
+    try {
+        var group;
+        if (task.config.groupName) {
+            app.activeDocument = task.document;
+            group = task.document.layerSets.add();
+            group.name = task.config.groupName;
+            group.blendMode = BlendMode.PASSTHROUGH;
+            if (group.id !== task.document.layers[0].id)
+                group.move(task.document.layers[0], ElementPlacement.PLACEBEFORE);
+            task.document.activeLayer = group;
+            task.groupId = activeId("layer");
+        }
+        task.layerIds = [];
+        for (var i = 0; i < task.inputs.length; i++) {
+            var spec = task.config.layers[i];
+            var inputDoc = task.inputs[i];
+            app.activeDocument = inputDoc;
+            var oldBounds = bounds(inputDoc.activeLayer.bounds);
+            var art = inputDoc.activeLayer.duplicate(task.document, ElementPlacement.PLACEATBEGINNING);
+            app.activeDocument = task.document;
+            art.name = spec.name;
+            var current = bounds(art.bounds);
+            art.translate(task.config.bounds.x + oldBounds.x - current.x,
+                task.config.bounds.y + oldBounds.y - current.y);
+            applyLayerBlend(art, spec.blendMode, spec.opacity);
+            if (group) {
+                if (group.layers.length === 0) art.move(group, ElementPlacement.INSIDE);
+                else art.move(group.layers[0], ElementPlacement.PLACEBEFORE);
+            } else {
+                var top = task.document.layers[0];
+                if (art.id !== top.id) art.move(top, ElementPlacement.PLACEBEFORE);
+            }
+            task.document.activeLayer = art;
+            task.layerIds.push(activeId("layer"));
+        }
+        if (group) task.document.activeLayer = group;
+    } finally {
+        if (selection) {
+            app.activeDocument = task.document;
+            task.document.selection.load(selection);
+            selection.remove();
+        }
+    }
+}
+
+function writeLayersInHistory() {
+    try { doWriteLayers(); }
+    catch (error) { writeTask.failure = error; }
+}
+
+function writeLayers(config) {
+    var previous = app.documents.length ? app.activeDocument : null;
+    var inputs = [];
+    var destination, before;
+    try {
+        destination = findDocument(config.document);
+        var depth = String(destination.bitsPerChannel);
+        for (var i = 0; i < config.layers.length; i++) {
+            var input = app.open(new File(config.layers[i].image));
+            inputs.push(input);
+            if (String(input.bitsPerChannel) !== depth) {
+                if (depth === "BitsPerChannelType.SIXTEEN") input.bitsPerChannel = BitsPerChannelType.SIXTEEN;
+                else if (depth === "BitsPerChannelType.EIGHT") input.bitsPerChannel = BitsPerChannelType.EIGHT;
+                else fail("PS_DEPTH", "桌面版 Photoshop 联动目前支持 8 位和 16 位文档。");
+            }
+        }
+        app.activeDocument = destination;
+        before = destination.activeHistoryState;
+        var historyName = config.groupName || config.layers[config.layers.length - 1].name;
+        writeTask = { config: config, inputs: inputs, document: destination };
+        destination.suspendHistory(historyName, "writeLayersInHistory()");
+        if (writeTask.failure) throw writeTask.failure;
+        if (!writeTask.layerIds || writeTask.layerIds.length !== config.layers.length)
+            fail("PS_WRITE", "Photoshop 未完成图层回贴，结果已保留。");
+        return { groupId: writeTask.groupId, layerIds: writeTask.layerIds };
+    } catch (error) {
+        if (before) {
+            try { app.activeDocument = destination; destination.activeHistoryState = before; }
+            catch (rollback) {
+                fail("PS_ROLLBACK", "回贴及撤销未完成，请检查 Photoshop 图层。");
+            }
+        }
+        if (error.code) throw error;
+        fail("PS_WRITE", "Photoshop 图层回贴失败，结果已保留。" + String(error.message || error));
+    } finally {
+        writeTask = null;
+        for (var j = 0; j < inputs.length; j++) {
+            try { inputs[j].close(SaveOptions.DONOTSAVECHANGES); } catch (_) {}
+        }
+        if (destination) app.activeDocument = destination;
+        else if (previous) app.activeDocument = previous;
+    }
 }
 
 function write(config) {
@@ -369,6 +496,8 @@ function write(config) {
 // selection inside suspendHistory (it would invalidate the state being selected).
 function agentSnapshot(config) {
     var a = config.args, ref = new ActionReference(), d = new ActionDescriptor();
+    if (a.activeOnly && (!app.documents.length || activeId("document") !== a.documentId))
+        fail("PS_DOCUMENT_CHANGED", "检查点与活动文档不一致。");
     if (config.action === "snapshot_create") {
         if (!app.documents.length && config.documentId !== undefined)
             fail("PS_DOCUMENT_CHANGED", "本轮文档已关闭。");
@@ -457,6 +586,12 @@ function inspectScene(doc) {
         return list;
     }
     scene.layers = walk(doc);
+    var openDocs = [];
+    for (var j = 0; j < app.documents.length; j++) {
+        var d = app.documents[j];
+        openDocs.push({id:d.id, name:d.name, width:px(d.width), height:px(d.height), active:d.id === doc.id});
+    }
+    if (openDocs.length) scene.openDocuments = openDocs;
     return scene;
 }
 
@@ -487,10 +622,14 @@ function atPath(parent, path) {
 
 function getLayer(doc, id, name) { return atPath(doc, layerPath(doc, id, name)); }
 
-function previewImage(doc, file, layerId, hide, selection) {
+function previewImage(doc, file, layerId, hide, selection, region, limit) {
     var path = layerId && layerPath(doc, layerId);
-    var area = selection && selectionBounds(doc);
+    var area = region || (selection && selectionBounds(doc));
     if (selection && !area) fail("PS_SELECTION", "请先框选预览区域。");
+    var canvasWidth = px(doc.width), canvasHeight = px(doc.height);
+    area = area ? intersection(area, {width:canvasWidth,height:canvasHeight}) :
+        {x:0,y:0,width:canvasWidth,height:canvasHeight};
+    var maxSide = limit || 2048;
     var copy;
     try {
         copy = doc.duplicate("Comfdex Preview " + new Date().getTime(), !path);
@@ -502,16 +641,17 @@ function previewImage(doc, file, layerId, hide, selection) {
                 if (layer.typename === "ArtLayer" && layer.grouped) layer.grouped = false;
             }
         }
-        if (area) crop(copy, intersection(area, {width:px(copy.width),height:px(copy.height)}));
+        crop(copy, area);
         if (selectionBounds(copy)) copy.selection.deselect();
         normalize(copy, false);
-        var scale = Math.min(1, 1024 / Math.max(px(copy.width), px(copy.height)));
+        var scale = Math.min(1, maxSide / Math.max(px(copy.width), px(copy.height)));
         if (scale < 1) copy.resizeImage(
             UnitValue(Math.max(1, Math.round(px(copy.width)*scale)), "px"),
             UnitValue(Math.max(1, Math.round(px(copy.height)*scale)), "px"),
             undefined, ResampleMethod.BICUBIC);
         png(copy, file);
-        return {width:px(copy.width), height:px(copy.height)};
+        return {width:px(copy.width), height:px(copy.height), area:area, maxSide:maxSide,
+            canvasWidth:canvasWidth, canvasHeight:canvasHeight};
     } finally {
         if (copy) copy.close(SaveOptions.DONOTSAVECHANGES);
         app.activeDocument = doc;
@@ -636,14 +776,14 @@ function addAdjustment(doc, a) {
 }
 
 function matchLayers(doc, config) {
-    var ids = [], target = config.targetLayerId;
+    var ids = [], target = config.targetLayerId, clip = config.clipToLayer !== false;
     for (var i = 0; i < config.adjustments.length; i++) {
         var plan = config.adjustments[i];
         var result = addAdjustment(doc, {
             kind:plan.kind === "balance" ? "colorBalance" : plan.kind === "brightness" ? "brightnessContrast" : "curves",
-            curves:plan.adjustments, midtones:plan.levels, brightness:plan.brightness, contrast:plan.contrast,
+            curves:plan.adjustments, shadows:plan.shadows, midtones:plan.levels, highlights:plan.highlights, brightness:plan.brightness, contrast:plan.contrast,
             name:"Comfdex · 追色 · " + plan.name, targetLayerId:target, opacity:plan.opacity,
-            blendMode:plan.blend === "color" ? "color" : "luminosity", clipToLayer:true
+            blendMode:plan.blend === "color" ? "color" : "luminosity", clipToLayer:clip
         });
         ids.push(result.layerId);
         target = result.layerId;
@@ -736,6 +876,17 @@ function prepareFilterTarget(doc, a, defaultName) {
 function cameraRaw(doc, a) {
     var prepared = prepareFilterTarget(doc, a, "Comfdex · Camera Raw");
     var layer = prepared.layer;
+    var replacedSmartFilter = false;
+    if (prepared.smart && a.replaceSmartFilter && !a.stampVisible) {
+        try {
+            var del = new ActionDescriptor(), ref = new ActionReference();
+            ref.putEnumerated(S("filterFX"), C("Ordn"), C("Al  "));
+            ref.putEnumerated(C("Lyr "), C("Ordn"), C("Trgt"));
+            del.putReference(C("null"), ref);
+            executeAction(C("Dlt "), del, DialogModes.NO);
+            replacedSmartFilter = true;
+        } catch (_) {}
+    }
     var desc = new ActionDescriptor();
     desc.putString(C("CMod"), "Filter");
     desc.putEnumerated(C("Sett"), C("Sett"), C("Cst "));
@@ -784,7 +935,9 @@ function cameraRaw(doc, a) {
     if (!applied.length) fail("PS_ACR", "请至少指定一项 Camera Raw 调整参数。");
     executeAction(S("Adobe Camera Raw Filter"), desc, DialogModes.NO);
     appearance(layer, a);
-    return {layerId:layer.id, name:layer.name, smartFilter:prepared.smart, applied:applied};
+    var res = {layerId:layer.id, name:layer.name, smartFilter:prepared.smart, applied:applied};
+    if (replacedSmartFilter) res.replacedSmartFilter = true;
+    return res;
 }
 
 function applyFilter(doc, a) {
@@ -872,11 +1025,25 @@ function selectionMask(doc, a) {
         doc.selection.expand(UnitValue(Number(a.pixels), "px"));
     } else if (op === "contract") {
         doc.selection.contract(UnitValue(Number(a.pixels), "px"));
-    } else if (op === "rectSelection") {
-        doc.selection.select([
-            [a.x, a.y], [a.x + a.width, a.y],
-            [a.x + a.width, a.y + a.height], [a.x, a.y + a.height]
-        ]);
+    } else if (op === "rectSelection" || op === "ellipseSelection" || op === "polygonSelection") {
+        var modes = {replace:SelectionType.REPLACE, add:SelectionType.EXTEND,
+            subtract:SelectionType.DIMINISH, intersect:SelectionType.INTERSECT};
+        var points = [], i;
+        if (op === "polygonSelection") {
+            for (i = 0; i < a.points.length; i++) points.push([a.points[i].x, a.points[i].y]);
+        } else if (op === "ellipseSelection") {
+            // ExtendScript only accepts polygon vertices, unlike UXP's selectEllipse.
+            var steps = Math.min(2048, 4 * Math.ceil(Math.sqrt(Math.max(a.width, a.height))));
+            steps = Math.max(48, steps);
+            for (i = 0; i < steps; i++) {
+                var angle = 2 * Math.PI * i / steps;
+                points.push([a.x + a.width * (1 + Math.cos(angle)) / 2,
+                    a.y + a.height * (1 + Math.sin(angle)) / 2]);
+            }
+        } else points = [[a.x, a.y], [a.x + a.width, a.y],
+            [a.x + a.width, a.y + a.height], [a.x, a.y + a.height]];
+        doc.selection.select(points, modes[a.combine || "replace"], 0, op !== "rectSelection");
+        return {action:op, layerId:doc.activeLayer.id, selection:selectionBounds(doc)};
     } else if (op === "addMask") {
         var layer = ensureUnlockedLayer(doc, doc.activeLayer);
         var ref = new ActionReference();
@@ -1225,22 +1392,96 @@ function batchPlay(doc, a) {
         if (a.readOnly && cmd._obj !== "get" && cmd._obj !== "batchMultiGet")
             fail("PS_AGENT", "只读命令只能查询属性。");
         var reply = executeJson(cmd);
-        if (!a.readOnly && (!app.documents.length || app.activeDocument.id !== doc.id))
-            fail("PS_DOCUMENT_CHANGED", "批处理期间活动文档已切换。");
+        if (!a.readOnly && (!app.documents.length || app.activeDocument.id !== doc.id)) {
+            try { app.activeDocument = doc; } catch (_) {}
+            fail("PS_AGENT", "ps_batch_play 不能切换活动文档，请先用 ps_document(switchDocument) 切换，或改用支持跨文档的专用工具。");
+        }
         results.push(actionResult(reply, false, 0));
     }
     return {results:results};
 }
 
+function expandFontTerms(query, queries) {
+    var aliases = [
+        ["宋体", ["song", "simsun", "nsimsun", "stsong", "ming", "serif", "思源宋", "华文宋", "方正书宋"]],
+        ["衬线", ["serif", "song", "ming", "georgia", "times", "garamond", "baskerville", "didot", "bodoni", "playfair"]],
+        ["黑体", ["hei", "yahei", "simhei", "pingfang", "dengxian", "sans", "gothic", "思源黑", "微软雅黑", "苹方", "冬青", "方正兰亭"]],
+        ["无衬线", ["sans", "hei", "yahei", "pingfang", "helvetica", "arial", "inter", "roboto", "montserrat", "futura", "avenir", "gothic"]],
+        ["楷体", ["kai", "kaiti", "stkaiti", "fangzhengkai", "楷"]],
+        ["仿宋", ["fangsong", "stfangsong", "仿宋"]],
+        ["圆体", ["yuan", "round", "rounded", "幼圆", "圆"]],
+        ["手写", ["hand", "script", "brush", "cursive", "xing", "cao", "手写", "行楷", "行书", "毛笔"]],
+        ["书法", ["brush", "calligraph", "xing", "cao", "kai", "li", "lishu", "隶书", "行书", "书法"]],
+        ["等宽", ["mono", "consolas", "courier", "menlo", "fira", "jetbrains", "code"]]
+    ];
+    var raw = [], terms = [], seen = {};
+    function pushTerm(t) {
+        if (!t || seen[t]) return;
+        seen[t] = true;
+        terms.push(t);
+    }
+    if (query) {
+        var parts = /[,，;；|、]/.test(query) ? query.split(/[,，;；|、]+/) : [query];
+        for (var p = 0; p < parts.length; p++) {
+            var s = String(parts[p]).replace(/^\s+|\s+$/g, "").toLowerCase();
+            if (s) raw.push(s);
+        }
+    }
+    if (queries && queries.length) {
+        for (var q = 0; q < queries.length; q++) {
+            var item = String(queries[q] || "").replace(/^\s+|\s+$/g, "").toLowerCase();
+            if (item) raw.push(item);
+        }
+    }
+    for (var i = 0; i < raw.length; i++) {
+        var term = raw[i];
+        pushTerm(term);
+        for (var aIdx = 0; aIdx < aliases.length; aIdx++) {
+            var label = aliases[aIdx][0], list = aliases[aIdx][1];
+            if (term === label || term.indexOf(label) >= 0) {
+                for (var k = 0; k < list.length; k++) pushTerm(list[k].toLowerCase());
+            }
+        }
+    }
+    return terms;
+}
+
 function listFonts(a) {
-    var query = (a.query || "").toLowerCase(), fonts = [], matched = 0;
-    var all = app.fonts, total = all.length;
+    var terms = expandFontTerms(a.query || "", a.queries), fonts = [], matched = 0;
+    var all = app.fonts, total = all.length, limit = a.limit || 80;
+    var group = a.groupByFamily === true;
+    var familyMap = {}, familyOrder = [];
     for (var i = 0; i < total; i++) {
-        var f = all[i], name = f.name, family = f.family, post = f.postScriptName;
-        if (query && name.toLowerCase().indexOf(query) < 0 && family.toLowerCase().indexOf(query) < 0 &&
-            post.toLowerCase().indexOf(query) < 0) continue;
+        var f = all[i], name = f.name || "", family = f.family || "", post = f.postScriptName || "";
+        var nl = name.toLowerCase(), fl = family.toLowerCase(), pl = post.toLowerCase();
+        if (terms.length) {
+            var hit = false;
+            for (var t = 0; t < terms.length; t++) {
+                var term = terms[t];
+                if (nl.indexOf(term) >= 0 || fl.indexOf(term) >= 0 || pl.indexOf(term) >= 0) { hit = true; break; }
+            }
+            if (!hit) continue;
+        }
         matched++;
-        if (fonts.length < (a.limit || 80)) fonts.push({name:name, family:family, postScriptName:post, style:f.style});
+        if (group) {
+            var key = family || name || post;
+            if (!familyMap[key]) { familyMap[key] = []; familyOrder.push(key); }
+            var dup = false;
+            for (var s = 0; s < familyMap[key].length; s++) {
+                if (familyMap[key][s].postScriptName === post) { dup = true; break; }
+            }
+            if (!dup) familyMap[key].push({style:f.style || "Regular", postScriptName:post});
+        } else if (fonts.length < limit) {
+            fonts.push({name:name, family:family, postScriptName:post, style:f.style});
+        }
+    }
+    if (group) {
+        var families = [];
+        for (var fi = 0; fi < familyOrder.length && families.length < limit; fi++) {
+            var fam = familyOrder[fi];
+            families.push({family:fam, styles:familyMap[fam]});
+        }
+        return {total:total, matched:matched, familyCount:familyOrder.length, families:families};
     }
     return {total:total, matched:matched, fonts:fonts};
 }
@@ -1426,11 +1667,43 @@ function groupTurn(doc, a) {
     return {grouped:true, layerId:group.id};
 }
 
+function transformTool(doc, config) {
+    if (selectionBounds(doc)) fail("PS_SELECTION", "图层变换前请先取消选区。");
+    var a = config.args, layer = getLayer(doc, a.layerId);
+    doc.activeLayer = layer;
+    layer = a.duplicate === false ? ensureUnlockedLayer(doc, layer) : layer.duplicate();
+    doc.activeLayer = layer;
+    if (a.name) layer.name = a.name;
+    executeJson(config.command);
+    return {layerId:layer.id, bounds:bounds(layer.bounds), duplicated:a.duplicate !== false};
+}
+
+function frequencyTool(doc, a) {
+    var info = snapshot(doc);
+    if (info.selection) fail("PS_SELECTION", "分频前请先取消选区。");
+    if (!info.rgb || info.depth === 32) fail("PS_DEPTH", "分频需要 RGB 8 位或 16 位文档。");
+    var low = stampVisibleLayer(doc, "Work · 低频色调");
+    var high = low.duplicate();
+    high.name = "Work · 高频纹理";
+    doc.activeLayer = low;
+    low.applyGaussianBlur(a.radius);
+    doc.activeLayer = high;
+    var sixteen = info.depth === 16;
+    executeJson({_obj:"applyImageEvent","with":{_obj:"calculation",
+        to:[{_ref:"channel",_enum:"channel",_value:"RGB"},{_ref:"layer",_id:low.id}],
+        calculation:{_enum:"calculationType",_value:sixteen?"add":"subtract"},
+        invert:sixteen,scale:2,offset:sixteen?0:128}});
+    high.blendMode = BlendMode.LINEARLIGHT;
+    return {layerIds:[high.id,low.id],highId:high.id,lowId:low.id,radius:a.radius};
+}
+
 var agentTask;
 function agentInHistory() {
     var config = agentTask.config, doc = agentTask.doc;
     try {
         if (config.action === "group_turn") agentTask.result = groupTurn(doc, config.args);
+        else if (config.action === "transform") agentTask.result = transformTool(doc, config);
+        else if (config.action === "frequency_separation") agentTask.result = frequencyTool(doc, config.args);
         else if (config.action === "add_adjustment_layer") agentTask.result = addAdjustment(doc, config.args);
         else if (config.action === "edit_adjustment_layer") agentTask.result = editAdjustment(doc, config.args);
         else if (config.action === "camera_raw") agentTask.result = cameraRaw(doc, config.args);
@@ -1484,12 +1757,29 @@ function agentOperation(config) {
     if (config.action === "batch_play" && a.readOnly) return batchPlay(doc, a);
     if (config.action === "export_document") return exportDocument(doc, a);
     if (config.action === "capture_preview") {
-        var preview = previewImage(doc, config.image, a.layerId, false, a.selection);
+        var preview = previewImage(doc, config.image, a.layerId, false, a.selection, a.region, a.maxSide);
         preview.documentId = activeId("document");
         return preview;
     }
     if (config.action === "match_samples") {
-        var source = snapshot(doc), id = a.targetLayerId || source.layerIds[0];
+        var source = snapshot(doc);
+        if (a.referenceDocumentId !== undefined && a.referenceDocumentId !== doc.id) {
+            var refDoc = null;
+            for (var rd = 0; rd < app.documents.length; rd++) {
+                if (app.documents[rd].id === a.referenceDocumentId) { refDoc = app.documents[rd]; break; }
+            }
+            if (!refDoc) fail("PS_DOCUMENT", "找不到指定的参考文档，请核对 referenceDocumentId。");
+            var clip = a.targetLayerId !== undefined;
+            var targetId = a.targetLayerId || (doc.layers.length ? doc.layers[0].id : source.layerIds[0]);
+            previewImage(doc, config.image, clip ? targetId : null, false, false);
+            previewImage(refDoc, config.reference, a.referenceLayerId || null, false, false);
+            app.activeDocument = doc;
+            return {
+                document:source, targetLayerId:targetId, crossDoc:true, clipToLayer:clip,
+                referenceDocumentId:refDoc.id, referenceDocumentName:refDoc.name
+            };
+        }
+        var id = a.targetLayerId || source.layerIds[0];
         if (id === a.referenceLayerId) fail("PS_LAYER", "目标层和参考层不能相同。");
         previewImage(doc, config.image, id, false, false);
         previewImage(doc, config.reference, a.referenceLayerId || id, !a.referenceLayerId, false);
@@ -1515,6 +1805,7 @@ function dispatch(config) {
         return { version: app.version, document: app.documents.length ? snapshot(app.activeDocument) : null };
     if (config.action === "capture") return capture(config);
     if (config.action === "write") return write(config);
+    if (config.action === "write_layers") return writeLayers(config);
     if (config.action === "open") { app.open(new File(config.image)); return true; }
     if (config.action === "decode") {
         var previous = app.documents.length ? app.activeDocument : null;

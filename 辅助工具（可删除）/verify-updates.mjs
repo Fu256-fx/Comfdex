@@ -127,7 +127,7 @@ try {
   );
   await page.getByRole("button", { name: "项目主页", exact: true }).click();
   await page.waitForFunction(
-    () => !document.querySelector("button.primary-button:disabled"),
+    () => !document.querySelector("#settings-updates button.primary-button:disabled"),
   );
   assert.equal(host.opened.at(-1), "https://github.com/Fu256-fx/Comfdex");
   assert.deepEqual(errors, []);

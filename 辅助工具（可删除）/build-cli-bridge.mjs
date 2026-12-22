@@ -9,6 +9,9 @@ await mkdir(dir, {recursive:true});
 const compiler = path.join(process.env.WINDIR, "Microsoft.NET/Framework64/v4.0.30319/csc.exe");
 execFileSync(compiler, [
   "/nologo", "/target:winexe", "/optimize+", "/codepage:65001",
-  "/reference:System.Web.Extensions.dll",
-  "/out:" + path.join(dir, "ComfdexCliBridge.exe"), path.join(root, "src/cli/CliBridge.cs"),
+  "/reference:System.Web.Extensions.dll", "/reference:System.IO.Compression.dll",
+  "/out:" + path.join(dir, "ComfdexCliBridge.exe"),
+  "/reference:System.Management.dll",
+  ...["AgentTransport", "HelperSession", "FixedProxy", "ProxyRelay", "CliInstaller", "CliModels", "LocalComfy"].map(file => path.join(root, "src/cli", file + ".cs")),
+  path.join(root, "src/cli/CliBridge.cs"),
 ], { windowsHide:true, stdio:"inherit" });

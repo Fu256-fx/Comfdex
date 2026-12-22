@@ -27,7 +27,7 @@ test("chat imports dropped PNGs to the current cache and rejects stale or oversi
   assert.equal(image.width, 2);
   assert.equal(image.height, 1);
   assert.deepEqual([...decodePng(writes.get(image.name)!).pixels], rgba);
-  const oversized = toUrl(encodePng(new Uint8Array(1537 * 4), 1537, 1, 4));
+  const oversized = toUrl(encodePng(new Uint8Array(4097 * 4), 4097, 1, 4));
   await assert.rejects(chat.importImage({ cacheId, label: "大.png", dataUrl: oversized }), /尺寸不正确/);
   chat.invalidate();
   await assert.rejects(chat.importImage({ cacheId, label: "测试.png", dataUrl: oversized }), /缓存已更改/);

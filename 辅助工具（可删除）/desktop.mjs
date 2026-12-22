@@ -49,11 +49,13 @@ if (mode === "start") {
   processHandle.on("exit", (code) => { process.exitCode = code ?? 1; });
 } else {
   if (process.platform !== "win32") throw Error("The desktop Photoshop bridge builds on Windows.");
+  await import("./build-cli-bridge.mjs");
   const { compileUpdater } = await import("./build-updater.mjs");
   await Promise.all([
     mkdir(nativeFolder, { recursive: true }),
     mkdir(webview, { recursive: true }),
     mkdir(updaterFolder, { recursive: true }),
+    mkdir(runtimeFolder, { recursive: true }),
   ]);
   compileUpdater(
     path.join(updaterFolder, "ComfdexUpdater.exe"),
@@ -79,7 +81,8 @@ if (mode === "start") {
     }),
     bundle({
       ...shared,
-      entryPoints: { main: path.join(root, "src/desktop/main.ts"), preload: path.join(root, "src/desktop/preload.ts") },
+      entryPoints: { main: path.join(root, "src/desktop/main.ts"), preload: path.join(root, "src/desktop/preload.ts"),
+        "native-window-preload": path.join(root, "src/desktop/native-window-preload.ts") },
       outdir: staging, outExtension: { ".js": ".cjs" }, platform: "node",
       format: "cjs", target: "node22", external: ["electron"],
       plugins: [{
@@ -97,7 +100,13 @@ if (mode === "start") {
       `/out:${bridge}`, path.join(nativeSource, "PhotoshopBridge.cs"),
     ], { windowsHide: true }),
     copyFile(path.join(nativeSource, "photoshop.jsx"), path.join(nativeFolder, "photoshop.jsx")),
-    cp(path.join(plugin, "runtime"), runtimeFolder, { recursive: true }),
+    cp(path.join(plugin, "cli"), path.join(staging, "cli"), {recursive:true}),
+    cp(path.join(plugin, "runtime"), runtimeFolder, { recursive: true, filter: (file) => path.basename(file) !== "native-window.js" }),
+    bundle({
+      ...shared, entryPoints: [path.join(root, "src/comfy/native-window-runtime.ts")],
+      outfile: path.join(runtimeFolder, "native-window.js"), platform: "browser", format: "iife",
+      minify: true, target: "chrome120",
+    }),
     copyFile(path.join(root, "desktop", "index.html"), path.join(webview, "index.html")),
     copyFile(path.join(plugin, "icons", "comfdex-48.png"), path.join(webview, "icon.png")),
     copyFile(path.join(root, "LICENSE"), path.join(staging, "LICENSE")),
@@ -136,8 +145,9 @@ if (mode === "start") {
         electronVersion: development.devDependencies.electron,
         electronDist: path.dirname(await electronExecutable()),
         directories: { app: staging, output },
-        files: ["**/*", "!native/**", "!updater/**", "!runtime/**", "!comfdex-desktop.json"],
+        files: ["**/*", "!native/**", "!cli/**", "!updater/**", "!runtime/**", "!comfdex-desktop.json"],
         extraResources: [
+          { from: path.join(staging, "cli"), to: "cli" },
           { from: nativeFolder, to: "native" },
           { from: updaterFolder, to: "updater" },
           { from: runtimeFolder, to: "runtime" },

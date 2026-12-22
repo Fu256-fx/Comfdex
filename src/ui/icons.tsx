@@ -12,6 +12,7 @@ const paths: Record<string, React.ReactNode> = {
       <path d="M12 6v6l4 2" />
     </>
   ),
+  download: <path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5" />,
   send: <path d="M12 19V5m-6 6 6-6 6 6" />,
   chevron: <path d="m6 9 6 6 6-6" />,
   next: <path d="m9 6 6 6-6 6" />,
@@ -182,6 +183,39 @@ const paths: Record<string, React.ReactNode> = {
     <>
       <circle cx="12" cy="12" r="9" />
       <path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
+    </>
+  ),
+  window: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <path d="M3 9h18M7 6.5h.01M10 6.5h.01" />
+      <path d="M13 13h4v4m0-4-5 5" />
+    </>
+  ),
+  studio: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <path d="M12 4v16" />
+      <path d="M7.5 12h2m5 0h2" />
+    </>
+  ),
+  nodes: (
+    <>
+      <rect x="3" y="4" width="6" height="6" rx="1.5" />
+      <rect x="15" y="4" width="6" height="6" rx="1.5" />
+      <rect x="9" y="14" width="6" height="6" rx="1.5" />
+      <path d="M9 7h6M6 10v3a2 2 0 0 0 2 2h1m9-5v3a2 2 0 0 1-2 2h-1" />
+    </>
+  ),
+  split: (
+    <>
+      <path d="M12 3v18M8 9l-3 3 3 3M16 9l3 3-3 3" />
+    </>
+  ),
+  eye: (
+    <>
+      <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z" />
+      <circle cx="12" cy="12" r="2.5" />
     </>
   ),
 };

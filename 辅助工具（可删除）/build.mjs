@@ -6,10 +6,17 @@ import path from "node:path";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.dirname(here);
 await import("./version.mjs");
+const clientOnly = process.env.COMFDEX_CLIENT_ONLY === "1";
+if (!clientOnly) await import("./sync-glow.mjs");
 execFileSync(process.execPath, [path.join(here, "build-updater.mjs")], { stdio: "inherit" });
 await import("./build-sdppp-runtime.mjs");
 await import("./build-cli-bridge.mjs");
 const plugin = path.join(root, "Comfdex");
+await build({
+  entryPoints: [path.join(root, "src/comfy/native-window-runtime.ts")],
+  outfile: path.join(plugin, "runtime/native-window.js"),
+  bundle: true, minify: true, format: "iife", platform: "browser", target: "chrome100",
+});
 await import("./make-icons.mjs");
 await mkdir(path.join(plugin, "licenses"), { recursive: true });
 await copyFile(
@@ -62,20 +69,22 @@ await build({
   nodePaths: [path.join(here, "node_modules")],
   legalComments: "eof",
 });
-await build({
-  entryPoints: [path.join(root, "src/comfy/extension.ts")],
-  nodePaths: [path.join(here, "node_modules")],
-  outfile: path.join(root, "comfyui-extension/web/workflows.js"),
-  bundle: true,
-  format: "esm",
-  platform: "browser",
-  target: "chrome100",
-  external: ["../../scripts/app.js", "../../scripts/api.js"],
-});
-await copyFile(
-  path.join(root, "LICENSE"),
-  path.join(root, "comfyui-extension/LICENSE"),
-);
+if (!clientOnly) {
+  await build({
+    entryPoints: [path.join(root, "src/comfy/extension.ts")],
+    nodePaths: [path.join(here, "node_modules")],
+    outfile: path.join(root, "comfyui-extension/web/workflows.js"),
+    bundle: true,
+    format: "esm",
+    platform: "browser",
+    target: "chrome100",
+    external: ["../../scripts/app.js", "../../scripts/api.js"],
+  });
+  await copyFile(
+    path.join(root, "LICENSE"),
+    path.join(root, "comfyui-extension/LICENSE"),
+  );
+}
 for (const filename of ["LICENSE", "THIRD_PARTY_NOTICES.md"]) {
   try {
     await copyFile(path.join(root, filename), path.join(plugin, filename));

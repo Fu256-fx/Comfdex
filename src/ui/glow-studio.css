@@ -70,10 +70,6 @@
   cursor: grab;
 }
 
-.glow-stage-wrap.is-eyedropper {
-  cursor: crosshair;
-}
-
 .glow-stage-wrap.is-dragging {
   cursor: grabbing;
 }
@@ -94,65 +90,51 @@
   inset: 0;
 }
 
+.glow-viewer {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  background: #0b0c10;
+}
+.glow-viewer.is-inline {
+  flex: 0 0 auto;
+}
 .glow-float {
-  position: absolute;
-  top: 10px;
-  z-index: 4;
+  justify-content: center;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 6px;
-  border-radius: 999px;
-  background: rgba(16, 18, 25, 0.82);
-  backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+  padding: 6px;
+  background: var(--cd-surface, #171a22);
+  border-top: 1px solid var(--cd-divider, #343846);
 }
 
-.glow-float-l {
-  left: 10px;
-}
-
-.glow-float-r {
-  right: 10px;
-}
-
-.glow-float-b {
-  position: absolute;
-  right: 10px;
-  bottom: 10px;
-  z-index: 4;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 6px;
-  border-radius: 999px;
-  background: rgba(16, 18, 25, 0.82);
-  backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-}
-
-.glow-float button,
-.glow-float-b button {
+.glow-float button {
   border: 1px solid transparent;
   background: transparent;
-  color: #e4e7ef;
+  color: var(--cd-text, #e4e7ef);
   border-radius: 999px;
-  padding: 4px 9px;
+  padding: 4px 6px;
   font-size: 11.5px;
   cursor: pointer;
 }
 
 .glow-float button:hover,
-.glow-float button.is-active,
-.glow-float-b button:hover,
-.glow-float-b button.is-active {
+.glow-float button.is-active {
   background: rgba(230, 177, 102, 0.22);
   border-color: rgba(230, 177, 102, 0.6);
   color: #ffe6bc;
 }
 
 .glow-float select {
+  width: auto;
+  max-width: 130px;
+  min-width: 0;
+  height: 26px;
   border: 1px solid rgba(255, 255, 255, 0.16);
   background: rgba(34, 37, 48, 0.92);
   color: #e4e7ef;
@@ -160,20 +142,6 @@
   padding: 3px 9px;
   font-size: 11.5px;
   cursor: pointer;
-}
-
-.glow-hud {
-  position: absolute;
-  left: 10px;
-  bottom: 10px;
-  z-index: 3;
-  pointer-events: none;
-  padding: 3px 10px;
-  border-radius: 999px;
-  background: rgba(12, 14, 20, 0.8);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  color: #f4d8ad;
-  font-size: 11px;
 }
 
 .glow-sidebar {
@@ -193,13 +161,6 @@
   padding: 12px 14px;
 }
 
-.glow-section-title {
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--cd-text, #eef0f5);
-  margin: 4px 0 8px;
-}
-
 .glow-presets {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -210,7 +171,7 @@
 .glow-preset-card {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: center;
   text-align: left;
   gap: 3px;
   padding: 8px 10px;
@@ -219,7 +180,9 @@
   background: var(--cd-control-bg, #20232d);
   color: var(--cd-text, #e6e7ec);
   cursor: pointer;
-  transition: border-color 0.15s, background 0.15s;
+  transition:
+    border-color 0.15s,
+    background 0.15s;
 }
 
 .glow-preset-card:hover {
@@ -234,41 +197,6 @@
 .glow-preset-card b {
   font-size: 12px;
   font-weight: 600;
-}
-
-.glow-preset-card span {
-  font-size: 11px;
-  line-height: 1.35;
-  color: var(--cd-muted, #98a1b2);
-}
-
-.glow-matte-box {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 9px 11px;
-  margin-bottom: 12px;
-  border-radius: 8px;
-  border: 1px solid var(--cd-border, #323644);
-  background: var(--cd-control-bg, #1f222c);
-}
-
-.glow-matte-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.glow-matte-copy b {
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.glow-matte-copy span {
-  font-size: 11px;
-  color: var(--cd-muted, #969fae);
-  line-height: 1.35;
 }
 
 .glow-slider-row {
@@ -293,13 +221,6 @@
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
   color: var(--cd-muted, #aeb6c7);
-}
-
-.glow-slider-hint {
-  font-size: 11px;
-  color: var(--cd-muted, #8e97a8);
-  line-height: 1.35;
-  margin-bottom: 5px;
 }
 
 .glow-slider-row input[type="range"] {
@@ -340,31 +261,6 @@
   cursor: pointer;
 }
 
-.glow-advanced {
-  border-top: 1px solid var(--cd-divider, #2a2e38);
-  padding: 9px 0;
-}
-
-.glow-advanced summary {
-  cursor: pointer;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--cd-muted, #a7b0c2);
-  user-select: none;
-}
-
-.glow-advanced summary:hover {
-  color: var(--cd-text, #f0f2f7);
-}
-
-.glow-fs-footer {
-  padding: 10px 14px;
-  border-top: 1px solid var(--cd-divider, #2a2e38);
-  background: var(--cd-bg, #13161d);
-  display: flex;
-  gap: 8px;
-}
-
 .glow-warning-note {
   margin: 8px 0 0;
   padding: 7px 10px;
@@ -374,4 +270,276 @@
   color: #f4d6a8;
   font-size: 11px;
   line-height: 1.4;
+}
+
+.glow-preset-card::before {
+  content: "";
+  height: 3px;
+  border-radius: 4px;
+  width: 34px;
+  background: linear-gradient(90deg, transparent, #ffe3b4, transparent);
+}
+.glow-preset-card:nth-child(2)::before {
+  filter: grayscale(1);
+}
+.glow-preset-card:nth-child(3)::before {
+  background: linear-gradient(90deg, transparent, #ff8260, transparent);
+}
+.glow-preset-card:nth-child(4)::before {
+  background: linear-gradient(90deg, transparent, #addaff, transparent);
+}
+.glow-slider-row input[type="range"] {
+  margin: 4px 0 0;
+  height: 14px;
+}
+.glow-color-input {
+  margin-left: auto;
+}
+
+.glow-lights,
+.glow-hint {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin: 0 0 12px;
+}
+.glow-lights button,
+.glow-hint button {
+  flex: 1 0 auto;
+  font-size: 11px;
+  padding: 5px 4px;
+  border: 1px solid var(--cd-border, #3b4048);
+  border-radius: 6px;
+  color: inherit;
+  background: var(--cd-control-bg, #20232d);
+  cursor: pointer;
+}
+.glow-lights button[aria-pressed="true"] {
+  border-color: #dda866;
+  background: #654520;
+  color: #ffebc5;
+}
+.glow-lights button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.glow-hint {
+  font-size: 11px;
+  color: var(--cd-muted, #abaeb7);
+  line-height: 1.5;
+}
+.glow-hint span {
+  flex: 1 1 140px;
+}
+.glow-hint button {
+  flex: 0 0 auto;
+}
+.glow-more {
+  border-top: 1px solid var(--cd-divider, #343846);
+  font-size: 12px;
+}
+.glow-more summary {
+  cursor: pointer;
+  padding: 11px 0;
+}
+.glow-marker {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  width: 19px;
+  height: 19px;
+  background: #26190aad;
+  box-shadow: 0 1px 5px #000a;
+  border: 1px solid #ffcf89;
+  color: #ffe6b7;
+  font: 600 11px system-ui;
+}
+.glow-marker.is-minus {
+  color: #ffd4d4;
+  border-color: #ff8671;
+  background: #68221ddd;
+}
+
+.glow-modes {
+  display: flex;
+  gap: 3px;
+  padding: 3px;
+  background: var(--cd-bg, #141820);
+  border-radius: 9px;
+  margin: 0 0 14px;
+}
+.glow-modes button {
+  border: 1px solid transparent;
+  border-radius: 7px;
+  flex: 1;
+  padding: 8px 2px;
+  color: inherit;
+  font-size: 12px;
+  background: transparent;
+  cursor: pointer;
+}
+.glow-modes button[aria-pressed="true"] {
+  background: #443629;
+  border-color: #ad8657;
+  color: #ffdda6;
+}
+.glow-float span {
+  font-size: 11px;
+  min-width: 3.2em;
+  text-align: center;
+}
+.glow-viewer.is-inline .glow-float {
+  gap: 1px;
+  padding: 4px 1px;
+}
+.glow-viewer.is-inline .glow-float button {
+  padding: 3px 4px;
+}
+
+.glow-scroll .glow-threshold-value {
+  width: 76px;
+  height: 20px;
+  min-height: 0;
+  padding: 0 5px;
+  text-align: right;
+  color: var(--cd-text, #eceef4);
+  background: transparent;
+  border: 1px solid var(--cd-divider, #384050);
+  border-radius: 5px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.glow-lens-select {
+  border-top: 1px solid var(--cd-divider, #343843);
+  padding-top: 11px;
+  margin-top: 12px;
+}
+.glow-lens-select strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+.glow-lens-bank {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+  margin-top: 7px;
+}
+.glow-lens-bank button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 44px;
+  padding: 5px 1px;
+  border: 1px solid var(--cd-divider, #343843);
+  border-radius: 7px;
+  font-size: 12px;
+  background: var(--cd-bg, #141820);
+  color: inherit;
+  cursor: pointer;
+}
+.glow-lens-bank button::before {
+  content: "";
+  width: 32px;
+  height: 3px;
+  border-radius: 3px;
+  background: linear-gradient(90deg, #ab83ee, #e7d9ee, #73c39b);
+}
+.glow-lens-bank button:nth-child(2)::before {
+  background: linear-gradient(90deg, #b7cad3, #f1f2ee, #b6cacb);
+}
+.glow-lens-bank button:nth-child(3)::before {
+  background: linear-gradient(90deg, #66b6d6, #ffeba3, #e78e63);
+}
+.glow-lens-bank button:hover {
+  border-color: #a98556;
+}
+.glow-lens-bank button[aria-pressed="true"] {
+  color: #ffdda6;
+  background: #443629;
+  border-color: #ad8657;
+}
+.glow-panel-controls.relight-body {
+  padding: 0;
+}
+.glow-scroll .glow-slider-row {
+  margin: 8px 0;
+}
+.glow-scroll .glow-slider-row input[type="range"] {
+  display: block;
+  min-height: 12px;
+  height: 14px;
+  padding: 0;
+}
+.glow-panel-controls .glow-scroll {
+  padding: 9px 14px;
+}
+.glow-panel-controls .glow-modes {
+  margin-bottom: 8px;
+}
+@media (max-height: 720px) {
+  .glow-viewer.is-inline .glow-inline-stage {
+    min-height: 144px;
+    height: 32vh;
+  }
+}
+@media (max-width: 650px) {
+  .glow-fs-body {
+    flex-direction: column;
+  }
+  .glow-fs-body .glow-viewer {
+    flex: 1 1 52%;
+    min-height: 0;
+  }
+  .glow-fs-body .glow-stage-wrap {
+    min-height: 110px;
+  }
+  .glow-sidebar {
+    width: 100%;
+    flex: 1 1 48%;
+    border-left: 0;
+    border-top: 1px solid var(--cd-divider, #343843);
+  }
+  .glow-fs-title .glow-fs-sub {
+    display: none;
+  }
+  .glow-fs-header {
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 6px 10px;
+  }
+  .glow-fs-head-actions {
+    margin-left: auto;
+  }
+}
+
+@media (min-width: 352px) {
+  .glow-panel-controls .glow-core-sliders {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 18px;
+  }
+  .glow-panel-controls .glow-core-sliders .glow-slider-row {
+    min-width: 0;
+    margin: 0;
+  }
+  .glow-panel-controls .glow-core-sliders .glow-slider-row:last-child {
+    grid-column: 1/-1;
+  }
+  .glow-panel-controls .glow-slider-head {
+    min-height: 20px;
+    gap: 4px;
+  }
+  .glow-panel-controls .glow-scroll .glow-threshold-value {
+    width: 68px;
+  }
+  .glow-panel-controls .glow-lens-select {
+    margin-top: 9px;
+    padding-top: 8px;
+  }
 }

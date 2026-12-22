@@ -1,3 +1,5 @@
+const { solveV170Model, evaluateV170Pixel, evalLut, fitMonotonicToneLut } = require("./v170-engine.js");
+const { refinePrecisionCurves } = require("./precision-curve-refinement.js");
 const MIN_STABLE_SAMPLES = 350;
 const MIN_EDGE_SAMPLES = 120;
 
@@ -361,11 +363,17 @@ function buildActionColorBalanceFromPrecisionModels(models, stableSamples = []) 
       precisionMidtone.map((value, channel) => value - targetMidtone[channel])
     )
   );
+  const outerZone = predicate => {
+    const correction = summarizeZone(stableSamples, predicate);
+    if (!correction) return [0, 0, 0];
+    const proposed = correction.map(value => clamp(Math.round(value * 0.5), -5, 5));
+    return Math.max(...proposed.map(Math.abs)) >= 2 ? proposed : [0, 0, 0];
+  };
   return {
-    shadows: [0, 0, 0],
+    shadows: outerZone(luma => luma <= 84),
     midtones: levels,
-    highlights: [0, 0, 0],
-    source: "precision-midtone"
+    highlights: outerZone(luma => luma >= 168),
+    source: "precision-midtone-with-zones"
   };
 }
 
@@ -390,7 +398,7 @@ function buildColorBalance(
   };
 }
 
-function resampleSnapshotRegion(snapshot, bounds, outputWidth, outputHeight) {
+function resampleSnapshotRegion(snapshot, bounds, outputWidth, outputHeight, sourceBounds = null) {
   if (
     !snapshot ||
     !snapshot.data ||
@@ -408,12 +416,16 @@ function resampleSnapshotRegion(snapshot, bounds, outputWidth, outputHeight) {
   const sourceWidth = snapshot.width;
   const sourceHeight = snapshot.height;
   const components = snapshot.components;
+  const sourceLeft = sourceBounds?.left ?? 0;
+  const sourceTop = sourceBounds?.top ?? 0;
+  const sourceDocumentWidth = sourceBounds?.width ?? snapshot.documentWidth;
+  const sourceDocumentHeight = sourceBounds?.height ?? snapshot.documentHeight;
 
   const xOffsets = new Int32Array(outputWidth * 2);
   const xWeights = new Float64Array(outputWidth);
   for (let x = 0; x < outputWidth; x++) {
     const documentX = bounds.left + ((x + 0.5) / outputWidth) * bounds.width;
-    const sourceX = clamp((documentX / snapshot.documentWidth) * sourceWidth - 0.5, 0, sourceWidth - 1);
+    const sourceX = clamp(((documentX - sourceLeft) / sourceDocumentWidth) * sourceWidth - 0.5, 0, sourceWidth - 1);
     const x0 = Math.floor(sourceX);
     xOffsets[x * 2] = x0 * components;
     xOffsets[x * 2 + 1] = Math.min(sourceWidth - 1, x0 + 1) * components;
@@ -423,7 +435,7 @@ function resampleSnapshotRegion(snapshot, bounds, outputWidth, outputHeight) {
     const documentY =
       bounds.top + ((y + 0.5) / outputHeight) * bounds.height;
     const sourceY = clamp(
-      (documentY / snapshot.documentHeight) * sourceHeight - 0.5,
+      ((documentY - sourceTop) / sourceDocumentHeight) * sourceHeight - 0.5,
       0,
       sourceHeight - 1
     );
@@ -982,6 +994,28 @@ function meanModelError(sample, models) {
     Math.abs(r[2] - (models[2].slope * t[2] + models[2].intercept))) / 3;
 }
 
+function sourceColorError(sample) {
+  return (Math.abs(sample.delta[0]) + Math.abs(sample.delta[1]) + Math.abs(sample.delta[2])) / 3;
+}
+
+function adaptEdgeWeight(stable, edges, globalModels, edgeModels, edgeWeight, edgeBefore) {
+  if (edgeBefore > 2.5) return edgeWeight;
+  const candidate = weight => globalModels.map((model, ch) => blendModels(model, edgeModels[ch], weight));
+  const original = candidate(edgeWeight);
+  let score = median(edges.map(sample => meanModelError(sample, original)));
+  if (score <= Math.max(0, edgeBefore - 0.15)) return edgeWeight;
+  const overallLimit = median(stable.map(sample => meanModelError(sample, original))) + 0.65;
+  for (const weight of [0.88, 1]) {
+    const models = candidate(weight);
+    const error = median(edges.map(sample => meanModelError(sample, models)));
+    if (error < score - 0.15 && median(stable.map(sample => meanModelError(sample, models))) <= overallLimit) {
+      edgeWeight = weight;
+      score = error;
+    }
+  }
+  return edgeWeight;
+}
+
 function analyzePair(referencePixels, targetPixels, options = {}) {
   const includeActionAnalysis = options.includeActionAnalysis !== false;
   const needsTexture = includeActionAnalysis || Boolean(options.fullFrame);
@@ -1132,7 +1166,7 @@ function analyzePair(referencePixels, targetPixels, options = {}) {
         fitSampleLine(edgeStable, channel)
       )
     : null;
-  const edgeWeight = hasReliableEdge
+  const initialEdgeWeight = hasReliableEdge
     ? clamp(
         0.58 +
           0.18 *
@@ -1143,6 +1177,10 @@ function analyzePair(referencePixels, targetPixels, options = {}) {
         0.58,
         0.76
       )
+    : 0;
+  const edgeBefore = hasReliableEdge ? median(edgeStable.map(sourceColorError)) : 0;
+  const edgeWeight = hasReliableEdge
+    ? adaptEdgeWeight(stable, edgeStable, globalModels, edgeModels, initialEdgeWeight, edgeBefore)
     : 0;
   const models = globalModels.map((model, channel) =>
     blendModels(model, edgeModels ? edgeModels[channel] : null, edgeWeight)
@@ -1180,17 +1218,6 @@ function analyzePair(referencePixels, targetPixels, options = {}) {
     1,
     100
   );
-  const edgeBefore = hasReliableEdge
-    ? median(
-        edgeStable.map(
-          (sample) =>
-            (Math.abs(sample.ref[0] - sample.target[0]) +
-              Math.abs(sample.ref[1] - sample.target[1]) +
-              Math.abs(sample.ref[2] - sample.target[2])) /
-            3
-        )
-      )
-    : 0;
   const edgeResidual = hasReliableEdge
     ? median(
         edgeStable.map((sample) => meanModelError(sample, models))
@@ -1210,16 +1237,313 @@ function analyzePair(referencePixels, targetPixels, options = {}) {
   const combinedConfidence = hasReliableEdge
     ? clamp(Math.round(confidence * 0.45 + edgeConfidence * 0.55), 1, 100)
     : confidence;
-  const recommendedOpacity = hasReliableEdge
+  const recommendedOpacity = hasReliableEdge && edgeBefore > 2.5 && edgeResidual < edgeBefore - 0.35
     ? clamp(Math.round(58 + edgeBefore * 1.8), 58, 92)
     : 0;
 
+  // v1.7.0 perceptual Oklab + IRLS + smooth monotonic LUT integration
+  let v170Model = null;
+  let finalCurves = curves;
+  let finalTone = tone;
+  let finalColorBalance = colorBalance;
+  let finalBrightnessContrast = brightnessContrast;
+  try {
+    v170Model = solveV170Model(targetPixels, referencePixels);
+    if (v170Model && v170Model.enabled) {
+      const v170Knots = [0, 32, 64, 96, 128, 160, 192, 224, 255];
+      const evalPtsLut = (pts) => {
+        const sorted = (pts || []).slice().sort((a, b) => a.horizontal - b.horizontal);
+        const lut = new Float64Array(256);
+        for (let x = 0; x < 256; x++) {
+          if (!sorted.length) { lut[x] = x; continue; }
+          if (x <= sorted[0].horizontal) { lut[x] = clamp(sorted[0].vertical, 0, 255); continue; }
+          if (x >= sorted[sorted.length - 1].horizontal) { lut[x] = clamp(sorted[sorted.length - 1].vertical, 0, 255); continue; }
+          let idx = 0;
+          while (idx < sorted.length - 2 && sorted[idx + 1].horizontal < x) idx++;
+          const p0 = sorted[idx], p1 = sorted[idx + 1];
+          const t = (x - p0.horizontal) / Math.max(1, p1.horizontal - p0.horizontal);
+          lut[x] = clamp(p0.vertical + t * (p1.vertical - p0.vertical), 0, 255);
+        }
+        return lut;
+      };
+      const scoreCurvesOnSamples = (cCurves, cTone) => {
+        const cLuts = cCurves.map(evalPtsLut);
+        const tLut = evalPtsLut(cTone.curve);
+        const evalCurveSet = (list) => {
+          let err = 0;
+          for (let i = 0; i < list.length; i++) {
+            const s = list[i];
+            const r0 = s.target[0], g0 = s.target[1], b0 = s.target[2];
+            const rc = cLuts[0][r0], gc = cLuts[1][g0], bc = cLuts[2][b0];
+            const luma0 = 0.3 * r0 + 0.59 * g0 + 0.11 * b0;
+            const lumac = 0.3 * rc + 0.59 * gc + 0.11 * bc;
+            const r1 = rc + (luma0 - lumac), g1 = gc + (luma0 - lumac), b1 = bc + (luma0 - lumac);
+            const luma1 = clamp(0.3 * r1 + 0.59 * g1 + 0.11 * b1, 0, 255);
+            const li = Math.floor(luma1), lf = luma1 - li;
+            const desiredLuma = tLut[li] * (1 - lf) + tLut[Math.min(255, li + 1)] * lf;
+            const dl = desiredLuma - luma1;
+            const pr = clamp(r1 + dl, 0, 255) - s.ref[0];
+            const pg = clamp(g1 + dl, 0, 255) - s.ref[1];
+            const pb = clamp(b1 + dl, 0, 255) - s.ref[2];
+            err += 0.299 * pr * pr + 0.587 * pg * pg + 0.114 * pb * pb;
+          }
+          return err / Math.max(1, list.length);
+        };
+        const gErr = evalCurveSet(stable);
+        if (hasReliableEdge && edgeWeight > 0) {
+          return gErr * (1 - edgeWeight) + evalCurveSet(edgeStable) * edgeWeight;
+        }
+        return gErr;
+      };
+      const scoreActionOnSamples = (bc, cb, sampleLimit = 0) => {
+        const bVal = bc?.brightness || 0, cVal = bc?.contrast || 0;
+        const m = cb?.midtones || [0, 0, 0];
+        const applyBC = (v) => {
+          const cOut = 128 + (v - 128) * (1 + cVal / 150);
+          const prot = bVal >= 0 ? 1 - clamp(cOut, 0, 255) / 255 : clamp(cOut, 0, 255) / 255;
+          return clamp(cOut + (bVal * prot) / 1.075, 0, 255);
+        };
+        const evalSet = (list) => {
+          const step = sampleLimit > 0 && list.length > sampleLimit ? Math.floor(list.length / sampleLimit) : 1;
+          let err = 0, cnt = 0;
+          for (let i = 0; i < list.length; i += step) {
+            const s = list[i];
+            let r = s.target[0], g = s.target[1], b = s.target[2];
+            const luma0 = 0.3 * r + 0.59 * g + 0.11 * b;
+            const lumaBC = 0.3 * applyBC(r) + 0.59 * applyBC(g) + 0.11 * applyBC(b);
+            const dl = lumaBC - luma0;
+            r = clamp(r + dl, 0, 255); g = clamp(g + dl, 0, 255); b = clamp(b + dl, 0, 255);
+            const lum = (0.3 * r + 0.59 * g + 0.11 * b) / 255;
+            const midW = 4 * lum * (1 - lum);
+            const rm = r + m[0] * midW * 1.2;
+            const gm = g + m[1] * midW * 1.2;
+            const bm = b + m[2] * midW * 1.2;
+            const lumAfter = 0.3 * rm + 0.59 * gm + 0.11 * bm;
+            const dl2 = 0.3 * r + 0.59 * g + 0.11 * b - lumAfter;
+            const pr = clamp(rm + dl2, 0, 255) - s.ref[0];
+            const pg = clamp(gm + dl2, 0, 255) - s.ref[1];
+            const pb = clamp(bm + dl2, 0, 255) - s.ref[2];
+            err += 0.299 * pr * pr + 0.587 * pg * pg + 0.114 * pb * pb;
+            cnt++;
+          }
+          return err / Math.max(1, cnt);
+        };
+        const globalErr = evalSet(stable);
+        if (hasReliableEdge && edgeWeight > 0) {
+          return globalErr * (1 - edgeWeight) + evalSet(edgeStable) * edgeWeight;
+        }
+        return globalErr;
+      };
+
+      const v170Curves = [0, 1, 2].map((ch) => {
+        const ys = v170Knots.map((x) => {
+          const p = evaluateV170Pixel(x / 255, x / 255, x / 255, v170Model);
+          const val = p[ch] * 255;
+          return Number.isFinite(val) ? clamp(Math.round(val), 0, 255) : x;
+        });
+        for (let i = 1; i < ys.length; i++) ys[i] = Math.max(ys[i], ys[i - 1]);
+        return v170Knots.map((horizontal, idx) => ({ horizontal, vertical: ys[idx] }));
+      });
+      let v170Tone = null;
+      let v170Bc = null;
+      if (v170Model.masterLut) {
+        const okL = v170Model.cfg?.use_oklab ? (v170Model.okShift?.[0] || 0) : 0;
+        const ys = v170Knots.map((x) => {
+          const lt = evalLut(x / 255, v170Model.masterLut);
+          const hlw = clamp((0.96 - lt) / 0.12, 0.15, 1.0);
+          const val = clamp((lt + okL * hlw) * 255, 0, 255);
+          return Number.isFinite(val) ? Math.round(val) : x;
+        });
+        for (let i = 1; i < ys.length; i++) ys[i] = Math.max(ys[i], ys[i - 1]);
+        const v170ToneCurve = v170Knots.map((horizontal, idx) => ({ horizontal, vertical: ys[idx] }));
+        const v170Mid = evaluateToneCurve(v170ToneCurve, 128);
+        v170Tone = {
+          ...tone,
+          curve: v170ToneCurve,
+          brightness: clamp(Math.round(v170Mid - 128), -35, 35),
+        };
+        if (includeActionAnalysis && brightnessContrast) {
+          const v170BcFit = fitBrightnessContrastToToneCurve(
+            actionEdge && actionEdge.length ? actionEdge : actionStable,
+            v170ToneCurve,
+            brightnessContrast.brightness,
+            brightnessContrast.contrast
+          );
+          v170Bc = {
+            ...brightnessContrast,
+            brightness: v170BcFit.brightness,
+            contrast: v170BcFit.contrast,
+            directFit: {
+              ...brightnessContrast.directFit,
+              toneFitResidual: v170BcFit.residual,
+            },
+          };
+        }
+      }
+
+      // Build IRLS Huber + highlight-protected monotonic curves & tone LUT directly for renderCurvesStack
+      const buildIrlsCurvesAndTone = () => {
+        const useEdge = hasReliableEdge && edgeWeight > 0;
+        const gStep = stable.length > 1500 ? Math.floor(stable.length / 1500) : 1;
+        const eStep = useEdge && edgeStable.length > 800 ? Math.floor(edgeStable.length / 800) : 1;
+        const combined = [];
+        const gW = useEdge ? (1 - edgeWeight) : 1;
+        for (let i = 0; i < stable.length; i += gStep) combined.push({ s: stable[i], baseW: gW });
+        if (useEdge) {
+          for (let i = 0; i < edgeStable.length; i += eStep) combined.push({ s: edgeStable[i], baseW: edgeWeight });
+        }
+        const m = combined.length;
+        const tL = new Float64Array(m), rL = new Float64Array(m), wL = new Float64Array(m);
+        const tCh = [new Float64Array(m), new Float64Array(m), new Float64Array(m)];
+        const rCh = [new Float64Array(m), new Float64Array(m), new Float64Array(m)];
+        for (let i = 0; i < m; i++) {
+          const { s, baseW } = combined[i];
+          const l0 = (0.3 * s.target[0] + 0.59 * s.target[1] + 0.11 * s.target[2]) / 255;
+          const lr = (0.3 * s.ref[0] + 0.59 * s.ref[1] + 0.11 * s.ref[2]) / 255;
+          tL[i] = l0;
+          rL[i] = lr;
+          const dl = lr - l0;
+          const hlProt = l0 > 0.78 ? 0.65 : 1.0;
+          const res = Math.abs(dl);
+          const huber = res <= 0.045 ? 1.0 : 0.045 / Math.max(res, 1e-6);
+          wL[i] = baseW * hlProt * huber;
+          for (let ch = 0; ch < 3; ch++) {
+            tCh[ch][i] = s.target[ch] / 255;
+            rCh[ch][i] = clamp((s.ref[ch] - dl * 255) / 255, 0, 1);
+          }
+        }
+        const lutTone = fitMonotonicToneLut(tL, rL, wL, 9, 0.06, 0.012);
+        const toneYs = v170Knots.map((x) => clamp(Math.round(evalLut(x / 255, lutTone) * 255), 0, 255));
+        for (let i = 1; i < toneYs.length; i++) toneYs[i] = Math.max(toneYs[i], toneYs[i - 1]);
+        const irlsToneCurve = v170Knots.map((horizontal, idx) => ({ horizontal, vertical: toneYs[idx] }));
+        const irlsMid = evaluateToneCurve(irlsToneCurve, 128);
+        const irlsTone = {
+          ...tone,
+          curve: irlsToneCurve,
+          brightness: clamp(Math.round(irlsMid - 128), -35, 35),
+        };
+        const irlsCurves = [0, 1, 2].map((ch) => {
+          const lutC = fitMonotonicToneLut(tCh[ch], rCh[ch], wL, 9, 0.06, 0.015);
+          const ys = v170Knots.map((x) => clamp(Math.round(evalLut(x / 255, lutC) * 255), 0, 255));
+          for (let i = 1; i < ys.length; i++) ys[i] = Math.max(ys[i], ys[i - 1]);
+          return v170Knots.map((horizontal, idx) => ({ horizontal, vertical: ys[idx] }));
+        });
+        return { irlsCurves, irlsTone };
+      };
+
+      const { irlsCurves, irlsTone } = buildIrlsCurvesAndTone();
+      let bestCurveErr = scoreCurvesOnSamples(curves, tone);
+      const curveCandidates = [
+        [irlsCurves, irlsTone],
+        [irlsCurves, tone],
+        [curves, irlsTone],
+        [v170Curves, tone],
+      ];
+      if (v170Tone) {
+        curveCandidates.push([curves, v170Tone], [v170Curves, v170Tone], [irlsCurves, v170Tone]);
+      }
+      for (const [candCurves, candTone] of curveCandidates) {
+        const err = scoreCurvesOnSamples(candCurves, candTone);
+        if (err < bestCurveErr) {
+          bestCurveErr = err;
+          finalCurves = candCurves;
+          finalTone = candTone;
+        }
+      }
+
+      if (includeActionAnalysis && finalColorBalance && finalBrightnessContrast) {
+        let bestActionErr = scoreActionOnSamples(finalBrightnessContrast, finalColorBalance, 500);
+        const bcCands = [finalBrightnessContrast];
+        if (v170Bc) bcCands.push(v170Bc);
+        const cbCands = [finalColorBalance];
+        if (v170Model.nativeLayerPlan?.colorBalance?.midtones) {
+          const v170Mid = v170Model.nativeLayerPlan.colorBalance.midtones;
+          const blendedMid = finalColorBalance.midtones.map((v, ch) =>
+            clamp(Math.round(v * 0.4 + clamp(v170Mid[ch], -12, 12) * 0.6), -12, 12)
+          );
+          cbCands.push({
+            ...finalColorBalance,
+            midtones: blendedMid,
+            source: "v170-oklab-precision-zones",
+          });
+        }
+        for (const bc of bcCands) {
+          for (const cb of cbCands) {
+            const err = scoreActionOnSamples(bc, cb, 500);
+            if (err < bestActionErr) {
+              bestActionErr = err;
+              finalBrightnessContrast = bc;
+              finalColorBalance = cb;
+            }
+          }
+        }
+        // Fast coordinate descent refinement on (brightness, contrast, midtones) for actionLayers
+        let curB = finalBrightnessContrast.brightness;
+        let curC = finalBrightnessContrast.contrast;
+        let curM = finalColorBalance.midtones.slice();
+        const mkBc = (b, c) => ({ ...finalBrightnessContrast, brightness: b, contrast: c });
+        const mkCb = (m) => ({ ...finalColorBalance, midtones: m });
+        for (const step of [4, 2, 1]) {
+          let improved = true;
+          let passes = 0;
+          while (improved && passes < 3) {
+            improved = false;
+            passes++;
+            for (const dir of [-step, step]) {
+              const nb = clamp(curB + dir, -45, 45);
+              if (nb !== curB) {
+                const e = scoreActionOnSamples(mkBc(nb, curC), mkCb(curM), 450);
+                if (e < bestActionErr) { bestActionErr = e; curB = nb; improved = true; }
+              }
+              const nc = clamp(curC + dir, -35, 35);
+              if (nc !== curC) {
+                const e = scoreActionOnSamples(mkBc(curB, nc), mkCb(curM), 450);
+                if (e < bestActionErr) { bestActionErr = e; curC = nc; improved = true; }
+              }
+              for (let ch = 0; ch < 3; ch++) {
+                const nmVal = clamp(curM[ch] + dir, -14, 14);
+                if (nmVal !== curM[ch]) {
+                  const nm = curM.slice(); nm[ch] = nmVal;
+                  const e = scoreActionOnSamples(mkBc(curB, curC), mkCb(nm), 450);
+                  if (e < bestActionErr) { bestActionErr = e; curM = nm; improved = true; }
+                }
+              }
+            }
+          }
+        }
+        finalBrightnessContrast = mkBc(curB, curC);
+        finalColorBalance = { ...mkCb(curM), source: "v170-irls-action-refined" };
+      }
+    } else if (v170Model && !v170Model.enabled && v170Model.reason !== "insufficient-pairs" &&
+               v170Model.summary && v170Model.summary.srcRmse < (v170Model.cfg?.gate_noop_rmse ?? 0.015)) {
+      const identityKnots = [0, 64, 128, 192, 255];
+      const idCurve = identityKnots.map((x) => ({ horizontal: x, vertical: x }));
+      finalCurves = [idCurve, idCurve.map((p) => ({ ...p })), idCurve.map((p) => ({ ...p }))];
+      finalTone = { ...tone, brightness: 0, contrast: 0, curve: idCurve };
+      if (includeActionAnalysis) {
+        finalColorBalance = { shadows: [0, 0, 0], midtones: [0, 0, 0], highlights: [0, 0, 0], source: "v170-noop" };
+        if (finalBrightnessContrast) finalBrightnessContrast = { ...finalBrightnessContrast, brightness: 0, contrast: 0 };
+      }
+    }
+  } catch (_) {
+    // Fallback to v1.6.1 curves/tone/action safely.
+  }
+
+  if (options.fullFrame && !includeActionAnalysis) {
+    const refined = refinePrecisionCurves(referencePixels, targetPixels, finalCurves, finalTone);
+    if (refined) {
+      finalCurves = refined.curves;
+      finalTone = refined.tone;
+    }
+  }
+
   return {
-    curves,
-    colorBalance,
+    curves: finalCurves,
+    colorBalance: finalColorBalance,
     models,
-    tone,
-    brightnessContrast,
+    tone: finalTone,
+    brightnessContrast: finalBrightnessContrast,
+    v170: v170Model,
     stableCount: stable.length,
     candidateCount: candidates.length,
     pixelCount,
@@ -1232,6 +1556,7 @@ function analyzePair(referencePixels, targetPixels, options = {}) {
       stableCount: edgeStable.length,
       before: edgeBefore,
       residual: edgeResidual,
+      weight: edgeWeight,
       confidence: edgeConfidence,
       recommendedOpacity
     },

@@ -311,9 +311,11 @@ test("basic tools resolve requested workflows and expose only explicitly declare
     "Comfdex统一编辑_FLUX3_Qwen",
     "Comfdex_Qwen2.1二次打光",
     "Comfdex_影视辉光",
+    "Comfdex_吻君自然光雾",
     "一键换衣",
   ].map((name) => ({ path: `${name}.json`, size: 1, modified: 1 }));
-  assert.equal(tools.length, 8);
+  assert.equal(tools.length, 10);
+  assert.equal(resolveToolWorkflow(tools.find(({id})=>id==="atmosphere")!, files)?.path,"Comfdex_吻君自然光雾.json");
   assert.equal(resolveToolWorkflow(tools.find(({ id }) => id === "relight")!, files)?.path, "Comfdex_Qwen2.1二次打光.json");
   assert.equal(resolveToolWorkflow(tools.find(({ id }) => id === "glow")!, files)?.path, "Comfdex_影视辉光.json");
   assert.equal(resolveToolWorkflow(tools.find(({ id }) => id === "outfit")!, files)?.path, "一键换衣.json");

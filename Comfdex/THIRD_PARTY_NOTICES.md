@@ -2,10 +2,10 @@
 
 Comfdex is independently implemented and licensed under GPL-3.0-only. No SDPPP source, SDK, logo, configuration, or Python extension is distributed with it. Comfdex is an independent third-party plugin, not an official Adobe, ComfyUI, or SDPPP product.
 
-## 耀AI · 自然校色 0.18.0
+## 吻君 · 自然校色 1.8.3
 
-作者：吻君（耀AI）。经用户明确告知原作者已同意接入，本版本集成用户提供的耀AI自然校色原始算法，
-文件 `src/vendor/natural-color/algorithm.js` 保持不变。Photoshop 曲线创建适配参考原包实现。
+作者为吻君。经用户确认，原作者已同意接入。
+集成的精细曲线、动作校色及深度匹配模块仅修改了深度匹配图层的名称前缀。
 原作者归属、原包版本及文件哈希见 `Comfdex/licenses/natural-color.txt`。
 本第三方组件的许可不由 Comfdex 的 GPL 声明替代。
 
@@ -52,3 +52,7 @@ Tool licenses and copyright statements remain in their npm packages. `package-lo
 
 - 九个修图提示词模板源自夏三七 Photoshop 插件的 AI 助手。原始模板与来源标注见 `src/data/prompt-skills.json`。模板保留原作者归属，其许可独立于 Comfdex 源码许可。
 - 六个内置「审美库 SKILL」（`src/data/aesthetic-skills.ts`）为 Comfdex 面向 Photoshop / Camera Raw 与平面排版工作流原创编写，方法论部分汲取并致谢社区 MIT / MIT-0 开源项目思路：`yanliudesign/mono-color-skill`（MIT）、`GZ-L/photo-to-poster-skills`（MIT）、`lovstudio/professional-portrait-skill`（MIT）及 `konanok/photo-skills`（MIT-0）。
+
+## 吻君 · 自然光雾
+
+工作流和 ComfyUI 移植由吻君署名，效果源自「自然光雾」Photoshop 插件 0.8.4。Comfdex 提供内置入口和预览界面。节点由独立的 lm_natural_atmosphere 提供，原始第三方声明随节点保存在 NOTICE.txt。

@@ -1,7 +1,14 @@
 import { encodeBase64 } from "../core/base64";
 import { AppError } from "../core/errors";
+import type { ChatStopSignal } from "../core/prompt-chat";
 import type { ApiWorkflow, NodeCatalog } from "../types";
 import type { ComfyClient } from "../services/comfy-client";
+
+export interface RelightRawGeometry {
+  normals: Uint8Array;
+  depth: Uint8Array;
+  confidence?: Uint8Array;
+}
 
 export async function prepareRelightPreview(
   client: ComfyClient,
@@ -9,21 +16,33 @@ export async function prepareRelightPreview(
   bitDepth?: 8 | 16 | 32,
   preloadedCatalog?: NodeCatalog,
 ) {
+  return (await prepareRelightPreviewWithRaw(client, image, bitDepth, preloadedCatalog)).preview;
+}
+
+export async function prepareRelightPreviewWithRaw(
+  client: ComfyClient,
+  image: string,
+  bitDepth?: 8 | 16 | 32,
+  preloadedCatalog?: NodeCatalog,
+  stage?: (bytes:Uint8Array)=>string,
+  original?:Uint8Array,
+  signal?: ChatStopSignal,
+): Promise<{
+  preview: { rgb: string; depth: string; normals: string; confidence: string };
+  raw: RelightRawGeometry;
+}> {
   const catalog = preloadedCatalog ?? (await client.getNodes());
   for (const type of [
     "LoadMoGeModel",
     "MoGeInference",
     "MoGeRender",
     "LMPixelBudget",
-    "ComfdexRelight",
-    "JoinImageWithAlpha",
+    "ComfdexGaussianGeometry",
   ]) {
     if (!catalog[type])
       throw new AppError(
         "RELIGHT_DEPENDENCY",
-        type === "ComfdexRelight"
-          ? "当前 ComfyUI 缺少 ComfdexRelight，请更新 comfdex_workflows 并重启本地 ComfyUI 服务。"
-          : `当前 ComfyUI 缺少 ${type}，请连接已安装打光组件的环境。`,
+        `当前 ComfyUI 缺少 ${type}，请连接已安装打光组件的环境。`,
       );
   }
   const loaderType =
@@ -34,7 +53,7 @@ export async function prepareRelightPreview(
     "1": { class_type: loaderType, inputs: { image } },
     "2": {
       class_type: "LMPixelBudget",
-      inputs: { image: ["1", 0], megapixels: 1 },
+      inputs: { image: ["1", 0], megapixels: 2 },
     },
     "3": {
       class_type: "LoadMoGeModel",
@@ -62,28 +81,35 @@ export async function prepareRelightPreview(
       inputs: { moge_geometry: ["4", 0], output: "normal_opengl" },
     },
   };
-  const passes = { rgb: "2", depth: "5", normals: "6" };
-  for (const [pass, nodeId] of Object.entries(passes)) {
-    graph[`small_${pass}`] = {
-      class_type: "LMPixelBudget",
-      inputs: { image: [nodeId, 0], megapixels: 0.45 },
-    };
-    graph[pass] = {
-      class_type: "PreviewImage",
-      inputs: { images: [`small_${pass}`, 0] },
-    };
-  }
-  graph.preview_alpha = {
-    class_type: "JoinImageWithAlpha",
-    inputs: { image: ["small_rgb", 0], alpha: ["1", 1] },
+  graph.splats = {
+    class_type: "ComfdexGaussianGeometry",
+    inputs: {
+      rgb: ["2", 0],
+      normals: ["6", 0],
+      depth: ["5", 0],
+      geometry: ["4", 0],
+    },
   };
-  graph.rgb.inputs.images = ["preview_alpha", 0];
+  // Only the splat analysis may use a proxy. Keep source pixels for inspection.
+  const passes = {
+    normals: ["splats", 0],
+    depth: ["splats", 1],
+    confidence: ["splats", 2],
+  };
+  for (const [pass, images] of Object.entries(passes)) {
+    graph[pass] = { class_type: "PreviewImage", inputs: { images } };
+  }
+  if (signal?.aborted) throw new AppError("CHAT_STOPPED", "已停止回复。");
   const { promptId } = await client.submit(graph, catalog);
   const deadline = Date.now() + 120_000;
   while (Date.now() < deadline) {
+    if (signal?.aborted) {
+      await client.interrupt(promptId).catch(() => {});
+      throw new AppError("CHAT_STOPPED", "已停止回复。");
+    }
     const assets = await client.getOutputs(promptId);
     if (assets.length) {
-      async function loadPass(pass: keyof typeof passes) {
+      async function loadPassBytes(pass: keyof typeof passes) {
         const asset = assets.find(
           (item) => item.nodeId === pass && item.type === "temp",
         );
@@ -92,14 +118,28 @@ export async function prepareRelightPreview(
             "RELIGHT_PREVIEW",
             "打光预览缺少图像、深度或法线。",
           );
-        return `data:image/png;base64,${encodeBase64(await client.download(asset))}`;
+        return client.download(asset);
       }
-      const [rgb, depth, normals] = await Promise.all([
-        loadPass("rgb"),
-        loadPass("depth"),
-        loadPass("normals"),
-      ]);
-      return { rgb, depth, normals };
+      const [rgbBytes, depthBytes, normalsBytes, confidenceBytes] =
+        await Promise.all([
+          original ?? client.inputImage(image),
+          loadPassBytes("depth"),
+          loadPassBytes("normals"),
+          loadPassBytes("confidence"),
+        ]);
+      return {
+        preview: {
+          rgb: stage ? stage(rgbBytes) : `data:image/png;base64,${encodeBase64(rgbBytes)}`,
+          depth: `data:image/png;base64,${encodeBase64(depthBytes)}`,
+          normals: `data:image/png;base64,${encodeBase64(normalsBytes)}`,
+          confidence: `data:image/png;base64,${encodeBase64(confidenceBytes)}`,
+        },
+        raw: {
+          normals: normalsBytes,
+          depth: depthBytes,
+          confidence: confidenceBytes,
+        },
+      };
     }
     await new Promise((resolve) => setTimeout(resolve, 400));
   }

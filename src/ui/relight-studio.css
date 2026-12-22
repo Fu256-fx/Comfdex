@@ -129,7 +129,9 @@
   color: white;
   font-size: 12px;
   font-weight: 700;
-  text-shadow: 0 1px 2px black, 0 0 3px black;
+  text-shadow:
+    0 1px 2px black,
+    0 0 3px black;
   cursor: grab;
   display: flex;
   align-items: center;
@@ -140,6 +142,16 @@
   border-radius: 6px;
 }
 
+.relight-pin.is-area {
+  width: 28px;
+  height: 22px;
+  border-radius: 5px;
+}
+
+.relight-pin.is-directional {
+  border-style: dashed;
+}
+
 .relight-pin-nozzle {
   position: absolute;
   top: 50%;
@@ -148,7 +160,11 @@
   height: 6px;
   margin-top: -3px;
   transform-origin: 0 50%;
-  background: linear-gradient(to right, rgba(255, 255, 255, 0.85), rgba(255, 255, 255, 0.1));
+  background: linear-gradient(
+    to right,
+    rgba(255, 255, 255, 0.85),
+    rgba(255, 255, 255, 0.1)
+  );
   clip-path: polygon(0 25%, 100% 0, 100% 100%, 0 75%);
   pointer-events: none;
 }
@@ -160,7 +176,9 @@
 
 .relight-pin[aria-pressed="true"] {
   z-index: 2;
-  box-shadow: 0 0 0 2px var(--cd-blue), 0 0 10px rgb(0 0 0 / 60%);
+  box-shadow:
+    0 0 0 2px var(--cd-blue),
+    0 0 10px rgb(0 0 0 / 60%);
 }
 
 .relight-pin:hover:not(:disabled) {
@@ -212,7 +230,9 @@
 
 .relight-target[aria-pressed="true"] {
   z-index: 2;
-  box-shadow: 0 0 0 2px var(--cd-blue), 0 0 8px rgb(0 0 0 / 65%);
+  box-shadow:
+    0 0 0 2px var(--cd-blue),
+    0 0 8px rgb(0 0 0 / 65%);
 }
 
 .relight-target:hover:not(:disabled) {
@@ -237,15 +257,44 @@
   gap: 6px;
 }
 
-.relight-light-picker select {
-  flex: 1 1 0;
-  min-width: 0;
+.relight-lamps {
+  display: flex;
+  flex: 1;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.relight-lamp {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  min-width: 34px;
+  border: 1px solid var(--cd-border);
+  background: var(--cd-control-bg);
+  border-radius: var(--cd-radius-sm);
+  color: var(--cd-text-secondary);
+  font-size: 12px;
+}
+
+.relight-lamp span {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+
+.relight-lamp[aria-pressed="true"],
+.relight-lamp:hover {
+  color: var(--cd-text);
+  background: var(--cd-surface-hover);
+  border-color: var(--cd-blue);
 }
 
 .relight-type-toggle {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 4px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 3px;
   padding: 3px;
   border-radius: var(--cd-radius-md);
   background: var(--cd-control-bg);
@@ -254,10 +303,12 @@
 
 .relight-type-button {
   height: 28px;
+  padding: 0 4px;
   border-radius: var(--cd-radius-sm);
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--cd-text-secondary);
+  white-space: nowrap;
 }
 
 .relight-type-button[aria-pressed="true"] {
@@ -745,3 +796,204 @@
     padding-inline: 12px;
   }
 }
+
+.relight-zoom {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  color: var(--cd-text, #ddd);
+  font-size: 11px;
+  padding: 6px 0;
+}
+.relight-zoom button {
+  font-size: 11px;
+  padding: 4px 5px;
+  cursor: pointer;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+}
+.relight-zoom button:hover,
+.relight-zoom button[aria-pressed="true"] {
+  background: #344764;
+  color: #e3edff;
+}
+.relight-view-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--cd-control-bg);
+  border: 1px solid var(--cd-border);
+  margin-right: 4px;
+}
+.relight-view-tabs button {
+  padding: 3px 6px;
+  font-size: 11px;
+  border-radius: 4px;
+}
+.relight-gpu-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(68, 196, 130, 0.16);
+  border: 1px solid rgba(68, 196, 130, 0.42);
+  color: #7ee3ae;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+.relight-beam {
+  cursor: nwse-resize;
+}
+.relight-beam-hint {
+  color: var(--cd-text-secondary);
+  font-size: 11px;
+  text-align: center;
+}
+
+.relight-preset-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  margin-top: 2px;
+}
+.relight-preset-chip {
+  height: 26px;
+  padding: 0 6px;
+  border-radius: var(--cd-radius-sm);
+  border: 1px solid var(--cd-border);
+  background: var(--cd-control-bg);
+  color: var(--cd-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.relight-preset-chip:hover:not(:disabled) {
+  background: var(--cd-surface-hover);
+  color: var(--cd-text);
+}
+.relight-eye-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+.relight-eye-btn {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--cd-radius-sm);
+  border: 1px solid var(--cd-border);
+  background: var(--cd-control-bg);
+  color: var(--cd-text);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.relight-eye-btn[aria-pressed="true"] {
+  background: var(--cd-primary-fill);
+  border-color: var(--cd-blue);
+  color: var(--cd-primary-ink);
+}
+.relight-eye-btn.is-set:not([aria-pressed="true"]) {
+  border-color: rgba(98, 168, 255, 0.55);
+  color: #b7d6ff;
+}
+.relight-eye-hint {
+  margin: 0 0 8px;
+  padding: 6px 8px;
+  border-radius: var(--cd-radius-sm);
+  background: rgba(56, 132, 255, 0.14);
+  border: 1px solid rgba(98, 168, 255, 0.4);
+  color: #cfe3ff;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.relight-catch-shapes {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 3px;
+  padding: 2px;
+  margin-bottom: 8px;
+  border-radius: var(--cd-radius-sm);
+  background: var(--cd-control-bg);
+  border: 1px solid var(--cd-border);
+}
+.relight-catch-shapes button {
+  height: 25px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--cd-text-secondary);
+}
+.relight-catch-shapes button[aria-pressed="true"] {
+  background: var(--cd-primary-fill);
+  color: var(--cd-primary-ink);
+}
+.relight-photo.no-pins :is(.relight-pin, .relight-target, .relight-overlay) {
+  display: none;
+}
+.relight-photo :is(.relight-pin, .relight-target) {
+  scale: var(--relight-pin-scale);
+  transform-origin: top left;
+}
+.relight-fs-canvas-frame {
+  padding: 0;
+}
+.relight-fs-canvas-frame .relight-photo {
+  width: min(100%, calc((100vh - 112px) * var(--relight-aspect, 1.5)));
+}
+@media (max-width: 720px) {
+  .relight-fs-canvas-frame .relight-photo {
+    width: min(100%, calc((54vh - 106px) * var(--relight-aspect, 1.5)));
+  }
+}
+@media (max-width: 420px) {
+  .relight-lamp {
+    min-width: 26px;
+    padding: 0 2px;
+    gap: 3px;
+  }
+  .relight-lamp span {
+    width: 7px;
+    height: 7px;
+  }
+  .relight-light-picker .secondary-button {
+    padding-inline: 7px;
+  }
+  .relight-sections .relight-param {
+    display: grid;
+    grid-template-columns: auto minmax(44px, 1fr) auto;
+    align-items: center;
+    gap: 6px;
+  }
+  .relight-sections .relight-param-head {
+    display: contents;
+  }
+  .relight-sections .relight-param-num {
+    grid-column: 3;
+    grid-row: 1;
+  }
+  .relight-sections .relight-param input[type="range"] {
+    grid-column: 2;
+    grid-row: 1;
+  }
+}
+
+.relight-stage .relight-photo {
+  width:min(100%,var(--photo-width),calc(36vh * var(--relight-aspect)));
+  aspect-ratio:var(--relight-aspect);
+}
+.relight-stage .relight-photo canvas {width:100%;height:100%;max-height:none}
+
+.relight-viewport { position:relative; overflow:hidden; width:100%; height:36vh; background:#101114 }
+.relight-fs-canvas-frame .relight-viewport { height:100% }
+.relight-viewport > canvas { position:absolute; inset:0; width:100%; height:100%; pointer-events:none }
+.relight-viewport > div.relight-photo { position:absolute; margin:0; max-width:none; max-height:none; background:transparent }

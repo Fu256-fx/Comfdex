@@ -5,6 +5,7 @@ import {
 } from "../core/natural-color";
 import type {
   NaturalColorResult,
+  ResultLayerInput,
   ResultWriteOptions,
   NaturalColorReference,
 } from "../core/natural-color";
@@ -16,7 +17,8 @@ import {
   defaultImageInput,
   to8BitPixels,
 } from "../core/image-input";
-import { decodePng, prepareResult } from "../core/image-result";
+import { decodePng, prepareResult, type RgbaImage } from "../core/image-result";
+import { extractScreenLayer } from "../core/layer-extract";
 import { outpaintMask } from "../core/outpaint-mask";
 import {
   restoreWorkflowOutputSize,
@@ -28,6 +30,7 @@ import {
   hasMissingOutfitReference,
   parseWorkflowDocument,
   prepareBasicWorkflow,
+  PS_BLEND_MODES,
   selectWorkflowProfile,
   updateWorkflowInput,
 } from "../core/workflow-document";
@@ -36,7 +39,7 @@ import { JobProgress } from "../services/job-progress";
 import { tools } from "../ui/catalog";
 import { inspectDocument, readInput, uploadCapture } from "./images";
 import type { PixelCapture } from "./images";
-import { writeResult } from "./write-result";
+import { writeResult, writeResultLayers } from "./write-result";
 import type { ImageCache } from "./image-cache";
 import type {
   ApiWorkflow,
@@ -45,11 +48,17 @@ import type {
   Bounds,
   NodeCatalog,
   GeneratedAsset,
+  PsBlendMode,
+  WorkflowOutputLayerSpec,
 } from "../types";
 
 import { checkRollback, withPhotoshop } from "./photoshop-queue";
 
 type ColorOptions = () => Promise<boolean | ResultWriteOptions>;
+interface NativeJobContext {
+  capture?: Pick<PixelCapture, "document" | "region">;
+  naturalColor: boolean;
+}
 const finished = (job: BasicJob) =>
   ["completed", "cancelled", "failed"].includes(job.status);
 
@@ -114,7 +123,15 @@ export class BasicJobs {
     await entry.ready;
     return entry.get();
   }
-  private add(request: BasicJobRequest) {
+  async enqueueNative(request: BasicJobRequest, context: NativeJobContext) {
+    const entry = this.add(request, context);
+    await entry.ready;
+    return entry.get();
+  }
+  getById(id: string) {
+    return this.entries.get(id)?.get();
+  }
+  private add(request: BasicJobRequest, native?: NativeJobContext) {
     for (const entry of this.entries.values())
       if (request.requestId === entry.job.requestId) return entry;
     checkRollback(this.photoshop);
@@ -123,6 +140,7 @@ export class BasicJobs {
       this.sessionId,
       this.cache,
       this.naturalColorEnabled,
+      native,
     );
     entry.prepare(request);
     this.entries.set(entry.job.id, entry);
@@ -204,6 +222,10 @@ export class LocalJob {
   private croppedOutput = false;
   private wholeDocumentOutput = false;
   private outputNode?: string;
+  private outputLayers?: WorkflowOutputLayerSpec[];
+  private outputGroup?: string | boolean;
+  private preparedLayers?: ResultLayerInput[];
+  private sourceBaseImage?: RgbaImage;
   private losslessWorkflow = false;
   private preserveSceneColor = false;
   private workflowCanvas?: unknown;
@@ -234,6 +256,7 @@ export class LocalJob {
     private sessionId: string,
     private cache?: ImageCache,
     private naturalColorEnabled: ColorOptions = async () => false,
+    private native?: NativeJobContext,
   ) {}
   get(): BasicJob {
     return { ...this.job };
@@ -247,7 +270,8 @@ export class LocalJob {
   private async colorWriteOptions(): Promise<ResultWriteOptions> {
     if (this.preserveSceneColor) return { naturalColor: false };
     const value = await this.naturalColorEnabled();
-    return typeof value === "boolean" ? { naturalColor: value } : value;
+    const options = typeof value === "boolean" ? { naturalColor: value } : value;
+    return this.native ? { ...options, naturalColor: this.native.naturalColor } : options;
   }
   canWriteSdppp(): boolean {
     return (
@@ -291,13 +315,40 @@ export class LocalJob {
           (typeof value.value === "number" && !Number.isFinite(value.value)),
       ) ||
       (request.workflowInputNodes !== undefined &&
-        !Array.isArray(request.workflowInputNodes))
+        !Array.isArray(request.workflowInputNodes)) ||
+      (request.workflowOutputLayers !== undefined &&
+        (!Array.isArray(request.workflowOutputLayers) ||
+          request.workflowOutputLayers.length > 32 ||
+          request.workflowOutputLayers.some(
+            (spec) =>
+              !spec ||
+              typeof spec.nodeId !== "string" ||
+              !spec.nodeId.trim() ||
+              (spec.name !== undefined &&
+                (typeof spec.name !== "string" || spec.name.length > 120)) ||
+              (spec.blendMode !== undefined &&
+                !PS_BLEND_MODES.has(spec.blendMode as PsBlendMode)) ||
+              (spec.opacity !== undefined &&
+                (typeof spec.opacity !== "number" ||
+                  !Number.isFinite(spec.opacity) ||
+                  spec.opacity < 0 ||
+                  spec.opacity > 100)) ||
+              (spec.extractMode !== undefined &&
+                spec.extractMode !== "screen-diff"),
+          ))) ||
+      (request.workflowOutputGroup !== undefined &&
+        typeof request.workflowOutputGroup !== "boolean" &&
+        (typeof request.workflowOutputGroup !== "string" ||
+          request.workflowOutputGroup.length > 120))
     )
       throw new AppError("TASK_INPUT", "运行参数不完整，请重新读取工作流。");
     request = {
       ...request,
       values: request.values.map((value) => ({ ...value })),
       workflowInputNodes: request.workflowInputNodes?.slice(),
+      workflowOutputLayers: request.workflowOutputLayers?.map((spec) => ({
+        ...spec,
+      })),
     };
     const preparedWorkflow = ["workflow", "relight", "glow"].includes(request.toolId);
     if (request.workflowText !== undefined && !preparedWorkflow)
@@ -306,7 +357,8 @@ export class LocalJob {
       preparedWorkflow && request.losslessWorkflow === true;
     // Selection is an input requirement, independent of the user's color preference.
     this.preserveSceneColor =
-      preparedWorkflow && request.workflowPreserveColor === true;
+      ["atmosphere", "white-studio"].includes(request.toolId) ||
+      (preparedWorkflow && request.workflowPreserveColor === true);
     this.job = {
       id: createUuid(),
       requestId: request.requestId,
@@ -340,7 +392,7 @@ export class LocalJob {
           ["remove", "outpaint"].includes(request.toolId)
             ? "document"
             : "selection",
-      });
+      }, false, ["atmosphere", "white-studio"].includes(request.toolId));
       this.captured = captured;
       this.target = captureBounds(captured.document, defaultImageInput());
       this.outputRegion = captured.region;
@@ -390,6 +442,8 @@ export class LocalJob {
     this.action = undefined;
     this.captured = undefined;
     this.result = undefined;
+    this.preparedLayers = undefined;
+    this.sourceBaseImage = undefined;
     this.retryAction = undefined;
     this.batch = undefined;
     this.workflowCanvas = undefined;
@@ -510,7 +564,15 @@ export class LocalJob {
         (typeof value.value === "number" && !Number.isFinite(value.value))
       )
         throw new AppError("TASK_CONTROL", "节点参数类型不匹配。");
-      if (control?.options && !control.options.includes(String(value.value)))
+      const isDynamicImage =
+        ["LoadImage", "ComfdexLoadImage16"].includes(
+          graph[value.nodeId]?.class_type,
+        ) && value.field === "image";
+      if (
+        !isDynamicImage &&
+        control?.options &&
+        !control.options.includes(String(value.value))
+      )
         throw new AppError(
           "TASK_CONTROL",
           "参数选项已变化，请重新读取工作流。",
@@ -523,6 +585,22 @@ export class LocalJob {
       );
     }
     const active = selectWorkflowProfile(graph, profile);
+    const declaredOutputs = request.workflowOutputLayers?.length
+      ? request.workflowOutputLayers
+      : document.descriptor.outputs;
+    if (declaredOutputs?.length) {
+      const matched = declaredOutputs.filter((spec) =>
+        ["SaveImage", "ComfdexSaveImage16", "PreviewImage"].includes(
+          active[spec.nodeId]?.class_type,
+        ),
+      );
+      if (matched.length) this.outputLayers = matched.map((spec) => ({ ...spec }));
+    }
+    if (request.workflowOutputGroup !== undefined) {
+      this.outputGroup = request.workflowOutputGroup;
+    } else if (document.descriptor.outputGroup !== undefined) {
+      this.outputGroup = document.descriptor.outputGroup;
+    }
     if (tool.id === "outfit" && hasMissingOutfitReference(active, controls))
       throw new AppError("OUTFIT_REFERENCE", "请先选择服装参考图。");
     const selectionOutpaint =
@@ -570,6 +648,14 @@ export class LocalJob {
           captured.image[i + 3] = 255;
         }
       }
+    }
+    if (this.outputLayers?.some((spec) => spec.extractMode === "screen-diff")) {
+      this.sourceBaseImage = this.alignResult({
+        width: captured.region.width,
+        height: captured.region.height,
+        pixels: captured.image.slice(),
+        ...(captured.image16 ? { pixels16: captured.image16.slice() } : {}),
+      });
     }
     const input = await uploadCapture(captured, client, this.cache);
     graph = bindCapturedInput(
@@ -751,9 +837,14 @@ export class LocalJob {
       this.outputRegion = this.target;
       this.croppedOutput = true;
     }
-    for (const node of Object.values(graph))
-      if (["SaveImage", "ComfdexSaveImage16"].includes(node.class_type))
-        node.inputs.filename_prefix = `Comfdex/${tool.id}`;
+    for (const [id,node] of Object.entries(graph))
+      if (["SaveImage", "ComfdexSaveImage16"].includes(node.class_type)) {
+        if (tool.id==="atmosphere" && this.outputLayers?.length && !this.outputLayers.some(layer=>layer.nodeId===id)){
+          delete graph[id];
+          continue;
+        }
+        node.inputs.filename_prefix = `Comfdex/${tool.id}${this.outputLayers?.length ? "/"+id.replace(/[^a-z0-9_-]/gi,"_") : ""}`;
+      }
     await this.submit(graph, catalog, client, tool.name);
   }
   private async prepareCustom(request: BasicJobRequest) {
@@ -783,18 +874,29 @@ export class LocalJob {
         "TASK_IMAGE",
         "请选择有效的 LoadImage 作为 PS 图片入口。",
       );
-    if (request.workflowOutputNode || !this.losslessWorkflow) {
+    const allowedOutputs = [
+      "SaveImage",
+      "ComfdexSaveImage16",
+      ...(this.losslessWorkflow ? ["PreviewImage"] : []),
+    ];
+    if (request.workflowOutputLayers?.length) {
+      for (const spec of request.workflowOutputLayers) {
+        if (!allowedOutputs.includes(graph[spec.nodeId]?.class_type))
+          throw new AppError("OUTPUT_FORMAT", "多图层输出需要指向有效的 SaveImage 节点。");
+      }
+      this.outputLayers = request.workflowOutputLayers.map((spec) => ({ ...spec }));
+    }
+    this.outputGroup = request.workflowOutputGroup;
+    const effectiveOutputNode =
+      request.workflowOutputNode ?? this.outputLayers?.[0]?.nodeId;
+    if (!this.native && (effectiveOutputNode || !this.losslessWorkflow)) {
       if (
-        !request.workflowOutputNode ||
-        ![
-          "SaveImage",
-          "ComfdexSaveImage16",
-          ...(this.losslessWorkflow ? ["PreviewImage"] : []),
-        ].includes(graph[request.workflowOutputNode]?.class_type)
+        !effectiveOutputNode ||
+        !allowedOutputs.includes(graph[effectiveOutputNode]?.class_type)
       )
         throw new AppError("OUTPUT_FORMAT", "请选择 SaveImage 作为回传输出。");
     }
-    this.outputNode = request.workflowOutputNode;
+    this.outputNode = effectiveOutputNode;
     if (
       request.workflowPrimaryInputNode &&
       !["LoadImage", "ComfdexLoadImage16"].includes(
@@ -812,6 +914,13 @@ export class LocalJob {
       );
     this.action = () => this.runCustom(request, graph, inputNodes, primary);
     if (this.losslessWorkflow && !this.outputNode) return;
+    if (this.native?.capture) {
+      const { document, region } = this.native.capture;
+      this.captured = { document, region, image: new Uint8Array() };
+      this.target = region;
+      this.outputRegion = region;
+      return;
+    }
     this.wholeDocumentOutput = request.workflowOutputRange === "document";
     if (
       this.wholeDocumentOutput &&
@@ -852,7 +961,7 @@ export class LocalJob {
         ) ||
         area.width <= 0 ||
         area.height <= 0 ||
-        area.width * area.height > 100000000
+        area.width * area.height > 160_000_000
       )
         throw new AppError(
           "PS_DOCUMENT_CHANGED",
@@ -875,7 +984,7 @@ export class LocalJob {
               : "selection",
         },
         request.workflowSelectionRequired,
-        this.wholeDocumentOutput,
+        this.wholeDocumentOutput || request.preserve16Bit === true,
       );
     }
     this.captured = captured;
@@ -884,6 +993,36 @@ export class LocalJob {
         ? { ...captured.region }
         : captureBounds(captured.document, defaultImageInput());
     this.outputRegion = captured.region;
+    if (this.outputLayers?.some((spec) => spec.extractMode === "screen-diff")) {
+      if (captured.image.length || captured.image16?.length) {
+        this.sourceBaseImage = this.alignResult({
+          width: captured.region.width,
+          height: captured.region.height,
+          pixels: captured.image.slice(),
+          ...(captured.image16 ? { pixels16: captured.image16.slice() } : {}),
+        });
+      } else {
+        const baseCapture = await readInput(
+          this.photoshop,
+          this.sessionId,
+          { kind: "document", range: "document", mask: "none" },
+          false,
+          request.preserve16Bit === true,
+        );
+        if (baseCapture.document.id !== captured.document.id) {
+          throw new AppError(
+            "PS_DOCUMENT_CHANGED",
+            "取图来源已变化，请回到原文档并重新取图后运行。",
+          );
+        }
+        this.sourceBaseImage = this.alignResult({
+          width: baseCapture.region.width,
+          height: baseCapture.region.height,
+          pixels: baseCapture.image,
+          ...(baseCapture.image16 ? { pixels16: baseCapture.image16 } : {}),
+        });
+      }
+    }
   }
   private async runCustom(
     request: BasicJobRequest,
@@ -898,6 +1037,8 @@ export class LocalJob {
     this.client = client;
     const catalog = await client.getNodes();
     await this.checkpoint();
+    if (this.native && this.outputNode && !catalog[graph[this.outputNode]?.class_type]?.output_node)
+      throw new AppError("OUTPUT_FORMAT", "请选择能生成图片文件的 ComfyUI 输出节点。");
     if (this.losslessWorkflow && !this.outputNode)
       return this.submit(graph, catalog, client, "自定义工作流");
     const label =
@@ -915,7 +1056,15 @@ export class LocalJob {
       captured.image16 = undefined;
     }
     if (inputNodes.length) {
-      const input = await uploadCapture(captured, client, this.cache);
+      if (this.outputLayers?.some((spec) => spec.extractMode === "screen-diff")) {
+      this.sourceBaseImage = this.alignResult({
+        width: captured.region.width,
+        height: captured.region.height,
+        pixels: captured.image.slice(),
+        ...(captured.image16 ? { pixels16: captured.image16.slice() } : {}),
+      });
+    }
+    const input = await uploadCapture(captured, client, this.cache);
       for (const id of new Set(inputNodes)) {
         const previousMask = graph[id]._meta?.comfdex_mask;
         const maskNode = graph[`comfdex_mask_${id}`];
@@ -935,32 +1084,46 @@ export class LocalJob {
     graph = selectWorkflowProfile(graph, undefined, {
       preserveBranches: this.losslessWorkflow,
     });
-    if (this.losslessWorkflow || this.wholeDocumentOutput)
-      graph = restoreWorkflowOutputSize(
-        graph,
-        primary,
-        this.outputNode,
-        catalog,
-        this.wholeDocumentOutput || request.workflowPreserveAlpha === true,
-        this.wholeDocumentOutput ||
-          request.toolId === "relight" ||
-          request.toolId === "glow",
-      );
+    const targetOutputIds = this.outputLayers?.length
+      ? [...new Set(this.outputLayers.map((spec) => spec.nodeId))]
+      : this.outputNode
+        ? [this.outputNode]
+        : [];
+    if (this.losslessWorkflow || this.wholeDocumentOutput) {
+      for (const outputId of targetOutputIds) {
+        graph = restoreWorkflowOutputSize(
+          graph,
+          primary,
+          outputId,
+          catalog,
+          this.wholeDocumentOutput || request.workflowPreserveAlpha === true,
+          this.wholeDocumentOutput ||
+            request.toolId === "relight" ||
+            request.toolId === "glow",
+        );
+      }
+    }
     if (
       ((request.toolId === "relight" || request.toolId === "glow") &&
         request.preserve16Bit) ||
+      (this.native && request.preserve16Bit) ||
       (this.wholeDocumentOutput && received16Bit)
-    )
-      graph = upgradeRelightGraphTo16Bit(
-        graph,
-        primary,
-        this.outputNode,
-        catalog,
-      );
+    ) {
+      for (const outputId of targetOutputIds) {
+        graph = upgradeRelightGraphTo16Bit(
+          graph,
+          primary,
+          outputId,
+          catalog,
+        );
+      }
+    }
     // Custom graphs keep their processing nodes and additional references.
     // Only explicit PS inputs and the owned output filename are replaced.
-    if (!this.losslessWorkflow)
-      graph[this.outputNode!].inputs.filename_prefix = "Comfdex/workflow";
+    if (!this.losslessWorkflow) {
+      for (const outputId of targetOutputIds)
+        graph[outputId].inputs.filename_prefix = "Comfdex/workflow";
+    }
     await this.checkpoint();
     await this.submit(graph, catalog, client, label);
   }
@@ -1069,6 +1232,131 @@ export class LocalJob {
         outputs = await client.getOutputs(promptId);
       }
       await this.checkpoint();
+      if (this.outputLayers?.length || this.outputGroup) {
+        const allowTemp = this.losslessWorkflow;
+        const resolvedItems: {
+          asset: GeneratedAsset;
+          name: string;
+          blendMode?: PsBlendMode;
+          opacity?: number;
+          extractMode?: "screen-diff";
+        }[] = [];
+        if (this.outputLayers?.length) {
+          for (const spec of this.outputLayers) {
+            const matched = outputs.filter(
+              (item) =>
+                (item.type === "output" || (allowTemp && item.type === "temp")) &&
+                /\.png$/i.test(item.filename) &&
+                item.nodeId === spec.nodeId,
+            );
+            if (!matched.length)
+              throw new AppError(
+                "OUTPUT_FORMAT",
+                "回写需要 SaveImage 输出 PNG 图片。",
+              );
+            const baseName = spec.name?.trim() || `Comfdex · ${label}`;
+            matched.forEach((asset, index) => {
+              resolvedItems.push({
+                asset,
+                name:
+                  matched.length > 1 ? `${baseName} ${index + 1}` : baseName,
+                blendMode: spec.blendMode,
+                opacity: spec.opacity,
+                extractMode: spec.extractMode,
+              });
+            });
+          }
+        } else {
+          const matched = outputs.filter(
+            (item) =>
+              (item.type === "output" || (allowTemp && item.type === "temp")) &&
+              /\.png$/i.test(item.filename) &&
+              (!this.outputNode || item.nodeId === this.outputNode),
+          );
+          if (!matched.length)
+            throw new AppError(
+              "OUTPUT_FORMAT",
+              "回写需要 SaveImage 输出 PNG 图片。",
+            );
+          matched.forEach((asset, index) => {
+            resolvedItems.push({
+              asset,
+              name:
+                matched.length > 1
+                  ? `${label} · 图层 ${index + 1}`
+                  : `Comfdex · ${label}`,
+            });
+          });
+        }
+        this.job.output = resolvedItems[0].asset;
+        if (this.losslessWorkflow)
+          this.job.workflowOutputs = await client.getWorkflowResult(promptId);
+        const groupName =
+          typeof this.outputGroup === "string"
+            ? this.outputGroup.trim() || `Comfdex · ${label}`
+            : this.outputGroup === true
+              ? `Comfdex · ${label}`
+              : undefined;
+        if (resolvedItems.length === 1 && !groupName) {
+          const single = resolvedItems[0];
+          this.state("downloading", "正在下载并对齐结果…");
+          const bytes = await client.download(single.asset);
+          await this.checkpoint();
+          await this.cache?.write(bytes, `comfdex-${this.job.id}-result.png`);
+          const region = this.outputRegion;
+          const decoded = decodePng(
+            bytes,
+            region ? { width: region.width, height: region.height } : undefined,
+          );
+          const aligned = this.alignResult(decoded);
+          this.result =
+            single.extractMode === "screen-diff" && this.sourceBaseImage
+              ? extractScreenLayer(this.sourceBaseImage, aligned)
+              : aligned;
+          const layerOverride = {
+            name: single.name,
+            blendMode: single.blendMode,
+            opacity: single.opacity,
+          };
+          this.retryAction = () => this.write(label, layerOverride);
+          await this.write(label, layerOverride);
+          return;
+        }
+        const prepared: ResultLayerInput[] = [];
+        const region = this.outputRegion;
+        for (let i = 0; i < resolvedItems.length; i++) {
+          await this.checkpoint();
+          this.state(
+            "downloading",
+            `正在下载并对齐第 ${i + 1} / ${resolvedItems.length} 个图层…`,
+          );
+          const item = resolvedItems[i];
+          const bytes = await client.download(item.asset);
+          await this.checkpoint();
+          await this.cache?.write(
+            bytes,
+            `comfdex-${this.job.id}-result-${i + 1}.png`,
+          );
+          const decoded = decodePng(
+            bytes,
+            region ? { width: region.width, height: region.height } : undefined,
+          );
+          const aligned = this.alignResult(decoded);
+          prepared.push({
+            image:
+              item.extractMode === "screen-diff" && this.sourceBaseImage
+                ? extractScreenLayer(this.sourceBaseImage, aligned)
+                : aligned,
+            name: item.name,
+            blendMode: item.blendMode,
+            opacity: item.opacity,
+          });
+        }
+        this.preparedLayers = prepared;
+        this.retryAction = () => this.writeLayerStack(label, groupName);
+        await this.writeLayerStack(label, groupName);
+        return;
+      }
       const selectedOutputs = outputs.filter(
         (output) =>
           (output.type === "output" ||
@@ -1221,11 +1509,60 @@ export class LocalJob {
     this.batch = undefined;
     this.retryAction = undefined;
   }
-  private async write(label: string) {
+  private async writeLayerStack(label: string, groupName?: string) {
+    await this.checkpoint();
+    const layers = this.preparedLayers;
+    if (!layers?.length)
+      throw new AppError("PS_WRITE", "没有可回写的图层数据。");
+    this.state(
+      "writing",
+      groupName
+        ? `正在回写图层组「${groupName}」（共 ${layers.length} 层）…`
+        : `正在回写 ${layers.length} 个图层…`,
+    );
+    try {
+      const written = await writeResultLayers(
+        this.photoshop,
+        this.sessionId,
+        this.captured!.document,
+        this.target!,
+        layers,
+        groupName,
+      );
+      this.job.layerIds = written.layerIds;
+      this.job.layerId =
+        written.groupId ?? written.layerIds[written.layerIds.length - 1];
+      this.state(
+        "completed",
+        groupName
+          ? `已回传图层组「${groupName}」（共 ${written.layerIds.length} 层）。`
+          : `已回传 ${written.layerIds.length} 个图层（${label}）。`,
+      );
+      this.preparedLayers = undefined;
+      this.captured = undefined;
+      this.retryAction = undefined;
+    } catch (error) {
+      this.state("write-pending", readableError(error));
+      if (error instanceof AppError && error.code === "PS_ROLLBACK")
+        this.job.canRetry = false;
+    }
+  }
+  private async write(
+    label: string,
+    layerOverride?: {
+      name?: string;
+      blendMode?: PsBlendMode;
+      opacity?: number;
+    },
+  ) {
     await this.checkpoint();
     this.state("writing", "正在写入原位置的新图层…");
     try {
-      const colorOptions = await this.colorWriteOptions();
+      const nonNormalBlend =
+        Boolean(layerOverride?.blendMode) && layerOverride?.blendMode !== "normal";
+      const colorOptions = nonNormalBlend
+        ? { naturalColor: false }
+        : await this.colorWriteOptions();
       let image = this.result!;
       let outpaintOptions: ResultWriteOptions = {};
       if (this.job.toolId === "outpaint" && colorOptions.naturalColor) {
@@ -1311,10 +1648,16 @@ export class LocalJob {
         this.captured!.document,
         this.target!,
         image,
-        `Comfdex · ${label}`,
+        layerOverride?.name ?? `Comfdex · ${label}`,
         {
           ...colorOptions,
           ...outpaintOptions,
+          ...(layerOverride?.blendMode
+            ? { blendMode: layerOverride.blendMode }
+            : {}),
+          ...(layerOverride?.opacity !== undefined
+            ? { opacity: layerOverride.opacity }
+            : {}),
           onNaturalColor: (result) => {
             color = result;
             this.recordNaturalColor(result);

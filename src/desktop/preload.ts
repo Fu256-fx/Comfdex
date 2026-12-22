@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from "electron";
 
 contextBridge.exposeInMainWorld("comfdexDesktop", true);
 contextBridge.exposeInMainWorld("comfdexDesktopWindow", {
+  setFullscreen: (enabled:boolean) => ipcRenderer.invoke("comfdex:fullscreen", enabled),
   alwaysOnTop: (enabled?: boolean): Promise<boolean> =>
     ipcRenderer.invoke("comfdex:always-on-top", enabled),
   syncTitleBar: (palette: {

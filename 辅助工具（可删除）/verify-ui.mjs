@@ -48,6 +48,22 @@ try {
   await page.getByRole("button", { name: "切换至 PS 蓝 主题", exact: true }).click();
   await page.getByRole("button", { name: "设置", exact: true }).click();
   assert.equal(await page.getByLabel("API 地址", { exact: true }).inputValue(), "https://api.deepseek.com/v1");
+  await page.getByRole("tab", { name: "偏好" }).click();
+  await page.getByRole("heading", { name: "自然校色 v1.8.3" }).waitFor();
+  const colorMode = page.getByLabel("校色方式", { exact: true });
+  assert.equal(await colorMode.inputValue(), "precisionCurves");
+  await colorMode.selectOption("deepMatch");
+  assert.equal(await page.getByLabel("色彩强度", { exact: true }).count(), 0);
+  await page.getByRole("button", { name: "保存校色设置" }).click();
+  await page.getByText("偏好已保存。", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "关闭设置", exact: true }).click();
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await page.getByRole("tab", { name: "偏好" }).click();
+  assert.equal(await colorMode.inputValue(), "deepMatch");
+  await page.getByRole("button", { name: "恢复校色默认值" }).click();
+  await page.getByLabel("明暗强度", { exact: true }).waitFor();
+  assert.equal(await colorMode.inputValue(), "precisionCurves");
+  checks.push("Natural color 1.8.3 exposes deep matching, persists the choice and restores precision curves");
   await page.getByRole("button", { name: "关闭设置", exact: true }).click();
   checks.push("The logo shows the corrected Easter egg and the default DeepSeek profile uses /v1");
   assert.deepEqual(await page.getByRole("tab").allTextContents(), [
@@ -57,13 +73,14 @@ try {
     "云端生图",
   ]);
   assert.equal(await page.getByRole("tab", { name: /AI 编辑/ }).count(), 0);
-  assert.equal(await page.locator(".tool-card").count(), 8);
+  assert.equal(await page.locator(".tool-card").count(), 10);
+  await page.locator('[data-tool-id="white-studio"]').getByText("吻君 · 一键白棚").waitFor();
   assert.deepEqual(
     await page.locator(".tool-grid > li").evaluateAll((rows) => rows.map((row) => {
       const style = getComputedStyle(row);
       return [style.animationName, Math.round(parseFloat(style.animationDelay) * 1000)];
     })),
-    Array.from({ length: 8 }, (_, index) => ["list-item-in", 28 * index]),
+    Array.from({ length: 10 }, (_, index) => ["list-item-in", 28 * index]),
   );
   await page.getByRole("button", { name: /二次打光.*待匹配/ }).click();
   assert.equal(await page.getByRole("button", { name: "打开打光预览" }).isDisabled(), true);
@@ -73,7 +90,7 @@ try {
   assert.equal(await page.locator(".workflow-actions button").getByText("二次打光", { exact: true }).count(), 0);
   await tab("基础编辑", "基础编辑");
   checks.push(
-    "Eight basic tools share the same staggered entry, with relight and glow listed in Basic Editing",
+    "Ten basic tools share the same staggered entry, including the white studio",
   );
   for (const [width, height] of [
     [320, 400],
@@ -175,6 +192,7 @@ try {
   await page.getByRole("button", { name: "自定义", exact: true }).click();
   const editor = page.getByRole("dialog", { name: "新建 SKILL" });
   await editor.waitFor();
+  assert.equal(await page.locator("dialog:modal").count(),0);
   await page.getByLabel("SKILL 名称", { exact: true }).fill("UI 测试模板");
   await page.getByLabel("SKILL 内容", { exact: true }).fill("以摄影写实表现画面。");
   const saveSkill = editor.getByRole("button", { name: "保存 SKILL", exact: true });
@@ -270,10 +288,10 @@ try {
   await page.getByLabel("API 地址", { exact: true }).fill("https://api.example.invalid/v1");
   await page.getByRole("combobox", { name: "模型 ID", exact: true }).fill("test-model");
   await page.getByRole("button", { name: "保存", exact: true }).click();
-  await page.getByRole("status").filter({ hasText: "配置已保存" }).waitFor();
+  await page.getByRole("status").filter({ hasText: /^已保存$/ }).waitFor();
   await page.getByLabel("模型用途", { exact: true }).selectOption("image-generate");
   await page.getByRole("button", { name: "保存", exact: true }).click();
-  await page.getByRole("status").filter({ hasText: "配置已保存" }).waitFor();
+  await page.getByRole("status").filter({ hasText: /^已保存$/ }).waitFor();
   const persisted = await page.evaluate(() =>
     localStorage.getItem("comfdex.preview.v1"),
   );
@@ -429,6 +447,10 @@ try {
     await connectionDialog.getByRole("tab", { name: "ComfyUI", exact: true }).getAttribute("aria-selected"),
     "true",
   );
+  assert.equal(await native.locator(".app-header").getByText(/秋叶/).count(), 0);
+  await connectionDialog.getByRole("button", {name:"启动并连接秋叶"}).waitFor();
+  assert.equal(await connectionDialog.getByLabel("服务地址").isVisible(), false);
+  await connectionDialog.getByText("手动连接", {exact:true}).click();
   await connectionDialog.getByRole("button", { name: "连接 ComfyUI", exact: true }).click();
   await connectionDialog.getByRole("status").filter({ hasText: "已读取 1 种节点" }).waitFor();
   await connectionDialog.getByRole("button", { name: "关闭设置", exact: true }).click();
@@ -577,6 +599,21 @@ try {
         if (op === "api.key.status") return reply({ configured: true });
         if (op === "tasks.list") return reply({ local: [], cloud: [] });
         if (op === "state.load") return reply(config);
+        if (op === "state.patch") {
+          window.patches ??= [];
+          window.patches.push(payload);
+          config.config = {...config.config, ...payload.config};
+          return reply({favorites:[],basicTools:[],basicWorkflows:{},presets:[],...config});
+        }
+        if (op === "api.models" && payload.id.startsWith("cli:")) {
+          window.probes ??= [];
+          window.probes.push(payload.id);
+          const ids = payload.id === "cli:agy" ? ["gemini-neon-high","gemini-neon-xhigh","gemini-neon-medium","gemini-neon-low","gemini-carbon-high","gemini-carbon-medium","gemini-carbon-low"] :
+            payload.id === "cli:codex" ? ["gpt-astra"] : [];
+          return reply({models:ids.map(id=>({id,label:id,capabilities:["chat","vision"]}))});
+        }
+        if (op === "cli.detect") return reply([{engine:"agy",path:"D:/sample/agy.exe"}]);
+        if (op === "network.test") return reply({connected:true});
         if (op === "chat.load")
           return reply(
             JSON.parse(sessionStorage.getItem("mock-chat")) ?? history,
@@ -603,7 +640,7 @@ try {
         }
         if (op === "chat.image")
           return reply({ dataUrl: sessionStorage.getItem("mock-chat-image") });
-        if (op === "api.chat") {
+        if (op === "api.chat" || op === "agent.run") {
           window.latestChatId = id;
           window.chatRequests.push(payload);
           window.chatProgress = (progress) =>
@@ -638,7 +675,8 @@ try {
   await chatPage.getByRole("tab", { name: /AI Agent/ }).click();
   await chatPage.getByRole("heading", { name: "AI Agent", exact: true }).waitFor();
   assert.deepEqual(await headerStyle(), workflowHeading);
-  await chatPage.getByText("SKILL 未记录", { exact: true }).waitFor();
+  await chatPage.getByText("旧版用户消息", { exact: true }).waitFor();
+  assert.equal(await chatPage.getByText("SKILL 未记录").count(), 0);
   const input = chatPage.getByLabel("对话输入");
   const sendChat = chatPage.getByRole("button", { name: "发送消息" });
   const thinkingLevel = chatPage.getByRole("combobox", { name: "思考强度" });
@@ -683,8 +721,8 @@ try {
   assert.deepEqual(await chatPage.evaluate(() => window.droppedChatImage), {
     name: "comfdex-chat-00000000-0000-0000-0000-000000000042.png",
     label: "外部照片.jpg",
-    width: 1536,
-    height: 24,
+    width: 2048,
+    height: 32,
     cacheId: "chat-cache",
   });
   checks.push(
@@ -703,6 +741,9 @@ try {
     ),
     ["comfdex-chat-00000000-0000-0000-0000-000000000042.png"],
   );
+  assert.equal(await chatPage.evaluate(() => window.chatRequests[0].autoReconnect), true);
+  await chatPage.evaluate(() => window.chatProgress({ phase: "reconnect", attempt: 2, max: 5 }));
+  await chatPage.getByText("正在重连 2/5", {exact:true}).waitFor();
   await chatPage.evaluate(() => window.chatProgress({ phase: "thinking" }));
   await chatPage.getByText("模型正在推理", { exact: true }).waitFor();
   await chatPage.evaluate(() =>
@@ -755,7 +796,7 @@ try {
   await chatPage.locator(".chat-live-reply").getByText("已经收到了").waitFor();
   await chatPage.evaluate(() => window.finishChat(true));
   await chatPage
-    .getByText("回复中断 · 已保留收到的文字", { exact: true })
+    .getByText(/^回复中断(?: · .+)?$/)
     .waitFor();
   await chatPage.waitForFunction(() => {
     const entries = JSON.parse(
@@ -802,7 +843,7 @@ try {
     .waitFor();
   await stop.click();
   await chatPage
-    .getByText("已停止回复，已收到的文字已保留。", { exact: true })
+    .getByText("已停止，保留已有回复。", { exact: true })
     .waitFor();
   await chatPage.evaluate(() => window.finishChat(false));
   assert.equal(
@@ -823,7 +864,7 @@ try {
   await chatPage.reload();
   await chatPage.getByRole("tab", { name: /AI Agent/ }).click();
   await chatPage
-    .getByText("回复中断 · 已保留收到的文字", { exact: true })
+    .getByText(/^回复中断(?: · .+)?$/)
     .waitFor();
   const recovered = chatPage
     .locator(".chat-message.user")
@@ -834,6 +875,142 @@ try {
   checks.push(
     "Any model shows per-message thinking controls, defaults to high on the next send and restores a prior message choice on edit",
   );
+  const openSkills = chatPage.getByRole("button",{name:"SKILL",exact:true});
+  await openSkills.click();
+  const options = chatPage.locator(".chat-skill-use");
+  await options.nth(1).click();
+  await options.nth(2).click();
+  await options.nth(1).click();
+  await chatPage.getByText("已选 2",{exact:true}).waitFor();
+  await chatPage.getByRole("button",{name:"完成",exact:true}).click();
+  const chips = chatPage.locator(".chat-skill-chip");
+  const titles = await chips.locator("span").allTextContents();
+  assert.equal(titles.length,2);
+  await input.fill("组合测试");
+  await sendChat.click();
+  await chatPage.waitForFunction(() => window.chatRequests.length === 1);
+  const combined = await chatPage.evaluate(() => window.chatRequests.at(-1).messages[0].text);
+  assert.ok(combined.includes("请保留肤色。"));
+  assert.ok(combined.indexOf(titles[0]) >= 0 && combined.indexOf(titles[1]) > combined.indexOf(titles[0]));
+  await chatPage.evaluate(() => window.finishChat(false));
+  await sendChat.waitFor();
+  await chatPage.reload();
+  await chatPage.getByRole("tab", { name: /AI Agent/ }).click();
+  const multi = chatPage.locator(".chat-message.user").filter({hasText:"组合测试"});
+  await multi.getByRole("button", { name: "编辑并重发" }).click();
+  assert.deepEqual(await chips.locator("span").allTextContents(),titles);
+  await chatPage.setViewportSize({width:320,height:520});
+  await openSkills.click();
+  await chatPage.screenshot({path:path.join(output,"Skill_320.png"),animations:"disabled"});
+  await chatPage.getByRole("button",{name:"完成",exact:true}).click();
+  await chips.first().getByRole("button").click();
+  assert.deepEqual(await chips.locator("span").allTextContents(),titles.slice(1));
+  await openSkills.click();
+  await options.first().click();
+  await chatPage.getByRole("button",{name:"填入所选",exact:true}).click();
+  assert.equal(await chips.count(),0);
+  assert.ok((await input.inputValue()).startsWith("组合测试\n\n"));
+  assert.ok((await input.inputValue()).endsWith("请保留肤色。"));
+  await chatPage.setViewportSize({width:420,height:720});
+  checks.push("Multi-SKILL selection, ordering, snapshots, reload, editing and independent removal");
+  await chatPage.getByRole("button",{name:"设置",exact:true}).click();
+  await chatPage.getByRole("tab",{name:"本地 CLI"}).click();
+  await chatPage.getByLabel("启用本地 CLI").check();
+  await chatPage.getByRole("button",{name:/AGY/}).click();
+  await chatPage.getByRole("button",{name:"检测本机"}).click();
+  await chatPage.getByText("D:/sample/agy.exe").waitFor();
+  assert.equal(await chatPage.evaluate(() => window.patches.at(-1).config.cliBridge.engine),"codex");
+  await chatPage.getByRole("button",{name:"设为默认并保存"}).click();
+  await chatPage.getByText("CLI 设置已保存").waitFor();
+  assert.equal(await chatPage.evaluate(() => window.patches.at(-1).config.cliBridge.engine),"agy");
+  await chatPage.screenshot({path:path.join(output,"CLI_420.png"),animations:"disabled"});
+  await chatPage.locator("#settings-cli .cli-network-link").click();
+  await chatPage.locator("#settings-network .cli-network-link").click();
+  await chatPage.getByRole("button",{name:"检测本机"}).waitFor();
+  await chatPage.locator("#settings-cli .cli-network-link").click();
+  await chatPage.getByRole("button",{name:"独立代理",exact:true}).click();
+  await chatPage.getByRole("button",{name:"7897",exact:true}).click();
+  await chatPage.getByRole("button",{name:"测试代理"}).click();
+  await chatPage.getByText("连接成功，保存后生效").waitFor();
+  assert.equal(await chatPage.evaluate(() => window.patches.some(p => p.config.networkProxy)),false);
+  assert.equal(await chatPage.evaluate(()=>window.probes?.length ?? 0),0);
+  await chatPage.getByRole("button",{name:"保存代理"}).click();
+  await chatPage.getByText("已启用独立代理").waitFor();
+  assert.equal(await chatPage.evaluate(() => window.patches.at(-1).config.networkProxy),"http://127.0.0.1:7897");
+  await chatPage.getByRole("tab",{name:"模型服务"}).click();
+  await chatPage.getByLabel("服务",{exact:true}).selectOption("cli:codex");
+  assert.equal(await chatPage.evaluate(()=>window.probes?.length ?? 0),0);
+  await chatPage.getByRole("button",{name:"获取模型",exact:true}).click();
+  await chatPage.getByText(/已获取 1 个模型/).waitFor();
+  await chatPage.getByRole("tab",{name:"模型服务"}).click();
+  await chatPage.getByLabel("服务",{exact:true}).selectOption("cli:agy");
+  assert.deepEqual(await chatPage.evaluate(()=>window.probes),["cli:codex"]);
+  await chatPage.getByRole("button",{name:"获取模型",exact:true}).click();
+  await chatPage.getByText(/已获取 2 个模型/).waitFor();
+  assert.deepEqual(await chatPage.evaluate(()=>window.probes),["cli:codex","cli:agy"]);
+  await chatPage.getByRole("textbox",{name:"搜索模型"}).fill("carbon");
+  await chatPage.getByRole("option",{name:"gemini-carbon",exact:true}).click();
+  await chatPage.getByRole("button",{name:"保存设置",exact:true}).click();
+  await chatPage.getByText("CLI 设置已保存").waitFor();
+  await chatPage.screenshot({path:path.join(output,"CLI_420.png"),animations:"disabled"});
+  await chatPage.getByRole("button",{name:"关闭设置"}).click();
+  await chatPage.getByRole("button",{name:"新建对话",exact:true}).click();
+  const modelSelect=chatPage.getByLabel("对话模型");
+  assert.equal(await modelSelect.inputValue(),"cli:agy:gemini-carbon");
+  const levels = () => thinkingLevel.locator("option").evaluateAll(rows=>rows.map(option=>option.value));
+  assert.deepEqual(await levels(),["low","medium","high"]);
+  await modelSelect.selectOption("cli:agy:gemini-neon");
+  assert.deepEqual(await levels(),["low","medium","high","xhigh"]);
+  await thinkingLevel.selectOption("medium");
+  await input.fill("验证 AGY 档位");
+  await sendChat.click();
+  await chatPage.waitForFunction(()=>window.chatRequests.length===1);
+  assert.equal(await chatPage.evaluate(()=>window.chatRequests[0].modelId),"gemini-neon-medium");
+  await chatPage.evaluate(()=>window.finishChat(false));
+  await sendChat.waitFor();
+  assert.equal(await thinkingLevel.inputValue(),"medium");
+  await chatPage.getByRole("button",{name:"Work",exact:true}).click();
+  await thinkingLevel.selectOption("xhigh");
+  await input.fill("只验证 Work 档位");
+  await sendChat.click();
+  await chatPage.waitForFunction(()=>window.chatRequests.length===2);
+  assert.equal(await chatPage.evaluate(()=>window.chatRequests[1].modelId),"gemini-neon-xhigh");
+  await chatPage.evaluate(()=>window.finishChat(false));
+  await sendChat.waitFor();
+  await chatPage.getByRole("button",{name:"Chat",exact:true}).click();
+  await chatPage.evaluate(()=>window.chatRequests.length=0);
+  checks.push("AGY groups tiers, Chat and Work route the chosen level to exact catalog IDs");
+  await modelSelect.selectOption("cli:codex:gpt-astra");
+  await thinkingLevel.selectOption("xhigh");
+  await input.fill("仅验证 CLI 模型选择");
+  await sendChat.click();
+  await chatPage.waitForFunction(()=>window.chatRequests.length===1);
+  const routed=await chatPage.evaluate(()=>window.chatRequests[0]);
+  assert.deepEqual([routed.id,routed.modelId,routed.thinkingLevel],["cli:codex","gpt-astra","xhigh"]);
+  await chatPage.evaluate(()=>window.finishChat(false));
+  await sendChat.waitFor();
+  await chatPage.getByRole("button",{name:"设置",exact:true}).click();
+  await chatPage.getByRole("tab",{name:"网络",exact:true}).click();
+  await chatPage.setViewportSize({width:320,height:480});
+  await chatPage.screenshot({path:path.join(output,"Network_320.png"),animations:"disabled"});
+  await chatPage.getByRole("button",{name:"默认网络",exact:true}).click();
+  await chatPage.getByRole("button",{name:"关闭代理并恢复默认"}).click();
+  await chatPage.getByText("已恢复默认网络").waitFor();
+  await chatPage.getByLabel("允许云端 API 和联网搜索").uncheck();
+  await chatPage.waitForFunction(() => window.patches.at(-1).config.localOnly === true);
+  await chatPage.getByRole("button",{name:"关闭设置"}).click();
+  await chatPage.getByRole("button",{name:"清理脚本与缓存"}).click();
+  const inline = chatPage.locator(".inline-confirm");
+  await inline.getByText(/全部对话和草稿/).waitFor();
+  assert.equal(await chatPage.locator("dialog:modal").count(),0);
+  await inline.getByRole("button",{name:"取消"}).click();
+  await inline.waitFor({state:"hidden"});
+  checks.push("Cache deletion is cancellable inline, catalogs only load on demand");
+  await input.fill("无代理阻断");
+  assert.equal(await sendChat.isDisabled(),true);
+  assert.equal(await chatPage.evaluate(()=>window.chatRequests.length),1);
+  checks.push("CLI discovery, saved default, model and thinking selector use shared controls, no cloud fallback on proxy removal");
+  checks.push("CLI detection and proxy probes do not save drafts, explicit save and cloud toggle persist");
   await chatPage.close();
   checks.push(
     "Matching prompt heading, live SSE display, immutable SKILL history, safe edit-and-resend, and partial reply recovery",

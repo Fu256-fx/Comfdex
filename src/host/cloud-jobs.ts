@@ -47,6 +47,7 @@ export class CloudJobs {
     private adapterFor: AdapterFor,
     private output?: CloudOutput,
     private concurrency = 4,
+    private fetcher: typeof fetch = (url, init) => fetch(url, init),
   ) {
     if (!Number.isSafeInteger(concurrency) || concurrency < 1)
       throw new RangeError("Invalid cloud concurrency");
@@ -57,6 +58,7 @@ export class CloudJobs {
       this.cache,
       this.adapterFor,
       this.output,
+      this.fetcher,
     );
   }
   private entry(id: string) {
@@ -207,7 +209,8 @@ class CloudEntry {
     private photoshop: any,
     private cache: ImageCache,
     private adapterFor: AdapterFor,
-    private output?: CloudOutput,
+    private output: CloudOutput | undefined,
+    private fetcher: typeof fetch,
   ) {}
   finished() {
     return (
@@ -489,10 +492,15 @@ class CloudEntry {
         try {
           this.bytes = await Promise.race([
             (async () => {
-              const response = await fetch(target.toString(), {
+              const response = await this.fetcher(target.toString(), {
                 redirect: "error",
                 signal: controller?.signal,
-              }).catch(() => {
+              }).catch((error) => {
+                if (
+                  error instanceof AppError &&
+                  ["PROXY_FAILED", "PROXY_INVALID"].includes(error.code)
+                )
+                  throw error;
                 throw new AppError(
                   "CLOUD_DOWNLOAD_NETWORK",
                   "生成已完成，但图片下载连接失败，请检查网络后重试获取原结果。",

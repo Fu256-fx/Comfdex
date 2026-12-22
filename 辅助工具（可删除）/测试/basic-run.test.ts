@@ -1,8 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { zlibSync } from "fflate";
-import { encodePng } from "../../src/core/image-input";
+import { encodePng, encodePng16 } from "../../src/core/image-input";
 import { decodePng, prepareResult } from "../../src/core/image-result";
+import { extractScreenLayer } from "../../src/core/layer-extract";
+import { ImageCache } from "../../src/host/image-cache";
+import { memoryFolder } from "./memory-storage";
 import { BasicJobs } from "../../src/host/basic-jobs";
 import { comboOptions } from "../../src/core/workflows";
 import { outpaintMask } from "../../src/core/outpaint-mask";
@@ -582,6 +585,494 @@ test("normal run captures fresh selection, submits once, defers changed-document
     await new Promise((resolve) => setTimeout(resolve, 40));
     assert.equal(submits, beforeEarly);
     assert.equal(writes.length, 5);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("declarative extra.comfdex outputs & outputGroup parse cleanly and write blended layers and PASSTHROUGH groups in one history step", async () => {
+  const declaredDoc = parseWorkflowDocument(
+    JSON.stringify({
+      "1": { class_type: "LoadImage", inputs: { image: "in.png" } },
+      "17": { class_type: "SaveImage", inputs: { images: ["1", 0] } },
+      "18": { class_type: "SaveImage", inputs: { images: ["1", 0] } },
+      extra: {
+        comfdex: {
+          schemaVersion: 1,
+          outputGroup: "Comfdex · 分层测试",
+          outputs: [
+            { nodeId: "18", name: "阴影层", blendMode: "multiply", opacity: 85 },
+            { nodeId: "17", name: "灯光层", blendMode: "screen" },
+          ],
+        },
+      },
+    }),
+  );
+  assert.equal(declaredDoc.descriptor.outputGroup, "Comfdex · 分层测试");
+  assert.deepEqual(declaredDoc.descriptor.outputs, [
+    { nodeId: "18", name: "阴影层", blendMode: "multiply", opacity: 85 },
+    { nodeId: "17", name: "灯光层", blendMode: "screen" },
+  ]);
+  assert.throws(
+    () =>
+      parseWorkflowDocument(
+        JSON.stringify({
+          "1": { class_type: "SaveImage", inputs: { images: ["1", 0] } },
+          extra: {
+            comfdex: {
+              outputs: [{ nodeId: "1", blendMode: "invalidMode" }],
+            },
+          },
+        }),
+      ),
+    /混合模式/,
+  );
+
+  const originalFetch = globalThis.fetch;
+  const createdLayers: any[] = [];
+  const batchCommands: any[] = [];
+  let historyStarts = 0;
+  let historyCommits = 0;
+  let nextLayerId = 100;
+  let submits = 0;
+  let failGroupWrite = false;
+  const pngBytes = encodePng(new Uint8Array([120, 80, 40, 255, 200, 150, 100, 255]), 2, 1, 4);
+
+  const doc: any = {
+    id: 11,
+    title: "layered",
+    width: 2,
+    height: 1,
+    activeLayers: [{ id: 1 }],
+    layers: [{ id: 1 }],
+    selection: null,
+    createLayer: async ({ name }: { name: string }) => {
+      const layer: any = { id: nextLayerId++, name, blendMode: "NORMAL", opacity: 100 };
+      createdLayers.push(layer);
+      doc.layers.unshift(layer);
+      doc.activeLayers = [layer];
+      return layer;
+    },
+  };
+  const ps: any = {
+    app: { documents: [doc], activeDocument: doc },
+    constants: {
+      BlendMode: {
+        NORMAL: "BM_NORMAL",
+        SCREEN: "BM_SCREEN",
+        MULTIPLY: "BM_MULTIPLY",
+        PASSTHROUGH: "BM_PASSTHROUGH",
+      },
+    },
+    action: {
+      batchPlay: async (commands: any[]) => {
+        batchCommands.push(...commands);
+        const group: any = { id: nextLayerId++, name: "Group 1", blendMode: "BM_NORMAL", layers: [] };
+        doc.layers.unshift(group);
+        doc.activeLayers = [group];
+        createdLayers.push(group);
+        return [];
+      },
+    },
+    core: {
+      executeAsModal: async (run: any) =>
+        run({
+          isCancelled: false,
+          hostControl: {
+            suspendHistory: async () => {
+              historyStarts++;
+              return historyStarts;
+            },
+            resumeHistory: async (_id: number, commit: boolean) => {
+              if (commit) historyCommits++;
+            },
+          },
+        }),
+    },
+    imaging: {
+      getPixels: async () => ({
+        imageData: {
+          width: 2,
+          height: 1,
+          components: 4,
+          getData: async () => new Uint8Array(8).fill(255),
+          dispose() {},
+        },
+      }),
+      createImageDataFromBuffer: async () => ({ dispose() {} }),
+      putPixels: async () => {
+        if (failGroupWrite) throw new Error("simulated write failure");
+      },
+    },
+  };
+
+  let outputsPayload: Record<string, any> = {};
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith("/object_info")) {
+      return Response.json({
+        LoadImage: {},
+        SaveImage: { output_node: true },
+        JoinImageWithAlpha: {},
+      });
+    }
+    if (url.endsWith("/prompt")) {
+      submits++;
+      return Response.json({ prompt_id: `job-${submits}` });
+    }
+    if (url.includes("/history/")) {
+      const id = url.split("/history/")[1];
+      return Response.json({
+        [id]: {
+          status: { completed: true, status_str: "success" },
+          outputs: outputsPayload,
+        },
+      });
+    }
+    if (url.includes("/view?")) {
+      return new Response(pngBytes, { headers: { "Content-Type": "image/png" } });
+    }
+    if (url.endsWith("/upload/image")) {
+      return Response.json({ name: "in.png", subfolder: "" });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  }) as typeof fetch;
+
+  try {
+    const data = memoryFolder("LayerCache");
+    const cache = new ImageCache({
+      formats: { binary: "binary" },
+      localFileSystem: { getDataFolder: async () => data },
+    });
+    const jobs = new BasicJobs(ps, "sess-layers", cache);
+
+    // 1. Glow-style single black-background Screen layer
+    outputsPayload = {
+      "17": { images: [{ filename: "glow.png", subfolder: "", type: "output" }] },
+    };
+    const glowGraph = {
+      "1": { class_type: "LoadImage", inputs: { image: "in.png" } },
+      "17": { class_type: "SaveImage", inputs: { images: ["1", 0] } },
+    };
+    jobs.start({
+      requestId: "glow-screen",
+      toolId: "glow",
+      url: "http://localhost:8189",
+      path: "",
+      profileId: "",
+      values: [],
+      fullReference: true,
+      losslessWorkflow: true,
+      workflowPreserveColor: true,
+      workflowText: JSON.stringify(glowGraph),
+      workflowPrimaryInputNode: "1",
+      workflowOutputNode: "17",
+      workflowOutputLayers: [
+        { nodeId: "17", name: "Comfdex · 影视辉光（滤色）", blendMode: "screen" },
+      ],
+      workflowInputNodes: [],
+    });
+    await waitFor(jobs, "completed");
+    assert.equal(createdLayers.length, 1);
+    assert.equal(createdLayers[0].name, "Comfdex · 影视辉光（滤色）");
+    assert.equal(createdLayers[0].blendMode, "BM_SCREEN");
+
+    // 2. Relight-style atomic PASSTHROUGH group (Multiply bottom + Screen top) with retry without resubmission
+    createdLayers.length = 0;
+    batchCommands.length = 0;
+    historyStarts = 0;
+    historyCommits = 0;
+    failGroupWrite = true;
+    outputsPayload = {
+      "18": { images: [{ filename: "shadow.png", subfolder: "", type: "output" }] },
+      "17": { images: [{ filename: "light.png", subfolder: "", type: "output" }] },
+    };
+    const relightGraph = {
+      "1": { class_type: "LoadImage", inputs: { image: "in.png" } },
+      "18": { class_type: "SaveImage", inputs: { images: ["1", 0] } },
+      "17": { class_type: "SaveImage", inputs: { images: ["1", 0] } },
+    };
+    const relightJob = jobs.start({
+      requestId: "relight-group",
+      toolId: "relight",
+      url: "http://localhost:8189",
+      path: "",
+      profileId: "",
+      values: [],
+      fullReference: true,
+      losslessWorkflow: true,
+      workflowPreserveColor: true,
+      workflowText: JSON.stringify(relightGraph),
+      workflowPrimaryInputNode: "1",
+      workflowOutputNode: "17",
+      workflowOutputGroup: "Comfdex · 二次打光",
+      workflowOutputLayers: [
+        { nodeId: "18", name: "阴影层（正片叠底）", blendMode: "multiply" },
+        { nodeId: "17", name: "灯光层（滤色）", blendMode: "screen" },
+      ],
+      workflowInputNodes: [],
+    });
+    await waitFor(jobs, "write-pending");
+    assert.equal(submits, 2);
+    failGroupWrite = false;
+    createdLayers.length = 0;
+    historyStarts = 0;
+    historyCommits = 0;
+    await jobs.retry(relightJob.id);
+    const doneRelight = await waitFor(jobs, "completed");
+    assert.equal(submits, 2, "retry must reuse cached layers without GPU resubmission");
+    assert.equal(historyStarts, 1, "entire layer group must commit in ONE suspendHistory step");
+    assert.equal(historyCommits, 1);
+    assert.equal(createdLayers[0].name, "阴影层（正片叠底）");
+    assert.equal(createdLayers[0].blendMode, "BM_MULTIPLY");
+    assert.equal(createdLayers[1].name, "灯光层（滤色）");
+    assert.equal(createdLayers[1].blendMode, "BM_SCREEN");
+    assert.equal(createdLayers[2].name, "Comfdex · 二次打光");
+    assert.equal(createdLayers[2].blendMode, "BM_PASSTHROUGH");
+    assert.equal(doneRelight.layerIds?.length, 2);
+
+    // 3. Generic multi-layer batch workflow (e.g. AI Layer Split single SaveImage emitting 3 RGBA layers)
+    createdLayers.length = 0;
+    outputsPayload = {
+      "17": {
+        images: [
+          { filename: "layer_0.png", subfolder: "", type: "output" },
+          { filename: "layer_1.png", subfolder: "", type: "output" },
+          { filename: "layer_2.png", subfolder: "", type: "output" },
+        ],
+      },
+    };
+    jobs.start({
+      requestId: "ai-layer-split",
+      toolId: "workflow",
+      url: "http://localhost:8189",
+      path: "AI分层.json",
+      profileId: "",
+      values: [],
+      fullReference: true,
+      workflowText: JSON.stringify(glowGraph),
+      workflowInputNodes: ["1"],
+      workflowOutputNode: "17",
+      workflowOutputGroup: "吻君 · 自然光雾",
+      workflowOutputLayers: [{ nodeId: "17", name: "图层", blendMode: "normal" }],
+    });
+    const doneSplit = await waitFor(jobs, "completed");
+    assert.equal(doneSplit.layerIds?.length, 3);
+    for (const i of [1, 2, 3]) {
+      const file = await cache.read(`comfdex-${doneSplit.id}-result-${i}.png`);
+      assert.deepEqual(file.bytes, new Uint8Array(pngBytes));
+    }
+    assert.deepEqual(
+      createdLayers.slice(0, 3).map((l) => l.name),
+      ["图层 1", "图层 2", "图层 3"],
+    );
+    assert.equal(createdLayers[3].name, "吻君 · 自然光雾");
+    assert.equal(createdLayers[3].blendMode, "BM_PASSTHROUGH");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("extractScreenLayer and BasicJobs extractMode 'screen-diff' extract exact 8/16-bit black-background Screen layers client-side", async () => {
+  // 1. Declarative parser accepts screen-diff and rejects unknown extractMode
+  const parsed = parseWorkflowDocument(
+    JSON.stringify({
+      "1": { class_type: "LoadImage", inputs: { image: "in.png" } },
+      "2": { class_type: "SaveImage", inputs: { images: ["1", 0] } },
+      extra: {
+        comfdex: {
+          outputs: [
+            {
+              nodeId: "2",
+              name: "Comfdex · 影视辉光（滤色）",
+              blendMode: "screen",
+              extractMode: "screen-diff",
+            },
+          ],
+        },
+      },
+    }),
+  );
+  assert.equal(parsed.descriptor.outputs?.[0].extractMode, "screen-diff");
+  assert.throws(
+    () =>
+      parseWorkflowDocument(
+        JSON.stringify({
+          "1": { class_type: "SaveImage", inputs: { images: ["1", 0] } },
+          extra: {
+            comfdex: {
+              outputs: [{ nodeId: "1", extractMode: "bad-mode" }],
+            },
+          },
+        }),
+      ),
+    /提取模式/,
+  );
+
+  // 2. Pure 8-bit Screen inverse: Screen(base, G) == composite, zero glow -> black, near-white safe, alpha preserved
+  const base8 = {
+    width: 3,
+    height: 1,
+    pixels: new Uint8Array([
+      64, 64, 64, 255, // normal mid-dark pixel
+      200, 120, 80, 128, // unchanged -> zero glow
+      255, 254, 255, 200, // near-white -> smoothstep safe
+    ]),
+  };
+  const comp8 = {
+    width: 3,
+    height: 1,
+    pixels: new Uint8Array([
+      160, 112, 64, 255,
+      200, 120, 80, 128,
+      255, 255, 255, 200,
+    ]),
+  };
+  const screen8 = extractScreenLayer(base8, comp8);
+  assert.equal(screen8.pixels[3], 255);
+  assert.equal(screen8.pixels[7], 128);
+  assert.equal(screen8.pixels[11], 200);
+  // Pixel 0: R=(160-64)/(255-64)=96/191≈0.5026 -> 128; G=(112-64)/191≈0.2513 -> 64; B=0
+  assert.ok(Math.abs(screen8.pixels[0] - 128) <= 1);
+  assert.ok(Math.abs(screen8.pixels[1] - 64) <= 1);
+  assert.equal(screen8.pixels[2], 0);
+  // Pixel 1: no brightening -> pure black
+  assert.deepEqual([...screen8.pixels.slice(4, 7)], [0, 0, 0]);
+  // Recompose Screen(base, screen8) matches comp8 within 1 LSB
+  for (let c = 0; c < 3; c++) {
+    const b = base8.pixels[c] / 255;
+    const g = screen8.pixels[c] / 255;
+    const recomposed = Math.round((b + (1 - b) * g) * 255);
+    assert.ok(Math.abs(recomposed - comp8.pixels[c]) <= 1);
+  }
+
+  // 3. Pure 16-bit Screen inverse preserves full 16-bit precision
+  const base16Px = new Uint16Array([16384, 32768, 8192, 40000]);
+  const glowTrue = [0.25, 0.5, 0.125];
+  const comp16Px = new Uint16Array([
+    Math.round((16384 / 65535 + (1 - 16384 / 65535) * glowTrue[0]) * 65535),
+    Math.round((32768 / 65535 + (1 - 32768 / 65535) * glowTrue[1]) * 65535),
+    Math.round((8192 / 65535 + (1 - 8192 / 65535) * glowTrue[2]) * 65535),
+    40000,
+  ]);
+  const screen16 = extractScreenLayer(
+    { width: 1, height: 1, pixels: new Uint8Array([64, 128, 32, 156]), pixels16: base16Px },
+    { width: 1, height: 1, pixels: new Uint8Array([112, 192, 60, 156]), pixels16: comp16Px },
+  );
+  assert.ok(screen16.pixels16);
+  assert.equal(screen16.pixels16[3], 40000);
+  for (let c = 0; c < 3; c++) {
+    assert.ok(Math.abs(screen16.pixels16[c] / 65535 - glowTrue[c]) < 1e-4);
+  }
+
+  // 4. End-to-end BasicJobs with extractMode: "screen-diff" against unmodified ComfyUI slot 0 output
+  const originalFetch = globalThis.fetch;
+  const writtenBuffers: Uint8Array[] = [];
+  const created: any[] = [];
+  const baseCanvas = new Uint8Array([64, 64, 64, 255, 64, 64, 64, 255]);
+  const compPng = encodePng(new Uint8Array([160, 112, 64, 255, 64, 64, 64, 255]), 2, 1, 4);
+  const doc: any = {
+    id: 21,
+    title: "glow-client-diff",
+    width: 2,
+    height: 1,
+    activeLayers: [{ id: 1 }],
+    layers: [{ id: 1 }],
+    selection: null,
+    createLayer: async ({ name }: { name: string }) => {
+      const layer: any = { id: 200, name, blendMode: "BM_NORMAL", opacity: 100 };
+      created.push(layer);
+      doc.layers.unshift(layer);
+      doc.activeLayers = [layer];
+      return layer;
+    },
+  };
+  const ps: any = {
+    app: { documents: [doc], activeDocument: doc },
+    constants: { BlendMode: { NORMAL: "BM_NORMAL", SCREEN: "BM_SCREEN" } },
+    core: {
+      executeAsModal: async (run: any) =>
+        run({
+          isCancelled: false,
+          hostControl: {
+            suspendHistory: async () => 1,
+            resumeHistory: async () => {},
+          },
+        }),
+    },
+    imaging: {
+      getPixels: async () => ({
+        imageData: {
+          width: 2,
+          height: 1,
+          components: 4,
+          getData: async () => new Uint8Array(baseCanvas),
+          dispose() {},
+        },
+      }),
+      createImageDataFromBuffer: async (buf: Uint8Array) => {
+        writtenBuffers.push(new Uint8Array(buf));
+        return { dispose() {} };
+      },
+      putPixels: async () => {},
+    },
+  };
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith("/object_info")) {
+      return Response.json({ LoadImage: {}, SaveImage: { output_node: true } });
+    }
+    if (url.endsWith("/upload/image")) return Response.json({ name: "in.png", subfolder: "" });
+    if (url.endsWith("/prompt")) return Response.json({ prompt_id: "glow-diff-1" });
+    if (url.includes("/history/")) {
+      return Response.json({
+        "glow-diff-1": {
+          status: { completed: true, status_str: "success" },
+          outputs: { "2": { images: [{ filename: "comp.png", subfolder: "", type: "output" }] } },
+        },
+      });
+    }
+    if (url.includes("/view?")) return new Response(compPng);
+    throw new Error(`unexpected ${url}`);
+  }) as typeof fetch;
+
+  try {
+    const jobs = new BasicJobs(ps, "sess-diff");
+    jobs.start({
+      requestId: "glow-client-diff",
+      toolId: "glow",
+      url: "http://localhost:8189",
+      path: "",
+      profileId: "",
+      values: [],
+      fullReference: true,
+      losslessWorkflow: true,
+      workflowPreserveColor: true,
+      workflowText: JSON.stringify({
+        "1": { class_type: "LoadImage", inputs: { image: "in.png" } },
+        "2": { class_type: "SaveImage", inputs: { images: ["1", 0] } },
+      }),
+      workflowPrimaryInputNode: "1",
+      workflowOutputNode: "2",
+      workflowOutputLayers: [
+        {
+          nodeId: "2",
+          name: "Comfdex · 影视辉光（滤色）",
+          blendMode: "screen",
+          extractMode: "screen-diff",
+        },
+      ],
+      workflowInputNodes: [],
+    });
+    await waitFor(jobs, "completed");
+    assert.equal(created.length, 1);
+    assert.equal(created[0].blendMode, "BM_SCREEN");
+    assert.equal(writtenBuffers.length, 1);
+    assert.ok(Math.abs(writtenBuffers[0][0] - 128) <= 1);
+    assert.ok(Math.abs(writtenBuffers[0][1] - 64) <= 1);
+    assert.equal(writtenBuffers[0][2], 0);
+    assert.deepEqual([...writtenBuffers[0].slice(4, 7)], [0, 0, 0]);
+    void encodePng16;
   } finally {
     globalThis.fetch = originalFetch;
   }

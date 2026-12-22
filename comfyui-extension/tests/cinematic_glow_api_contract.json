@@ -1,0 +1,1384 @@
+{
+  "version": 1,
+  "nodes": {
+    "CinematicLensGlow": {
+      "inputs": {
+        "required": {
+          "image": [
+            "IMAGE"
+          ],
+          "glow_context": [
+            "COMFDEX_GLOW_CONTEXT"
+          ],
+          "source_mode": [
+            [
+              "原图高光",
+              "识别灯光"
+            ]
+          ],
+          "exposure": [
+            "FLOAT",
+            {
+              "default": 1.05,
+              "min": 0.0,
+              "max": 2.5,
+              "step": 0.01
+            }
+          ],
+          "threshold": [
+            "FLOAT",
+            {
+              "default": 0.4,
+              "min": 0.0,
+              "max": 2.0,
+              "step": 0.0001
+            }
+          ],
+          "radius": [
+            "FLOAT",
+            {
+              "default": 192.0,
+              "min": 10.0,
+              "max": 800.0,
+              "step": 1.0
+            }
+          ],
+          "surface": [
+            "FLOAT",
+            {
+              "default": 0.7,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "spatial_depth": [
+            "FLOAT",
+            {
+              "default": 0.65,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "lens_model": [
+            [
+              "现代摄影镜头",
+              "现代电影镜头",
+              "复古电影镜头"
+            ]
+          ],
+          "dispersion": [
+            "FLOAT",
+            {
+              "default": 0.48,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "glow_tint": [
+            "STRING",
+            {
+              "default": "#ffffff"
+            }
+          ]
+        },
+        "hidden": {
+          "unique_id": "UNIQUE_ID"
+        }
+      },
+      "outputs": [
+        {
+          "name": "image",
+          "type": "IMAGE"
+        },
+        {
+          "name": "glow_pass",
+          "type": "IMAGE"
+        },
+        {
+          "name": "occlusion_map",
+          "type": "IMAGE"
+        }
+      ]
+    },
+    "ComfdexLoadImage16": {
+      "inputs": [
+        {
+          "name": "image",
+          "type": "COMBO",
+          "optional": false,
+          "default": "",
+          "multiselect": false,
+          "options": [
+            ""
+          ],
+          "image_upload": true
+        },
+        {
+          "name": "file_path",
+          "type": "STRING",
+          "optional": true,
+          "default": "",
+          "multiline": false
+        }
+      ],
+      "outputs": [
+        {
+          "name": "image",
+          "label": "IMAGE",
+          "type": "IMAGE"
+        },
+        {
+          "name": "mask",
+          "label": "MASK",
+          "type": "MASK"
+        }
+      ]
+    },
+    "ComfdexSaveImage16": {
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "optional": false
+        },
+        {
+          "name": "filename_prefix",
+          "type": "STRING",
+          "optional": false,
+          "default": "Comfdex/16bit",
+          "multiline": false
+        },
+        {
+          "name": "output_format",
+          "type": "COMBO",
+          "optional": true,
+          "default": "png16",
+          "multiselect": false,
+          "options": [
+            "png16",
+            "tiff16"
+          ]
+        },
+        {
+          "name": "direct_output_path",
+          "type": "STRING",
+          "optional": true,
+          "default": "",
+          "multiline": false
+        },
+        {
+          "name": "preview_max_edge",
+          "type": "INT",
+          "optional": true,
+          "default": 1600,
+          "min": 64,
+          "max": 4096
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "label": "images",
+          "type": "IMAGE"
+        }
+      ]
+    },
+    "ComfdexFloatDownscale": {
+      "inputs": {
+        "required": {
+          "image": [
+            "IMAGE"
+          ],
+          "megapixels": [
+            "FLOAT",
+            {
+              "default": 2.0,
+              "min": 0.01,
+              "max": 1000.0,
+              "step": 0.1
+            }
+          ]
+        }
+      },
+      "outputs": [
+        {
+          "name": "image",
+          "type": "IMAGE"
+        }
+      ]
+    },
+    "ComfdexGlowPrepare": {
+      "inputs": {
+        "required": {
+          "image": [
+            "IMAGE"
+          ],
+          "analysis_mp": [
+            "FLOAT",
+            {
+              "default": 2.0,
+              "min": 0.5,
+              "max": 4.0,
+              "step": 0.1
+            }
+          ]
+        },
+        "optional": {
+          "moge_model": [
+            "MOGE_MODEL"
+          ],
+          "depth_map": [
+            "IMAGE"
+          ],
+          "normal_map": [
+            "IMAGE"
+          ]
+        },
+        "hidden": {
+          "unique_id": "UNIQUE_ID"
+        }
+      },
+      "outputs": [
+        {
+          "name": "glow_context",
+          "type": "COMFDEX_GLOW_CONTEXT"
+        },
+        {
+          "name": "depth_preview",
+          "type": "IMAGE"
+        },
+        {
+          "name": "normal_preview",
+          "type": "IMAGE"
+        }
+      ]
+    },
+    "ComfdexCinematicGlow": {
+      "inputs": {
+        "required": {
+          "image": [
+            "IMAGE"
+          ],
+          "glow_context": [
+            "COMFDEX_GLOW_CONTEXT"
+          ],
+          "config_source": [
+            [
+              "interactive_json",
+              "panel_sliders"
+            ]
+          ],
+          "preset": [
+            [
+              "cinematic",
+              "pro_mist",
+              "film_halation",
+              "atmospheric"
+            ]
+          ],
+          "glow_config": [
+            "STRING",
+            {
+              "default": "{\"lens_model\": \"photo\", \"source_mode\": \"highlights\", \"version\": 2, \"exposure\": 1.05, \"threshold\": 0.4, \"radius\": 192, \"falloff\": 1, \"spatial_depth\": 0.65, \"halation\": 0.0, \"glow_tint\": \"#ffffff\", \"surface\": 0.7, \"volume\": 0.58, \"dispersion\": 0.48, \"pins\": []}",
+              "multiline": true
+            }
+          ],
+          "exposure": [
+            "FLOAT",
+            {
+              "default": 0.85,
+              "min": 0,
+              "max": 2.5,
+              "step": 0.01
+            }
+          ],
+          "threshold": [
+            "FLOAT",
+            {
+              "default": 0.62,
+              "min": 0,
+              "max": 2,
+              "step": 0.01
+            }
+          ],
+          "radius": [
+            "FLOAT",
+            {
+              "default": 160,
+              "min": 10,
+              "max": 800,
+              "step": 1
+            }
+          ],
+          "falloff": [
+            "FLOAT",
+            {
+              "default": 1,
+              "min": 0.25,
+              "max": 2.5,
+              "step": 0.01
+            }
+          ],
+          "spatial_depth": [
+            "FLOAT",
+            {
+              "default": 0.85,
+              "min": 0,
+              "max": 1,
+              "step": 0.01
+            }
+          ],
+          "halation": [
+            "FLOAT",
+            {
+              "default": 0.18,
+              "min": 0,
+              "max": 1,
+              "step": 0.01
+            }
+          ],
+          "glow_tint": [
+            "STRING",
+            {
+              "default": "#ffffff"
+            }
+          ],
+          "tile_size": [
+            "INT",
+            {
+              "default": 1024,
+              "min": 512,
+              "max": 1536,
+              "step": 128
+            }
+          ]
+        },
+        "hidden": {
+          "unique_id": "UNIQUE_ID"
+        }
+      },
+      "outputs": [
+        {
+          "name": "image",
+          "type": "IMAGE"
+        },
+        {
+          "name": "glow_pass",
+          "type": "IMAGE"
+        },
+        {
+          "name": "occlusion_map",
+          "type": "IMAGE"
+        }
+      ]
+    },
+    "ComfdexGlowAIBlend": {
+      "inputs": {
+        "required": {
+          "original_16bit": [
+            "IMAGE"
+          ],
+          "ai_reference": [
+            "IMAGE"
+          ],
+          "blend_strength": [
+            "FLOAT",
+            {
+              "default": 0.55,
+              "min": 0,
+              "max": 1,
+              "step": 0.01
+            }
+          ],
+          "lowpass_sigma": [
+            "FLOAT",
+            {
+              "default": 18.0,
+              "min": 1,
+              "max": 128,
+              "step": 0.5
+            }
+          ],
+          "highlight_protect": [
+            "FLOAT",
+            {
+              "default": 0.8,
+              "min": 0,
+              "max": 1,
+              "step": 0.01
+            }
+          ],
+          "color_match_strength": [
+            "FLOAT",
+            {
+              "default": 0.65,
+              "min": 0,
+              "max": 1,
+              "step": 0.01
+            }
+          ]
+        },
+        "optional": {
+          "glow_context": [
+            "COMFDEX_GLOW_CONTEXT"
+          ]
+        },
+        "hidden": {
+          "unique_id": "UNIQUE_ID"
+        }
+      },
+      "outputs": [
+        {
+          "name": "image",
+          "type": "IMAGE"
+        }
+      ]
+    }
+  },
+  "glow_config_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "version": {
+        "type": "integer",
+        "const": 1
+      },
+      "glow_tint": {
+        "type": "string",
+        "pattern": "^#[0-9a-fA-F]{6}$",
+        "default": "#ffffff"
+      },
+      "exposure": {
+        "type": "number",
+        "default": 0.85,
+        "minimum": 0,
+        "maximum": 2.5
+      },
+      "threshold": {
+        "type": "number",
+        "default": 0.62,
+        "minimum": 0,
+        "maximum": 2
+      },
+      "radius": {
+        "type": "number",
+        "default": 160,
+        "minimum": 10,
+        "maximum": 800
+      },
+      "falloff": {
+        "type": "number",
+        "default": 1,
+        "minimum": 0.25,
+        "maximum": 2.5
+      },
+      "spatial_depth": {
+        "type": "number",
+        "default": 0.85,
+        "minimum": 0,
+        "maximum": 1
+      },
+      "halation": {
+        "type": "number",
+        "default": 0.18,
+        "minimum": 0,
+        "maximum": 1
+      }
+    }
+  },
+  "default_config": {
+    "version": 1,
+    "exposure": 0.85,
+    "threshold": 0.62,
+    "radius": 160,
+    "falloff": 1,
+    "spatial_depth": 0.85,
+    "halation": 0.18,
+    "glow_tint": "#ffffff"
+  },
+  "presets": {
+    "cinematic": {},
+    "pro_mist": {
+      "exposure": 0.45,
+      "threshold": 0.72,
+      "radius": 72,
+      "falloff": 0.68,
+      "spatial_depth": 0.92,
+      "halation": 0.04
+    },
+    "film_halation": {
+      "exposure": 0.66,
+      "threshold": 0.58,
+      "radius": 110,
+      "falloff": 0.85,
+      "spatial_depth": 0.78,
+      "halation": 0.88,
+      "glow_tint": "#fff1dc"
+    },
+    "atmospheric": {
+      "exposure": 1.2,
+      "threshold": 0.48,
+      "radius": 420,
+      "falloff": 1.85,
+      "spatial_depth": 0.8,
+      "halation": 0.12,
+      "glow_tint": "#fff1dc"
+    }
+  },
+  "config_priority": {
+    "interactive_json": "preset then JSON; sliders ignored",
+    "panel_sliders": "preset then sliders; JSON ignored"
+  },
+  "http": {
+    "node_route": "/comfdex/glow/node/{node_id}",
+    "method": "GET",
+    "route": "/comfdex/glow/passes/{cache_key}/{pass_name}",
+    "pass_name": [
+      "rgb",
+      "depth",
+      "normal",
+      "matte",
+      "meta.json"
+    ],
+    "png": {
+      "rgb": "RGB uint16 sRGB",
+      "normal": "RGB uint16 signed OpenGL encoded 0.5*n+0.5",
+      "depth": "gray uint16 log inverse Z (3 stops), near=1",
+      "matte": "gray uint16 zero compatibility pass",
+      "max_edge": 1600,
+      "gamma_chunks": false,
+      "browser_note": "Use a 16-bit PNG decoder; canvas/image bitmap paths can truncate to 8 bits"
+    },
+    "meta_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cache_version",
+        "cache_key",
+        "source_fingerprint",
+        "source_shape",
+        "analysis_shape",
+        "focal",
+        "lights",
+        "scene_version",
+        "scene_schema",
+        "scene_defaults",
+        "width",
+        "height",
+        "pass_width",
+        "pass_height",
+        "pass_bit_depth",
+        "depth_convention",
+        "normal_convention",
+        "warnings",
+        "passes",
+        "rgb_encoding",
+        "normal_png_encoding",
+        "radii_units",
+        "config_schema",
+        "default_config",
+        "presets",
+        "priority"
+      ],
+      "properties": {
+        "cache_version": {
+          "const": 3
+        },
+        "cache_key": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "source_fingerprint": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "source_shape": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "analysis_shape": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "focal": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          }
+        },
+        "lights": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "array",
+            "minItems": 8,
+            "maxItems": 8,
+            "items": {
+              "type": "number"
+            }
+          }
+        },
+        "scene_version": {
+          "const": 2
+        },
+        "scene_schema": {
+          "const": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "version": {
+                "const": 2
+              },
+              "glow_tint": {
+                "type": "string",
+                "pattern": "^#[0-9a-fA-F]{6}$",
+                "default": "#ffffff"
+              },
+              "exposure": {
+                "type": "number",
+                "default": 0.85,
+                "minimum": 0,
+                "maximum": 2.5
+              },
+              "threshold": {
+                "type": "number",
+                "default": 0.62,
+                "minimum": 0,
+                "maximum": 2
+              },
+              "radius": {
+                "type": "number",
+                "default": 160,
+                "minimum": 10,
+                "maximum": 800
+              },
+              "falloff": {
+                "type": "number",
+                "default": 1,
+                "minimum": 0.25,
+                "maximum": 2.5
+              },
+              "spatial_depth": {
+                "type": "number",
+                "default": 0.85,
+                "minimum": 0,
+                "maximum": 1
+              },
+              "halation": {
+                "type": "number",
+                "default": 0.18,
+                "minimum": 0,
+                "maximum": 1
+              },
+              "lens_model": {
+                "enum": [
+                  "photo",
+                  "cine",
+                  "vintage"
+                ],
+                "default": "photo"
+              },
+              "source_mode": {
+                "enum": [
+                  "highlights",
+                  "lamps"
+                ],
+                "default": "highlights"
+              },
+              "surface": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "default": 0.7
+              },
+              "volume": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "default": 0.58
+              },
+              "dispersion": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "default": 0.48
+              },
+              "pins": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {
+                  "type": "array",
+                  "minItems": 3,
+                  "maxItems": 3,
+                  "prefixItems": [
+                    {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    },
+                    {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    },
+                    {
+                      "enum": [
+                        -1,
+                        1
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            "required": [
+              "version",
+              "surface",
+              "volume",
+              "dispersion",
+              "pins"
+            ]
+          }
+        },
+        "scene_defaults": {
+          "const": {
+            "lens_model": "photo",
+            "source_mode": "highlights",
+            "version": 2,
+            "exposure": 1.05,
+            "threshold": 0.4,
+            "radius": 192,
+            "falloff": 1,
+            "spatial_depth": 0.65,
+            "halation": 0.0,
+            "glow_tint": "#ffffff",
+            "surface": 0.7,
+            "volume": 0.58,
+            "dispersion": 0.48,
+            "pins": []
+          }
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pass_width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pass_height": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pass_bit_depth": {
+          "const": 16
+        },
+        "depth_convention": {
+          "const": "log2_inverse_z_3_stops_near_1_far_0"
+        },
+        "normal_convention": {
+          "const": "signed_opengl_Y_up_Z_toward_viewer"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "passes": {
+          "type": "object",
+          "required": [
+            "rgb",
+            "depth",
+            "normal"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "rgb": {
+              "type": "string",
+              "pattern": "^/comfdex/glow/passes/[0-9a-f]{64}/rgb$"
+            },
+            "depth": {
+              "type": "string",
+              "pattern": "^/comfdex/glow/passes/[0-9a-f]{64}/depth$"
+            },
+            "normal": {
+              "type": "string",
+              "pattern": "^/comfdex/glow/passes/[0-9a-f]{64}/normal$"
+            }
+          }
+        },
+        "rgb_encoding": {
+          "const": "srgb_display_clipped"
+        },
+        "normal_png_encoding": {
+          "const": "opengl_signed_times_0.5_plus_0.5"
+        },
+        "radii_units": {
+          "const": "pixels_at_2048_long_edge"
+        },
+        "config_schema": {
+          "const": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "version": {
+                "type": "integer",
+                "const": 1
+              },
+              "glow_tint": {
+                "type": "string",
+                "pattern": "^#[0-9a-fA-F]{6}$",
+                "default": "#ffffff"
+              },
+              "exposure": {
+                "type": "number",
+                "default": 0.85,
+                "minimum": 0,
+                "maximum": 2.5
+              },
+              "threshold": {
+                "type": "number",
+                "default": 0.62,
+                "minimum": 0,
+                "maximum": 2
+              },
+              "radius": {
+                "type": "number",
+                "default": 160,
+                "minimum": 10,
+                "maximum": 800
+              },
+              "falloff": {
+                "type": "number",
+                "default": 1,
+                "minimum": 0.25,
+                "maximum": 2.5
+              },
+              "spatial_depth": {
+                "type": "number",
+                "default": 0.85,
+                "minimum": 0,
+                "maximum": 1
+              },
+              "halation": {
+                "type": "number",
+                "default": 0.18,
+                "minimum": 0,
+                "maximum": 1
+              }
+            }
+          }
+        },
+        "default_config": {
+          "const": {
+            "version": 1,
+            "exposure": 0.85,
+            "threshold": 0.62,
+            "radius": 160,
+            "falloff": 1,
+            "spatial_depth": 0.85,
+            "halation": 0.18,
+            "glow_tint": "#ffffff"
+          }
+        },
+        "presets": {
+          "const": {
+            "cinematic": {},
+            "pro_mist": {
+              "exposure": 0.45,
+              "threshold": 0.72,
+              "radius": 72,
+              "falloff": 0.68,
+              "spatial_depth": 0.92,
+              "halation": 0.04
+            },
+            "film_halation": {
+              "exposure": 0.66,
+              "threshold": 0.58,
+              "radius": 110,
+              "falloff": 0.85,
+              "spatial_depth": 0.78,
+              "halation": 0.88,
+              "glow_tint": "#fff1dc"
+            },
+            "atmospheric": {
+              "exposure": 1.2,
+              "threshold": 0.48,
+              "radius": 420,
+              "falloff": 1.85,
+              "spatial_depth": 0.8,
+              "halation": 0.12,
+              "glow_tint": "#fff1dc"
+            }
+          }
+        },
+        "priority": {
+          "const": {
+            "interactive_json": "preset then JSON; sliders ignored",
+            "panel_sliders": "preset then sliders; JSON ignored"
+          }
+        }
+      }
+    },
+    "status_codes": [
+      200,
+      304,
+      404
+    ]
+  },
+  "event": {
+    "name": "comfdex-glow-passes",
+    "payload_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "node",
+        "cache_key",
+        "width",
+        "height",
+        "meta"
+      ],
+      "properties": {
+        "node": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cache_key": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "meta": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "cache_version",
+            "cache_key",
+            "source_fingerprint",
+            "source_shape",
+            "analysis_shape",
+            "focal",
+            "lights",
+            "scene_version",
+            "scene_schema",
+            "scene_defaults",
+            "width",
+            "height",
+            "pass_width",
+            "pass_height",
+            "pass_bit_depth",
+            "depth_convention",
+            "normal_convention",
+            "warnings",
+            "passes",
+            "rgb_encoding",
+            "normal_png_encoding",
+            "radii_units",
+            "config_schema",
+            "default_config",
+            "presets",
+            "priority",
+            "cache_hit"
+          ],
+          "properties": {
+            "cache_version": {
+              "const": 3
+            },
+            "cache_key": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "source_fingerprint": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "source_shape": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "analysis_shape": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "focal": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            },
+            "lights": {
+              "type": "array",
+              "maxItems": 8,
+              "items": {
+                "type": "array",
+                "minItems": 8,
+                "maxItems": 8,
+                "items": {
+                  "type": "number"
+                }
+              }
+            },
+            "scene_version": {
+              "const": 2
+            },
+            "scene_schema": {
+              "const": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "version": {
+                    "const": 2
+                  },
+                  "glow_tint": {
+                    "type": "string",
+                    "pattern": "^#[0-9a-fA-F]{6}$",
+                    "default": "#ffffff"
+                  },
+                  "exposure": {
+                    "type": "number",
+                    "default": 0.85,
+                    "minimum": 0,
+                    "maximum": 2.5
+                  },
+                  "threshold": {
+                    "type": "number",
+                    "default": 0.62,
+                    "minimum": 0,
+                    "maximum": 2
+                  },
+                  "radius": {
+                    "type": "number",
+                    "default": 160,
+                    "minimum": 10,
+                    "maximum": 800
+                  },
+                  "falloff": {
+                    "type": "number",
+                    "default": 1,
+                    "minimum": 0.25,
+                    "maximum": 2.5
+                  },
+                  "spatial_depth": {
+                    "type": "number",
+                    "default": 0.85,
+                    "minimum": 0,
+                    "maximum": 1
+                  },
+                  "halation": {
+                    "type": "number",
+                    "default": 0.18,
+                    "minimum": 0,
+                    "maximum": 1
+                  },
+                  "lens_model": {
+                    "enum": [
+                      "photo",
+                      "cine",
+                      "vintage"
+                    ],
+                    "default": "photo"
+                  },
+                  "source_mode": {
+                    "enum": [
+                      "highlights",
+                      "lamps"
+                    ],
+                    "default": "highlights"
+                  },
+                  "surface": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "default": 0.7
+                  },
+                  "volume": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "default": 0.58
+                  },
+                  "dispersion": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "default": 0.48
+                  },
+                  "pins": {
+                    "type": "array",
+                    "maxItems": 8,
+                    "items": {
+                      "type": "array",
+                      "minItems": 3,
+                      "maxItems": 3,
+                      "prefixItems": [
+                        {
+                          "type": "number",
+                          "minimum": 0,
+                          "maximum": 1
+                        },
+                        {
+                          "type": "number",
+                          "minimum": 0,
+                          "maximum": 1
+                        },
+                        {
+                          "enum": [
+                            -1,
+                            1
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "version",
+                  "surface",
+                  "volume",
+                  "dispersion",
+                  "pins"
+                ]
+              }
+            },
+            "scene_defaults": {
+              "const": {
+                "lens_model": "photo",
+                "source_mode": "highlights",
+                "version": 2,
+                "exposure": 1.05,
+                "threshold": 0.4,
+                "radius": 192,
+                "falloff": 1,
+                "spatial_depth": 0.65,
+                "halation": 0.0,
+                "glow_tint": "#ffffff",
+                "surface": 0.7,
+                "volume": 0.58,
+                "dispersion": 0.48,
+                "pins": []
+              }
+            },
+            "width": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "height": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "pass_width": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "pass_height": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "pass_bit_depth": {
+              "const": 16
+            },
+            "depth_convention": {
+              "const": "log2_inverse_z_3_stops_near_1_far_0"
+            },
+            "normal_convention": {
+              "const": "signed_opengl_Y_up_Z_toward_viewer"
+            },
+            "warnings": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "passes": {
+              "type": "object",
+              "required": [
+                "rgb",
+                "depth",
+                "normal"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "rgb": {
+                  "type": "string",
+                  "pattern": "^/comfdex/glow/passes/[0-9a-f]{64}/rgb$"
+                },
+                "depth": {
+                  "type": "string",
+                  "pattern": "^/comfdex/glow/passes/[0-9a-f]{64}/depth$"
+                },
+                "normal": {
+                  "type": "string",
+                  "pattern": "^/comfdex/glow/passes/[0-9a-f]{64}/normal$"
+                }
+              }
+            },
+            "rgb_encoding": {
+              "const": "srgb_display_clipped"
+            },
+            "normal_png_encoding": {
+              "const": "opengl_signed_times_0.5_plus_0.5"
+            },
+            "radii_units": {
+              "const": "pixels_at_2048_long_edge"
+            },
+            "config_schema": {
+              "const": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "version": {
+                    "type": "integer",
+                    "const": 1
+                  },
+                  "glow_tint": {
+                    "type": "string",
+                    "pattern": "^#[0-9a-fA-F]{6}$",
+                    "default": "#ffffff"
+                  },
+                  "exposure": {
+                    "type": "number",
+                    "default": 0.85,
+                    "minimum": 0,
+                    "maximum": 2.5
+                  },
+                  "threshold": {
+                    "type": "number",
+                    "default": 0.62,
+                    "minimum": 0,
+                    "maximum": 2
+                  },
+                  "radius": {
+                    "type": "number",
+                    "default": 160,
+                    "minimum": 10,
+                    "maximum": 800
+                  },
+                  "falloff": {
+                    "type": "number",
+                    "default": 1,
+                    "minimum": 0.25,
+                    "maximum": 2.5
+                  },
+                  "spatial_depth": {
+                    "type": "number",
+                    "default": 0.85,
+                    "minimum": 0,
+                    "maximum": 1
+                  },
+                  "halation": {
+                    "type": "number",
+                    "default": 0.18,
+                    "minimum": 0,
+                    "maximum": 1
+                  }
+                }
+              }
+            },
+            "default_config": {
+              "const": {
+                "version": 1,
+                "exposure": 0.85,
+                "threshold": 0.62,
+                "radius": 160,
+                "falloff": 1,
+                "spatial_depth": 0.85,
+                "halation": 0.18,
+                "glow_tint": "#ffffff"
+              }
+            },
+            "presets": {
+              "const": {
+                "cinematic": {},
+                "pro_mist": {
+                  "exposure": 0.45,
+                  "threshold": 0.72,
+                  "radius": 72,
+                  "falloff": 0.68,
+                  "spatial_depth": 0.92,
+                  "halation": 0.04
+                },
+                "film_halation": {
+                  "exposure": 0.66,
+                  "threshold": 0.58,
+                  "radius": 110,
+                  "falloff": 0.85,
+                  "spatial_depth": 0.78,
+                  "halation": 0.88,
+                  "glow_tint": "#fff1dc"
+                },
+                "atmospheric": {
+                  "exposure": 1.2,
+                  "threshold": 0.48,
+                  "radius": 420,
+                  "falloff": 1.85,
+                  "spatial_depth": 0.8,
+                  "halation": 0.12,
+                  "glow_tint": "#fff1dc"
+                }
+              }
+            },
+            "priority": {
+              "const": {
+                "interactive_json": "preset then JSON; sliders ignored",
+                "panel_sliders": "preset then sliders; JSON ignored"
+              }
+            },
+            "cache_hit": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    }
+  },
+  "glow_pass_encoding": "unclipped received scene-linear RGB delta, before filmic shoulder",
+  "master_encoding": "CPU float32 BHWC sRGB, input unchanged; 16-bit quantization happens only when saving"
+}

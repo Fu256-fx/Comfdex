@@ -3,6 +3,15 @@ export interface ColorSample {
   width: number;
   height: number;
   components: number;
+  pixelBounds?: PixelBounds | null;
+  cacheLevel?: number;
+  colorProfile?: string;
+}
+export interface PixelBounds {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
 }
 export interface CurvePoint {
   horizontal: number;
@@ -10,11 +19,16 @@ export interface CurvePoint {
 }
 export interface NaturalColorAnalysis {
   curves: CurvePoint[][];
-  tone: { curve: CurvePoint[]; brightness: number; contrast: number };
+  tone: {
+    curve: CurvePoint[];
+    channels?: CurvePoint[][];
+    brightness: number;
+    contrast: number;
+  };
   stableCount: number;
   confidence: number;
   brightnessContrast: { brightness: number; contrast: number };
-  colorBalance: { midtones: number[] };
+  colorBalance: { shadows: number[]; midtones: number[]; highlights: number[] };
   seam: { active: boolean; recommendedOpacity: number };
 }
 export function analyzePair(

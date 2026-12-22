@@ -1,5 +1,9 @@
+import {useStudioFullscreen,readPhoto} from "./studio-display";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import type { PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from "react";
+import type {
+  PointerEvent as ReactPointerEvent,
+  WheelEvent as ReactWheelEvent,
+} from "react";
 import { readableError } from "../core/errors";
 import { createUuid } from "../core/id";
 import { isPhotoshopHost, requestHost } from "../services/bridge";
@@ -12,17 +16,23 @@ import {
   DEFAULT_GLOW_CONFIG,
   GLOW_PARAMETERS,
   GLOW_PRESETS,
+  LENS_MODELS,
+  glowConfigFromNode,
+  thresholdAt,
+  thresholdPosition,
   GLOW_VIEW_LABELS,
   GLOW_VIEW_MODES,
   GlowWebGLRenderer,
   initialGlowState,
   readGlowGraph,
+  resolveGlowLights,
 } from "./glow-preview";
 import type {
   DecodedGlowPasses,
   GlowConfig,
   GlowGraphInfo,
   GlowNumericKey,
+  LensModel,
   GlowPresetId,
   GlowStudioState,
   GlowViewMode,
@@ -42,259 +52,46 @@ interface PreparedGlow {
   graph: GlowGraphInfo;
 }
 
-const PRESET_CARDS: ReadonlyArray<{
-  id: GlowPresetId;
-  title: string;
-  desc: string;
-}> = [
-  {
-    id: "cinematic",
-    title: "经典电影柔光",
-    desc: "高光自然晕开，人物稳挡强光",
-  },
-  {
-    id: "subtle_pro_mist",
-    title: "黑柔滤镜感",
-    desc: "轻柔亮部，暗部依然扎实通透",
-  },
-  {
-    id: "optical_bloom",
-    title: "梦幻光学光晕",
-    desc: "光晕宽广顺滑，空气感拉满",
-  },
-  {
-    id: "film_halation",
-    title: "复古胶片红晕",
-    desc: "强光边缘泛出暖红胶片晕染",
-  },
+const TINT_SWATCHES = [
+  { hex: "#ffffff", name: "自然白" },
+  { hex: "#fff1dc", name: "暖白" },
+  { hex: "#ffd8a6", name: "暖金" },
+  { hex: "#cde4ff", name: "冷蓝" },
+  { hex: "#ffd4e5", name: "柔粉" },
 ];
-
-const TINT_SWATCHES: ReadonlyArray<{ hex: string; name: string }> = [
-  { hex: "#fff2de", name: "电影暖白" },
-  { hex: "#ffffff", name: "纯净自然白" },
-  { hex: "#ffd9a8", name: "落日暖金" },
-  { hex: "#cfe4ff", name: "清冷电影蓝" },
-  { hex: "#ffd6e6", name: "梦幻柔粉" },
-];
-
+type StudioKey = GlowNumericKey | "surface" | "volume" | "dispersion";
 interface SliderSpec {
-  key: GlowNumericKey;
+  key: StudioKey;
   label: string;
-  hint: string;
   step: number;
   decimals: number;
-  min?: number;
-  max?: number;
-  unit?: string;
+  unit: string;
 }
-
 const CORE_SLIDERS: readonly SliderSpec[] = [
+  { key: "exposure", label: "辉光强度", step: 0.01, decimals: 2, unit: "" },
+  { key: "threshold", label: "高光阈值", step: 0.01, decimals: 2, unit: "" },
+  { key: "radius", label: "镜头扩散", step: 1, decimals: 0, unit: " px" },
+  { key: "surface", label: "场景光", step: 0.01, decimals: 2, unit: "%" },
   {
-    key: "strength",
-    label: "辉光强弱",
-    hint: "越往右，画面高光散发的影视柔光越明显",
-    step: 0.02,
+    key: "spatial_depth",
+    label: "光路遮挡",
+    step: 0.01,
     decimals: 2,
-    max: 2.5,
-  },
-  {
-    key: "radius",
-    label: "光晕扩散范围",
-    hint: "控制光晕向外铺开的宽窄，越大越有空气氛围感",
-    step: 5,
-    decimals: 0,
-    min: 10,
-    max: 800,
-    unit: "px",
-  },
-  {
-    key: "threshold",
-    label: "哪些亮处会发光",
-    hint: "越往左越多亮处参与发光，越往右只让最亮高光起晕",
-    step: 0.02,
-    decimals: 2,
-    max: 2.0,
-  },
-  {
-    key: "occlusion_strength",
-    label: "前景遮挡明显度",
-    hint: "越高，近景人物或物体越能明显挡住背后强光，不糊脸",
-    step: 0.02,
-    decimals: 2,
-  },
-  {
-    key: "light_wrap_strength",
-    label: "边缘裹光融边",
-    hint: "让背后强光轻轻裹住发丝与轮廓边缘，消除生硬切边与白边",
-    step: 0.02,
-    decimals: 2,
-    max: 1.2,
+    unit: "%",
   },
 ];
-
-const ADVANCED_GROUPS: ReadonlyArray<{
-  title: string;
-  sliders: readonly SliderSpec[];
-}> = [
-  {
-    title: "进阶 · 亮部过渡与黑柔氛围",
-    sliders: [
-      {
-        key: "pro_mist_strength",
-        label: "整体黑柔空气感",
-        hint: "模拟电影黑柔滤镜的轻微全画面柔雾统一感",
-        step: 0.005,
-        decimals: 3,
-      },
-      {
-        key: "highlight_rolloff",
-        label: "高光防死白保护",
-        hint: "柔化最亮高光，防止大光比画面过曝死白",
-        step: 0.02,
-        decimals: 2,
-      },
-      {
-        key: "knee",
-        label: "起晕柔和过渡",
-        hint: "越大，亮部与暗部之间的起晕过渡越平顺",
-        step: 0.02,
-        decimals: 2,
-        max: 1.2,
-      },
-      {
-        key: "highlight_gain",
-        label: "高光爆发感",
-        hint: "提升强光核心的能量亮度",
-        step: 0.05,
-        decimals: 2,
-        max: 4.0,
-      },
-      {
-        key: "chroma_preserve",
-        label: "保留原图色彩",
-        hint: "越高越保留原本灯光颜色，越低越偏向所选辉光色调",
-        step: 0.02,
-        decimals: 2,
-      },
-      {
-        key: "temperature_shift",
-        label: "光晕冷暖倾向",
-        hint: "负值偏清冷蓝，正值偏暖金氛围",
-        step: 0.02,
-        decimals: 2,
-      },
-      {
-        key: "falloff_exponent",
-        label: "光晕中心聚散",
-        hint: "越低外围光晕越宽广，越高能量越集中在亮核附近",
-        step: 0.05,
-        decimals: 2,
-      },
-    ],
-  },
-  {
-    title: "进阶 · 复古胶片红晕",
-    sliders: [
-      {
-        key: "halation_strength",
-        label: "胶片红晕强弱",
-        hint: "在极亮高光边缘叠出经典电影胶片的暖红光晕",
-        step: 0.02,
-        decimals: 2,
-        max: 1.2,
-      },
-      {
-        key: "halation_radius",
-        label: "胶片红晕范围",
-        hint: "控制胶片红晕向外扩散的宽窄",
-        step: 2,
-        decimals: 0,
-        max: 240,
-        unit: "px",
-      },
-      {
-        key: "halation_warmth",
-        label: "红晕暖红程度",
-        hint: "越往右红橙胶片感越浓",
-        step: 0.02,
-        decimals: 2,
-      },
-    ],
-  },
-  {
-    title: "进阶 · 景深与遮挡细节",
-    sliders: [
-      {
-        key: "occlusion_feather",
-        label: "遮挡边缘柔和度",
-        hint: "调大让前景遮挡边界更柔和，调小则遮挡更利落",
-        step: 0.005,
-        decimals: 3,
-        max: 0.3,
-      },
-      {
-        key: "depth_focus",
-        label: "对焦景深位置",
-        hint: "配合画面「点画面选景深」，指定哪一层景深最容易起辉光",
-        step: 0.01,
-        decimals: 2,
-      },
-      {
-        key: "depth_range",
-        label: "起效景深厚度",
-        hint: "越大，前后景一起起晕的范围越广",
-        step: 0.02,
-        decimals: 2,
-      },
-    ],
-  },
-  {
-    title: "进阶 · 立体受光与发丝微光",
-    sliders: [
-      {
-        key: "normal_influence",
-        label: "立体朝向受光",
-        hint: "根据物体 3D 朝向自然衰减：迎光面亮、背光面保留暗部立体感",
-        step: 0.02,
-        decimals: 2,
-      },
-      {
-        key: "micro_normal_strength",
-        label: "发丝与皮肤微纹理受光",
-        hint: "结合原图高频纹理，让发丝、衣褶和皮肤细节更自然地接光",
-        step: 0.02,
-        decimals: 2,
-        max: 1.2,
-      },
-      {
-        key: "rim_strength",
-        label: "逆光轮廓亮边",
-        hint: "在逆光边缘勾出细腻发丝与肩线轮廓光",
-        step: 0.02,
-        decimals: 2,
-        max: 1.2,
-      },
-      {
-        key: "rim_power",
-        label: "轮廓亮边集中度",
-        hint: "越高，轮廓光越细越贴边",
-        step: 0.2,
-        decimals: 1,
-        max: 10,
-      },
-      {
-        key: "light_wrap_radius",
-        label: "裹光渗透宽度",
-        hint: "控制背景强光向人物暗部边缘渗透的像素宽度",
-        step: 1,
-        decimals: 0,
-        max: 64,
-        unit: "px",
-      },
-    ],
-  },
-];
-
+const DISPERSION: SliderSpec = {
+  key: "dispersion",
+  label: "色散强度",
+  step: 0.01,
+  decimals: 2,
+  unit: "%",
+};
+const LENS_HINTS = {
+  photo: "径向暖琥珀与冷青蓝分离",
+  cine: "横向棱镜分色，保留白芯",
+  vintage: "复古反向色边，边缘色散更强",
+};
 function GlowSlider({
   spec,
   value,
@@ -307,30 +104,79 @@ function GlowSlider({
   onChange: (next: number) => void;
 }) {
   const id = useId();
-  const [, paramMin, paramMax] = GLOW_PARAMETERS[spec.key];
-  const min = spec.min ?? paramMin;
-  const max = spec.max ?? paramMax;
+  const [, paramMin, paramMax] = GLOW_PARAMETERS[
+    spec.key as GlowNumericKey
+  ] ?? [0, 0, 1];
+  const isThreshold = spec.key === "threshold";
+  const [draft, setDraft] = useState<string>();
   const shown =
-    spec.decimals > 0 ? value.toFixed(spec.decimals) : String(Math.round(value));
+    spec.unit === "%" ? Math.round(value * 100) : value.toFixed(spec.decimals);
   return (
-    <div className="glow-slider-row">
+    <div
+      className="glow-slider-row"
+      title={
+        isThreshold
+          ? "暗调可试 0.01 或 0.001，点击右侧数值可输入"
+          : spec.key === "surface"
+            ? "联动表面受光与空气散射"
+            : undefined
+      }
+    >
       <div className="glow-slider-head">
         <label htmlFor={id}>{spec.label}</label>
-        <span className="glow-slider-val">
-          {shown}
-          {spec.unit ?? ""}
-        </span>
+        {isThreshold ? (
+          <input
+            className="glow-threshold-value"
+            type="text"
+            inputMode="decimal"
+            aria-label="高光阈值数值"
+            value={draft ?? String(value)}
+            disabled={disabled}
+            onFocus={(e) => e.currentTarget.select()}
+            onChange={(e) => setDraft(e.target.value)}
+            onBlur={() => {
+              if (draft?.trim() && Number.isFinite(Number(draft)))
+                onChange(Math.min(paramMax, Math.max(0, Number(draft))));
+              setDraft(undefined);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                e.currentTarget.blur();
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                setDraft(undefined);
+              }
+            }}
+          />
+        ) : (
+          <span className="glow-slider-val">
+            {shown}
+            {spec.unit}
+          </span>
+        )}
       </div>
-      <div className="glow-slider-hint">{spec.hint}</div>
       <input
         id={id}
         type="range"
-        min={min}
-        max={max}
-        step={spec.step}
-        value={Math.max(min, Math.min(max, value))}
+        style={{"--slider-progress": (isThreshold?thresholdPosition(value)/10:100*(value-paramMin)/(paramMax-paramMin))+"%"} as React.CSSProperties}
+        onDoubleClick={()=>onChange((DEFAULT_GLOW_CONFIG as GlowConfig)[spec.key])}
+        min={paramMin}
+        max={isThreshold ? 1000 : paramMax}
+        step={isThreshold ? 1 : spec.step}
+        value={
+          isThreshold
+            ? thresholdPosition(value)
+            : Math.max(paramMin, Math.min(paramMax, value))
+        }
+        aria-valuetext={isThreshold ? String(value) : shown + spec.unit}
         disabled={disabled}
-        onChange={(event) => onChange(Number(event.target.value))}
+        onChange={(event) => {
+          const num = Number(event.target.value);
+          onChange(isThreshold ? thresholdAt(num) : num);
+        }}
       />
     </div>
   );
@@ -344,8 +190,6 @@ function GlowWorkspace({
   fullscreen,
   highBitDepth,
   starting,
-  repreparing,
-  onToggleSam3,
   onExitFullscreen,
   onApply,
 }: {
@@ -356,8 +200,6 @@ function GlowWorkspace({
   fullscreen: boolean;
   highBitDepth: boolean;
   starting: boolean;
-  repreparing: boolean;
-  onToggleSam3: (enabled: boolean) => void;
   onExitFullscreen: () => void;
   onApply: () => void;
 }) {
@@ -371,16 +213,22 @@ function GlowWorkspace({
     pan: [number, number];
     wipe: boolean;
   } | null>(null);
+  const priorOriginal = useRef<boolean | null>(null);
   const spaceRef = useRef(false);
 
   const [renderError, setRenderError] = useState("");
-  const [eyedropper, setEyedropper] = useState(false);
+  const [tool, setTool] = useState<-1 | 0 | 1>(0);
+  const [showLights, setShowLights] = useState(false);
+  const pins = state.config.pins;
+  const lamps = useMemo(
+    () => resolveGlowLights(decoded, state.config),
+    [decoded, state.config],
+  );
   const [dragging, setDragging] = useState(false);
-  const [hudText, setHudText] = useState("拖动金色分界线对比 · 滚轮缩放");
   const [view, setView] = useState<ViewportRenderState>({
     mode: "final",
     original: false,
-    split: true,
+    split: false,
     wipe: 0.5,
     pan: [0, 0],
     zoom: 1,
@@ -402,13 +250,15 @@ function GlowWorkspace({
     });
   }
 
+  const [generation,recreate]=useState(0);
   function fitCanvas() {
     const canvas = canvasRef.current;
     const renderer = rendererRef.current;
     if (!canvas || !renderer || !renderer.w || !renderer.h) return;
     const zoom = Math.min(
-      canvas.width / renderer.w,
-      canvas.height / renderer.h,
+      8,
+      canvas.width / (decoded.original?.naturalWidth??renderer.w),
+      canvas.height / (decoded.original?.naturalHeight??renderer.h),
     );
     const next: ViewportRenderState = {
       ...viewRef.current,
@@ -420,18 +270,22 @@ function GlowWorkspace({
     scheduleRender();
   }
 
-  function zoomAt(nextZoom: number, clientOffsetX?: number, clientOffsetY?: number) {
+  function zoomAt(
+    nextZoom: number,
+    clientOffsetX?: number,
+    clientOffsetY?: number,
+  ) {
     const stage = stageRef.current;
     const canvas = canvasRef.current;
     if (!stage || !canvas) return;
-    const clamped = Math.max(0.4, Math.min(8, nextZoom));
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const clamped = Math.max(0.03, Math.min(8, nextZoom));
+    const dpr = (window.devicePixelRatio || 1);
     const ox = clientOffsetX ?? stage.clientWidth / 2;
     const oy = clientOffsetY ?? stage.clientHeight / 2;
     const px = ox * dpr - canvas.width / 2;
     const py = oy * dpr - canvas.height / 2;
     const cur = viewRef.current;
-    const ratio = clamped / Math.max(0.05, cur.zoom);
+    const ratio = clamped / Math.max(0.03, cur.zoom);
     const next: ViewportRenderState = {
       ...cur,
       zoom: clamped,
@@ -445,6 +299,10 @@ function GlowWorkspace({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+    const lost=(event:Event)=>{event.preventDefault();rendererRef.current=null;setRenderError("正在恢复显卡预览…");};
+    const restore=()=>recreate(x=>x+1);
+    canvas.addEventListener("webglcontextrestored",restore);
+    canvas.addEventListener("webglcontextlost", lost);
     try {
       const renderer = new GlowWebGLRenderer(canvas);
       rendererRef.current = renderer;
@@ -457,24 +315,31 @@ function GlowWorkspace({
         window.cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
+      canvas.removeEventListener("webglcontextlost", lost);
+      canvas.removeEventListener("webglcontextrestored",restore);
       rendererRef.current?.dispose();
       rendererRef.current = null;
     };
-  }, []);
+  }, [fullscreen,generation]);
 
   useEffect(() => {
     const renderer = rendererRef.current;
     const stage = stageRef.current;
     const canvas = canvasRef.current;
     if (!renderer || !stage || !canvas) return;
-    renderer.load(decoded);
-    renderer.configure(state.config);
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    try{
+      renderer.load(decoded);
+      renderer.configure(state.config);
+    }catch(failure){
+      setRenderError(readableError(failure));
+      return;
+    }
+    const dpr = (window.devicePixelRatio || 1);
     const rect = stage.getBoundingClientRect();
     canvas.width = Math.max(1, Math.round(rect.width * dpr));
     canvas.height = Math.max(1, Math.round(rect.height * dpr));
     fitCanvas();
-  }, [decoded]);
+  }, [decoded, fullscreen,generation]);
 
   useEffect(() => {
     const renderer = rendererRef.current;
@@ -492,7 +357,7 @@ function GlowWorkspace({
     const canvas = canvasRef.current;
     if (!stage || !canvas) return;
     const updateSize = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const dpr = (window.devicePixelRatio || 1);
       const rect = stage.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
       canvas.width = Math.max(1, Math.round(rect.width * dpr));
@@ -503,7 +368,7 @@ function GlowWorkspace({
     ro.observe(stage);
     updateSize();
     return () => ro.disconnect();
-  }, [fullscreen]);
+  }, [fullscreen,generation]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -511,25 +376,31 @@ function GlowWorkspace({
       if (/INPUT|TEXTAREA|SELECT/.test(tag)) return;
       if (event.key === "\\") {
         event.preventDefault();
+        priorOriginal.current ??= viewRef.current.original;
         setView((prev) => ({ ...prev, original: true }));
       } else if (event.code === "Space") {
         event.preventDefault();
         spaceRef.current = true;
-      } else if (event.key === "Escape" && fullscreen) {
+      } else if ((event.key === "Escape" || event.key.toLowerCase()==="f") && fullscreen && !event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey) {
         event.preventDefault();
         onExitFullscreen();
       }
     };
     const onKeyUp = (event: KeyboardEvent) => {
       if (event.key === "\\") {
-        setView((prev) => ({ ...prev, original: false }));
+        restoreOriginal();
       } else if (event.code === "Space") {
         spaceRef.current = false;
       }
     };
+    function restoreOriginal() {
+      const original = priorOriginal.current;
+      priorOriginal.current = null;
+      if (original !== null) setView((prev) => ({ ...prev, original }));
+    }
     const onBlur = () => {
       spaceRef.current = false;
-      setView((prev) => (prev.original ? { ...prev, original: false } : prev));
+      restoreOriginal();
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
@@ -543,6 +414,8 @@ function GlowWorkspace({
 
   function patchConfig(patch: Partial<GlowConfig>, preset?: GlowPresetId) {
     const nextPreset = preset ?? state.preset;
+    if (patch.surface !== undefined)
+      patch = { ...patch, volume: patch.surface * (0.58 / 0.7) };
     onChange({
       ...state,
       preset: nextPreset,
@@ -550,12 +423,16 @@ function GlowWorkspace({
     });
   }
 
-  function applyPreset(preset: GlowPresetId) {
+  function applyPreset(preset: GlowPresetId, reset = false) {
     onChange({
       ...state,
       preset,
       config: clampGlowConfig(
-        { ...DEFAULT_GLOW_CONFIG, ...GLOW_PRESETS[preset] },
+        {
+          ...DEFAULT_GLOW_CONFIG,
+          ...GLOW_PRESETS[preset],
+          pins: reset ? [] : pins,
+        },
         preset,
       ),
     });
@@ -567,28 +444,41 @@ function GlowWorkspace({
     const canvas = canvasRef.current;
     if (!stage || !canvas) return;
     const rect = stage.getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = (window.devicePixelRatio || 1);
     const x = (event.clientX - rect.left) * dpr;
     const y = (event.clientY - rect.top) * dpr;
-    stage.setPointerCapture(event.pointerId);
-    if (eyedropper) {
-      const sample = rendererRef.current?.sampleDepth(
-        x,
-        y,
-        viewRef.current.zoom,
-        viewRef.current.pan,
-      );
-      if (sample !== null && sample !== undefined) {
-        patchConfig({ depth_focus: Math.round(sample * 1000) / 1000 });
-        setEyedropper(false);
+    if (
+      state.config.source_mode === "lamps" &&
+      tool &&
+      event.button === 0 &&
+      !spaceRef.current
+    ) {
+      const v = viewRef.current;
+      const u =
+        0.5 + (x - canvas.width / 2 - v.pan[0]) / ((decoded.original?.naturalWidth??decoded.rgb.width) * v.zoom);
+      const t =
+        0.5 +
+        (y - canvas.height / 2 - v.pan[1]) / ((decoded.original?.naturalHeight??decoded.rgb.height) * v.zoom);
+      if (
+        u >= 0 &&
+        u <= 1 &&
+        t >= 0 &&
+        t <= 1 &&
+        !disabled &&
+        pins.length < 8
+      ) {
+        patchConfig({ pins: [...pins, [u, t, tool]] });
+        if (pins.length === 7) setTool(0);
       }
       return;
     }
+    stage.setPointerCapture(event.pointerId);
     const wipe =
       viewRef.current.split &&
       !spaceRef.current &&
       event.button === 0 &&
-      (!fullscreen || Math.abs(x / canvas.width - viewRef.current.wipe) < 0.045);
+      (!fullscreen ||
+        Math.abs(x / canvas.width - viewRef.current.wipe) < 0.045);
     dragRef.current = { x, y, pan: [...viewRef.current.pan], wipe };
     setDragging(true);
     if (wipe) {
@@ -604,22 +494,9 @@ function GlowWorkspace({
     const canvas = canvasRef.current;
     if (!stage || !canvas) return;
     const rect = stage.getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = (window.devicePixelRatio || 1);
     const x = (event.clientX - rect.left) * dpr;
     const y = (event.clientY - rect.top) * dpr;
-    const sample = rendererRef.current?.sampleDepth(
-      x,
-      y,
-      viewRef.current.zoom,
-      viewRef.current.pan,
-    );
-    setHudText(
-      `缩放 ${Math.round(viewRef.current.zoom * 100)}%${
-        sample !== null && sample !== undefined
-          ? ` · 景深 ${Math.round(sample * 100)}%`
-          : ""
-      }${eyedropper ? " · 点击画面设定发光景深层" : ""}`,
-    );
     const drag = dragRef.current;
     if (!drag) return;
     if (drag.wipe) {
@@ -653,104 +530,136 @@ function GlowWorkspace({
   }
 
   const sizeLabel = useMemo(() => {
-    if (!decoded.sourceWidth || !decoded.sourceHeight) return "原图尺寸";
-    return `原图 ${decoded.sourceWidth}×${decoded.sourceHeight}`;
-  }, [decoded.sourceWidth, decoded.sourceHeight]);
+    return decoded.original ? `原像素 ${decoded.original.naturalWidth}×${decoded.original.naturalHeight} · GPU` :
+      `分析图 ${decoded.rgb.width}×${decoded.rgb.height} · GPU`;
+  }, [decoded]);
 
   const stageEl = (
-    <div
-      ref={stageRef}
-      className={`glow-stage-wrap${fullscreen ? "" : " glow-inline-stage"}${
-        eyedropper ? " is-eyedropper" : ""
-      }${dragging ? " is-dragging" : ""}`}
-      onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={endDrag}
-      onPointerCancel={endDrag}
-      onWheel={handleWheel}
-    >
-      <canvas ref={canvasRef} />
+    <div className={fullscreen ? "glow-viewer" : "glow-viewer is-inline"}>
       <div
-        className="glow-float glow-float-l"
-        onPointerDown={(e) => e.stopPropagation()}
+        ref={stageRef}
+        style={tool ? { cursor: "crosshair" } : undefined}
+        className={`glow-stage-wrap${fullscreen ? "" : " glow-inline-stage"}${dragging ? " is-dragging" : ""}`}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        onWheel={handleWheel}
       >
-        <button
-          type="button"
-          className={view.original ? "is-active" : undefined}
-          title="按住查看处理前的原图（快捷键 \）"
-          onPointerDown={(e) => {
-            e.stopPropagation();
-            e.currentTarget.setPointerCapture(e.pointerId);
-            setView((prev) => ({ ...prev, original: true }));
-          }}
-          onPointerUp={() => setView((prev) => ({ ...prev, original: false }))}
-          onPointerCancel={() =>
-            setView((prev) => ({ ...prev, original: false }))
-          }
-        >
-          按住看原图
-        </button>
-        <button
-          type="button"
-          className={view.split ? "is-active" : undefined}
-          onClick={() => setView((prev) => ({ ...prev, split: !prev.split }))}
-        >
-          左右对比线
-        </button>
-        {fullscreen && (
-          <button
-            type="button"
-            className={eyedropper ? "is-active" : undefined}
-            onClick={() => setEyedropper((v) => !v)}
-          >
-            点画面选景深
-          </button>
-        )}
+        <canvas ref={canvasRef} aria-label="影视辉光实时画布" />
+        {state.config.source_mode === "lamps" &&
+          (showLights || tool !== 0) &&
+          !view.original &&
+          [
+            ...lamps.map(([u, v]) => [u, v, 1]),
+            ...pins.filter((p) => p[2] < 0),
+          ].map(([u, v, sign], i) => {
+            const dpr = (window.devicePixelRatio || 1);
+            return (
+              <span
+                key={i}
+                className={"glow-marker" + (sign < 0 ? " is-minus" : "")}
+                style={{
+                  left:
+                    "calc(50% + " +
+                    ((u - 0.5) * (decoded.original?.naturalWidth??decoded.rgb.width) * view.zoom + view.pan[0]) /
+                      dpr +
+                    "px)",
+                  top:
+                    "calc(50% + " +
+                    ((v - 0.5) * (decoded.original?.naturalHeight??decoded.rgb.height) * view.zoom + view.pan[1]) /
+                      dpr +
+                    "px)",
+                }}
+              >
+                {sign < 0 ? "−" : i + 1}
+              </span>
+            );
+          })}
       </div>
       <div
-        className="glow-float glow-float-r"
+        className="glow-float"
         onPointerDown={(e) => e.stopPropagation()}
+        onWheel={(e) => e.stopPropagation()}
       >
-        <select
-          aria-label="检查视图"
-          value={view.mode}
-          onChange={(event) =>
-            setView((prev) => ({
-              ...prev,
-              mode: event.target.value as GlowViewMode,
-            }))
-          }
+        {["原图", "对比", "效果"].map((label, i) => (
+          <button
+            key={label}
+            type="button"
+            className={
+              (view.original ? 0 : view.split ? 1 : 2) === i
+                ? "is-active"
+                : undefined
+            }
+            aria-pressed={(view.original ? 0 : view.split ? 1 : 2) === i}
+            onClick={() =>
+              setView((v) => ({ ...v, original: i === 0, split: i === 1 }))
+            }
+          >
+            {label}
+          </button>
+        ))}
+        <button type="button" onClick={fitCanvas}>
+          适应
+        </button>
+        <button type="button" onClick={() => zoomAt(1)}>
+          1:1
+        </button>
+        <button
+          type="button"
+          onClick={() => zoomAt(view.zoom / 1.4)}
+          aria-label="缩小"
         >
-          {GLOW_VIEW_MODES.map((mode) => (
-            <option key={mode} value={mode}>
-              {GLOW_VIEW_LABELS[mode]}
-            </option>
-          ))}
-        </select>
+          −
+        </button>
+        <span title="预览像素比例">{Math.round(view.zoom * 100)}%</span>
+        <button
+          type="button"
+          onClick={() => zoomAt(view.zoom * 1.4)}
+          aria-label="放大"
+        >
+          ＋
+        </button>
+        {fullscreen && (
+          <select
+            aria-label="检查视图"
+            value={view.mode}
+            onChange={(e) =>
+              setView((v) => ({
+                ...v,
+                original: false,
+                split: false,
+                mode: e.target.value as GlowViewMode,
+              }))
+            }
+          >
+            {GLOW_VIEW_MODES.map((mode) => (
+              <option key={mode} value={mode}>
+                {GLOW_VIEW_LABELS[mode]}
+              </option>
+            ))}
+          </select>
+        )}
         <button
           type="button"
           disabled={disabled}
-          onClick={() => applyPreset("cinematic")}
+          onClick={() => {
+            applyPreset("cinematic", true);
+            setTool(0);
+            setShowLights(false);
+            fitCanvas();
+            setView((v) => ({
+              ...v,
+              original: false,
+              split: false,
+              mode: "final",
+              wipe: 0.5,
+            }));
+          }}
         >
-          重设
+          重置
         </button>
       </div>
-      <div className="glow-hud">{hudText}</div>
-      {fullscreen && (
-        <div
-          className="glow-float-b"
-          onPointerDown={(e) => e.stopPropagation()}
-        >
-          <button type="button" onClick={fitCanvas}>
-            适应
-          </button>
-          {[1, 2, 4, 8].map((z) => (
-            <button key={z} type="button" onClick={() => zoomAt(z)}>
-              {z * 100}%
-            </button>
-          ))}
-        </div>
-      )}
     </div>
   );
 
@@ -761,62 +670,132 @@ function GlowWorkspace({
           {renderError}
         </p>
       )}
-      <div className="glow-section-title">一键电影风格</div>
-      <div className="glow-presets">
-        {PRESET_CARDS.map((card) => (
+      <div className="glow-modes" role="group" aria-label="发光来源">
+        {(["highlights", "lamps"] as const).map((mode) => (
           <button
-            key={card.id}
             type="button"
+            key={mode}
+            aria-pressed={state.config.source_mode === mode}
             disabled={disabled}
-            className={`glow-preset-card${
-              state.preset === card.id ? " is-active" : ""
-            }`}
-            onClick={() => applyPreset(card.id)}
+            onClick={() => {
+              setTool(0);
+              setShowLights(false);
+              patchConfig({ source_mode: mode });
+            }}
           >
-            <b>{card.title}</b>
-            <span>{card.desc}</span>
+            {mode === "highlights" ? "原图高光" : "识别灯光"}
           </button>
         ))}
       </div>
-
-      <div className="glow-matte-box">
-        <div className="glow-matte-copy">
-          <b>复杂发丝精抠遮挡</b>
-          <span>
-            {repreparing
-              ? "正在分析发丝边界，请稍候…"
-              : state.sam3Matte
-                ? "已开启 SAM3 + 发丝去污，防逆光白边"
-                : "遇到复杂逆光发丝时开启，边缘遮挡更细腻"}
+      {state.config.source_mode === "lamps" && (
+        <>
+          <div className="glow-lights">
+            <button
+              type="button"
+              aria-pressed={showLights}
+              onClick={() => {
+                setShowLights(!showLights);
+                setTool(0);
+              }}
+              title="显示或隐藏光源位置"
+            >
+              {pins.some((p) => p[2] > 0) ? "手动" : "自动"} · {lamps.length} 灯
+            </button>
+            {([1, -1] as const).map((sign) => (
+              <button
+                key={sign}
+                type="button"
+                disabled={disabled || pins.length >= 8}
+                aria-pressed={tool === sign}
+                onClick={() => {
+                  setTool(tool === sign ? 0 : sign);
+                  setView((v) => ({ ...v, original: false, split: false }));
+                }}
+              >
+                {sign > 0 ? "＋ 指定" : "− 排除"}
+              </button>
+            ))}
+            <button
+              type="button"
+              disabled={disabled || !pins.length}
+              onClick={() => patchConfig({ pins: pins.slice(0, -1) })}
+            >
+              撤销
+            </button>
+          </div>
+          {(tool !== 0 || pins.length > 0 || !lamps.length) && (
+            <div className="glow-hint">
+              <span>
+                {pins.length >= 8
+                  ? "已达 8 个标记"
+                  : tool === 1
+                    ? "点选发光处，仅指定的灯参与空间照明和散射"
+                    : tool === -1
+                      ? "点选要排除的光源，局部辉光也会减弱"
+                      : lamps.length
+                        ? "点击灯数查看位置"
+                        : "未选中光源，可降低阈值或手动指定"}
+              </span>
+              {pins.length > 0 && (
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => {
+                    patchConfig({ pins: [] });
+                    setTool(0);
+                  }}
+                >
+                  恢复自动
+                </button>
+              )}
+            </div>
+          )}
+        </>
+      )}
+      <div className="glow-core-sliders">
+        {CORE_SLIDERS.map((spec) => (
+          <GlowSlider
+            key={spec.key}
+            spec={spec}
+            value={state.config[spec.key]}
+            disabled={disabled}
+            onChange={(next) => patchConfig({ [spec.key]: next })}
+          />
+        ))}
+      </div>
+      <div className="glow-lens-select" role="group" aria-label="镜头类型">
+        <div className="glow-slider-head">
+          <strong>镜头类型</strong>
+          <span className="glow-slider-val">
+            {LENS_HINTS[state.config.lens_model]}
           </span>
         </div>
-        <input
-          type="checkbox"
-          aria-label="启用复杂发丝精抠遮挡"
-          checked={state.sam3Matte}
-          disabled={disabled || repreparing}
-          onChange={(event) => onToggleSam3(event.target.checked)}
-        />
+        <div className="glow-lens-bank">
+          {(Object.keys(LENS_MODELS) as LensModel[]).map((model) => (
+            <button
+              type="button"
+              key={model}
+              disabled={disabled}
+              title={LENS_HINTS[model]}
+              aria-label={LENS_MODELS[model][0]}
+              aria-pressed={state.config.lens_model === model}
+              onClick={() => patchConfig({ lens_model: model })}
+            >
+              {LENS_MODELS[model][0].replace("镜头", "")}
+            </button>
+          ))}
+        </div>
       </div>
-
-      <div className="glow-section-title">常用调光</div>
-      {CORE_SLIDERS.map((spec) => (
-        <GlowSlider
-          key={spec.key}
-          spec={spec}
-          value={state.config[spec.key]}
-          disabled={disabled}
-          onChange={(next) => patchConfig({ [spec.key]: next })}
-        />
-      ))}
-
+      <GlowSlider
+        spec={DISPERSION}
+        value={state.config.dispersion}
+        disabled={disabled}
+        onChange={(dispersion) => patchConfig({ dispersion })}
+      />
       <div className="glow-slider-row">
         <div className="glow-slider-head">
           <label>辉光色调</label>
           <span className="glow-slider-val">{state.config.glow_tint}</span>
-        </div>
-        <div className="glow-slider-hint">
-          点色球快速切换氛围，也可点右侧色块自由取色
         </div>
         <div className="glow-swatches">
           {TINT_SWATCHES.map((sw) => (
@@ -845,22 +824,6 @@ function GlowWorkspace({
           />
         </div>
       </div>
-
-      {ADVANCED_GROUPS.map((group) => (
-        <details key={group.title} className="glow-advanced">
-          <summary>{group.title}</summary>
-          {group.sliders.map((spec) => (
-            <GlowSlider
-              key={spec.key}
-              spec={spec}
-              value={state.config[spec.key]}
-              disabled={disabled}
-              onChange={(next) => patchConfig({ [spec.key]: next })}
-            />
-          ))}
-        </details>
-      ))}
-
       {decoded.warnings.length > 0 && (
         <div className="glow-warning-note">
           提示：{decoded.warnings.join("；")}
@@ -877,7 +840,10 @@ function GlowWorkspace({
             <Icon name="spark" size={16} />
             <span>影视辉光 · 全屏实时预览</span>
             {highBitDepth && (
-              <span className="relight-bit-badge" title="端到端 16-bit 无损通道处理">
+              <span
+                className="relight-bit-badge"
+                title="端到端 16-bit 无损通道处理"
+              >
                 16-bit
               </span>
             )}
@@ -887,7 +853,7 @@ function GlowWorkspace({
             <button
               type="button"
               className="secondary-button"
-              disabled={starting || repreparing}
+              disabled={starting}
               onClick={onExitFullscreen}
             >
               <Icon name="minimize" size={14} />
@@ -896,38 +862,16 @@ function GlowWorkspace({
             <button
               type="button"
               className="primary-button"
-              disabled={disabled || starting || repreparing}
+              disabled={disabled || starting}
               onClick={onApply}
             >
-              {starting ? "正在提交…" : "确定并回贴新图层"}
+              {starting ? "正在提交…" : "确定并回贴"}
             </button>
           </div>
         </header>
         <div className="glow-fs-body">
           {stageEl}
-          <aside className="glow-sidebar">
-            {controlsEl}
-            <div className="glow-fs-footer">
-              <button
-                type="button"
-                className="secondary-button"
-                style={{ flex: 1 }}
-                disabled={starting || repreparing}
-                onClick={onExitFullscreen}
-              >
-                返回
-              </button>
-              <button
-                type="button"
-                className="primary-button"
-                style={{ flex: 2 }}
-                disabled={disabled || starting || repreparing}
-                onClick={onApply}
-              >
-                {starting ? "正在提交…" : "按原图 16-bit 回贴"}
-              </button>
-            </div>
-          </aside>
+          <aside className="glow-sidebar">{controlsEl}</aside>
         </div>
       </div>
     );
@@ -936,49 +880,41 @@ function GlowWorkspace({
   return (
     <>
       {stageEl}
-      <div className="relight-body">{controlsEl}</div>
+      <div className="relight-body glow-panel-controls">{controlsEl}</div>
     </>
   );
 }
 
 export function GlowFullscreenApp() {
   const [decoded, setDecoded] = useState<DecodedGlowPasses>();
-  const [preview, setPreview] = useState<GlowPreviewPasses>();
-  const [capture, setCapture] = useState<CapturedInput>();
-  const [serverUrl, setServerUrl] = useState("");
   const [state, setState] = useState<GlowStudioState>(initialGlowState);
   const [highBitDepth, setHighBitDepth] = useState(false);
   const [error, setError] = useState("");
   const [finishing, setFinishing] = useState(false);
-  const [repreparing, setRepreparing] = useState(false);
 
   useEffect(() => {
     let active = true;
     void requestHost<{
       preview: GlowPreviewPasses;
-      capture?: CapturedInput;
-      serverUrl?: string;
       state: GlowStudioState;
       bitDepth?: 8 | 16 | 32;
       theme?: string;
     }>("glow.fullscreen.init", undefined, 15_000)
-      .then((payload) => {
+      .then(async (payload) => {
         if (!active || !payload?.preview)
           throw new Error("未收到影视辉光预览数据。");
         if (payload.theme)
           document.documentElement.dataset.theme = payload.theme;
         setHighBitDepth((payload.bitDepth ?? 8) > 8);
-        setPreview(payload.preview);
-        setCapture(payload.capture);
-        setServerUrl(payload.serverUrl ?? "");
         if (payload.state?.config) {
           setState({
             preset: payload.state.preset ?? "cinematic",
             config: clampGlowConfig(payload.state.config, payload.state.preset),
-            sam3Matte: Boolean(payload.state.sam3Matte),
           });
         }
-        setDecoded(decodeGlowPasses(payload.preview));
+        const passes=decodeGlowPasses(payload.preview);
+        if(payload.preview.original)passes.original=await readPhoto(payload.preview.original);
+        if(active)setDecoded(passes);
       })
       .catch((failure) => {
         if (active) setError(readableError(failure));
@@ -991,51 +927,18 @@ export function GlowFullscreenApp() {
   useEffect(() => {
     if (!decoded || finishing) return;
     const timer = window.setTimeout(() => {
-      void requestHost(
-        "glow.fullscreen.sync",
-        { state, preview },
-        5_000,
-      ).catch(() => {});
+      void requestHost("glow.fullscreen.sync", { state }, 5_000).catch(
+        () => {},
+      );
     }, 80);
     return () => window.clearTimeout(timer);
-  }, [decoded, state, preview, finishing]);
-
-  async function toggleSam3(enabled: boolean) {
-    if (!serverUrl || !capture || repreparing || finishing) return;
-    setRepreparing(true);
-    setError("");
-    try {
-      const result = await requestHost<{
-        capture: CapturedInput;
-        preview: GlowPreviewPasses;
-      }>(
-        "glow.prepare",
-        {
-          url: serverUrl,
-          capture,
-          matteMode: enabled ? "sam3_foreground" : "auto_none",
-        },
-        190_000,
-      );
-      setPreview(result.preview);
-      setDecoded(decodeGlowPasses(result.preview));
-      setState((prev) => ({ ...prev, sam3Matte: enabled }));
-    } catch (failure) {
-      setError(readableError(failure));
-    } finally {
-      setRepreparing(false);
-    }
-  }
+  }, [decoded, state, finishing]);
 
   async function finish(action: "back" | "apply") {
     if (finishing) return;
     setFinishing(true);
     try {
-      await requestHost(
-        "glow.fullscreen.finish",
-        { action, state, preview },
-        10_000,
-      );
+      await requestHost("glow.fullscreen.finish", { action, state }, 10_000);
     } catch (failure) {
       setError(readableError(failure));
       setFinishing(false);
@@ -1067,8 +970,6 @@ export function GlowFullscreenApp() {
           fullscreen
           highBitDepth={highBitDepth}
           starting={finishing}
-          repreparing={repreparing}
-          onToggleSam3={(enabled) => void toggleSam3(enabled)}
           onExitFullscreen={() => void finish("back")}
           onApply={() => void finish("apply")}
         />
@@ -1097,15 +998,18 @@ export function GlowStudio({
   const [nativeFullscreenOpen, setNativeFullscreenOpen] = useState(false);
   const [error, setError] = useState("");
   const [starting, setStarting] = useState(false);
-  const [repreparing, setRepreparing] = useState(false);
   const request = useRef<AbortController>();
   const submitId = useRef("");
   const submitting = useRef(false);
 
   useEffect(() => () => request.current?.abort(), []);
+  useEffect(()=>{
+    const key=prepared?.preview.original;
+    return ()=>{if(key?.startsWith("frame:"))void requestHost("preview.release",{key}).catch(()=>{});};
+  },[prepared?.preview.original]);
 
   function close() {
-    if (submitting.current || nativeFullscreenOpen || repreparing) return;
+    if (submitting.current || nativeFullscreenOpen) return;
     request.current?.abort();
     request.current = undefined;
     setInPanelFullscreen(false);
@@ -1124,19 +1028,29 @@ export function GlowStudio({
     setOpen(true);
     try {
       const graph = readGlowGraph(workflow);
+      setState({
+        preset: "cinematic",
+        config: glowConfigFromNode(graph.graph[graph.glow]),
+      });
       if (pending.signal.aborted) return;
       const result = await requestHost<{
         capture: CapturedInput;
         preview: GlowPreviewPasses;
       }>(
         "glow.prepare",
-        { url: serverUrl, matteMode: "auto_none" },
+        { url: serverUrl, analysisMp: 4, maxEdge: 1280 },
         195_000,
         undefined,
         pending.signal,
       );
       if (pending.signal.aborted) return;
+      if (result.preview.sceneVersion !== 2)
+        throw new Error(
+          "当前服务仍在使用旧版辉光节点。请更新 comfdex_workflows 并重启 ComfyUI。",
+        );
       const decoded = decodeGlowPasses(result.preview);
+      if(result.preview.original)decoded.original=await readPhoto(result.preview.original);
+      if(pending.signal.aborted)return;
       setPrepared({
         capture: result.capture,
         preview: result.preview,
@@ -1150,55 +1064,27 @@ export function GlowStudio({
     }
   }
 
-  async function toggleSam3(enabled: boolean) {
-    if (!prepared || repreparing || starting || nativeFullscreenOpen) return;
-    setRepreparing(true);
-    setError("");
-    try {
-      const result = await requestHost<{
-        capture: CapturedInput;
-        preview: GlowPreviewPasses;
-      }>(
-        "glow.prepare",
-        {
-          url: serverUrl,
-          capture: prepared.capture,
-          matteMode: enabled ? "sam3_foreground" : "auto_none",
-        },
-        195_000,
-      );
-      const decoded = decodeGlowPasses(result.preview);
-      setPrepared((prev) =>
-        prev ? { ...prev, preview: result.preview, decoded } : prev,
-      );
-      setState((prev) => ({ ...prev, sam3Matte: enabled }));
-    } catch (failure) {
-      setError(readableError(failure));
-    } finally {
-      setRepreparing(false);
-    }
-  }
-
+  useEffect(()=>{
+    if(prepared && isPhotoshopHost() && !window.comfdexDesktop) void openFullscreen();
+  },[prepared]);
+  const enterFullscreen=useStudioFullscreen(open&&!nativeFullscreenOpen,inPanelFullscreen,setInPanelFullscreen,openFullscreen);
   async function openFullscreen() {
-    if (!prepared || starting || nativeFullscreenOpen || repreparing) return;
+    if (!prepared || starting || nativeFullscreenOpen) return;
     if (inPanelFullscreen) {
       setInPanelFullscreen(false);
       return;
     }
-    if (isPhotoshopHost()) {
+    if (isPhotoshopHost() && !window.comfdexDesktop) {
       setNativeFullscreenOpen(true);
       try {
         const result = await requestHost<{
           supported?: boolean;
           action?: "back" | "apply";
           state?: GlowStudioState;
-          preview?: GlowPreviewPasses;
         }>(
           "glow.fullscreen",
           {
             preview: prepared.preview,
-            capture: prepared.capture,
-            serverUrl,
             state,
             bitDepth: prepared.capture.bitDepth,
             theme: document.documentElement.dataset.theme ?? "ps-blue",
@@ -1213,16 +1099,9 @@ export function GlowStudio({
                   result.state.config,
                   result.state.preset,
                 ),
-                sam3Matte: Boolean(result.state.sam3Matte),
               }
             : state;
           setState(nextState);
-          if (result.preview && result.preview.cacheKey !== prepared.preview.cacheKey) {
-            const decoded = decodeGlowPasses(result.preview);
-            setPrepared((prev) =>
-              prev ? { ...prev, preview: result.preview!, decoded } : prev,
-            );
-          }
           setNativeFullscreenOpen(false);
           if (result.action === "apply") {
             await submit(nextState);
@@ -1235,7 +1114,7 @@ export function GlowStudio({
         setNativeFullscreenOpen(false);
       }
     }
-    setInPanelFullscreen(true);
+    await enterFullscreen();
   }
 
   async function submit(overrideState?: GlowStudioState) {
@@ -1265,6 +1144,14 @@ export function GlowStudio({
         workflowText: JSON.stringify(bound),
         workflowPrimaryInputNode: prepared.graph.input,
         workflowOutputNode: prepared.graph.output,
+        workflowOutputLayers: [
+          {
+            nodeId: prepared.graph.output,
+            name: "Comfdex · 影视辉光（滤色）",
+            blendMode: "screen",
+            extractMode: "screen-diff",
+          },
+        ],
         workflowInputNodes: [],
       });
       onJob(job);
@@ -1288,15 +1175,15 @@ export function GlowStudio({
         }
         onClick={() => void prepare()}
       >
-        打开辉光预览
+        打开辉光实时预览
       </button>
       {open && (
         <PanelDialog
           className={`relight-dialog${inPanelFullscreen ? " is-fullscreen" : ""}`}
-          title="影视辉光"
+          title="影视辉光 · 实时预览"
           titleId="glow-title"
           closeLabel="关闭影视辉光"
-          closeDisabled={starting || nativeFullscreenOpen || repreparing}
+          closeDisabled={starting || nativeFullscreenOpen}
           headerActions={
             prepared && !inPanelFullscreen ? (
               <>
@@ -1311,7 +1198,7 @@ export function GlowStudio({
                 <button
                   type="button"
                   className="secondary-button relight-fs-trigger"
-                  disabled={starting || nativeFullscreenOpen || repreparing}
+                  disabled={starting || nativeFullscreenOpen}
                   aria-label="全屏预览"
                   title="打开全屏大窗实时预览"
                   onClick={() => void openFullscreen()}
@@ -1328,7 +1215,9 @@ export function GlowStudio({
         >
           {!prepared && !error && (
             <div className="relight-body">
-              <p role="status">正在读取原图并分析景深与法线，准备实时辉光预览…</p>
+              <p role="status">
+                正在读取原图并分析景深与法线，准备实时辉光预览…
+              </p>
             </div>
           )}
           {prepared && (
@@ -1340,8 +1229,6 @@ export function GlowStudio({
               fullscreen={inPanelFullscreen}
               highBitDepth={(prepared.capture.bitDepth ?? 8) > 8}
               starting={starting}
-              repreparing={repreparing}
-              onToggleSam3={(enabled) => void toggleSam3(enabled)}
               onExitFullscreen={() => setInPanelFullscreen(false)}
               onApply={() => void submit()}
             />
@@ -1358,7 +1245,7 @@ export function GlowStudio({
               <button
                 type="button"
                 className="secondary-button"
-                disabled={starting || nativeFullscreenOpen || repreparing}
+                disabled={starting || nativeFullscreenOpen}
                 onClick={close}
               >
                 取消
@@ -1366,12 +1253,10 @@ export function GlowStudio({
               <button
                 type="button"
                 className="primary-button"
-                disabled={
-                  !prepared || starting || busy || nativeFullscreenOpen || repreparing
-                }
+                disabled={!prepared || starting || busy || nativeFullscreenOpen}
                 onClick={() => void submit()}
               >
-                {starting ? "正在提交…" : "确定并回贴"}
+                {starting ? "正在提交…" : "滤色图层回贴"}
               </button>
             </div>
           )}

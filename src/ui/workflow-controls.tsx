@@ -313,7 +313,7 @@ export function ImageInputPicker({
       {document &&
         !document.selection &&
         (input.kind === "selection" || input.range === "selection") && (
-          <p className="field-note">当前无选区，将使用整幅画布。</p>
+          <p className="field-note">无选区，使用整幅画布。</p>
         )}
       {control.hint && <p className="field-note">{control.hint}</p>}
       {preview && (

@@ -45,7 +45,7 @@ export function decodePng(
         (width * height > 40_000_000 &&
           (width !== expectedSize?.width ||
             height !== expectedSize.height ||
-            width * height > 100_000_000)) ||
+            width * height > 160_000_000)) ||
         data[10] ||
         data[11] ||
         data[12]

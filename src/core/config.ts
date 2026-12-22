@@ -1,3 +1,4 @@
+import { restoreProxy, proxyAddress } from "./network";
 import { AppError } from "./errors";
 import { normalizeCliConfig } from "./cli-config";
 import { normalizeMirrorUrl } from "./updates";
@@ -72,6 +73,8 @@ export function patchState(
 ): StoredState {
   if (!change || typeof change !== "object" || Array.isArray(change))
     throw new AppError("STORAGE_WRITE", "配置更新格式不正确。");
+  if (change.config && "networkProxy" in change.config && change.config.networkProxy !== "")
+    proxyAddress(change.config.networkProxy);
   if (change.config?.updateMirrorUrl !== undefined)
     normalizeMirrorUrl(change.config.updateMirrorUrl);
   return restoreState({
@@ -112,11 +115,11 @@ export function normalizeComfyUrl(value: string): string {
   }
   if (
     !["127.0.0.1", "localhost"].includes(url.hostname) ||
-    !["8188", "8189"].includes(url.port)
+    !/^\d+$/.test(url.port) || Number(url.port) < 1024 || Number(url.port) > 65535
   ) {
     throw new AppError(
       "URL_PERMISSION",
-      "本首版仅支持本机 8188 / 8189 端口；其他服务器将在后续版本接入。",
+      "仅支持本机 localhost 或 127.0.0.1，端口范围为 1024 至 65535。",
     );
   }
   return `http://localhost:${url.port}`;
@@ -141,7 +144,11 @@ export function restoreState(value: unknown): StoredState {
         ? data.config.updateSource : "auto",
       ...(updateMirrorUrl ? { updateMirrorUrl } : {}),
       comfyUrl: normalizeComfyUrl(data.config.comfyUrl),
+      ...(typeof data.config.comfyPackageRoot === "string" && data.config.comfyPackageRoot
+        ? { comfyPackageRoot: data.config.comfyPackageRoot } : {}),
       localOnly: data.config.localOnly !== false,
+      networkProxy: restoreProxy(data.config.networkProxy),
+      ...(data.config.networkProxyLocked === true && {networkProxyLocked:true}),
       cliBridge: normalizeCliConfig(data.config.cliBridge),
       grsDefaultAdded: true,
       grsImageCatalogVersion: 1,

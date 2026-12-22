@@ -1,3 +1,50 @@
+## Comfdex 1.2.19
+
+- **三方本地 CLI 合规升级与原生 MCP/ACP 架构**：
+  - **Work 模式原生工具调度**：本地 CLI 的 Work 模式将多轮工具调度交给官方客户端本身，仅通过当轮临时 stdio MCP（不监听端口、不修改全局 CLI 配置）提供 Comfdex/Photoshop 工具，普通 Chat 不开放 Photoshop 操作；快照、权限校验、调用配额与自动成组仍由宿主统一执行。
+    - **AGY（Google）**：Work 走官方 `agy acp` + 临时 MCP，仅放行本轮已登记工具的 `allow_once` 权限请求，其余权限一律拒绝；Chat 走 `stream-json` 并合并模型档位（思考强度移至 AI Agent 输入框下方按模型实际支持档位选择并记住当前会话选择）。
+    - **Codex（OpenAI）**：Work 走官方 `codex exec` + `--ignore-user-config` + `--sandbox read-only` + 单轮 `mcp_servers` 接入，禁用内置联网与终端工具。
+    - **Claude Code（Anthropic）**：Work 走官方 `claude -p --strict-mcp-config --setting-sources= --permission-mode dontAsk` + 本轮 `--mcp-config` 与 `--allowedTools mcp__comfdex`。
+- **独立代理与防直连（Fail-Closed）加固**：
+  - 本地 CLI 启动前强制校验独立 HTTP 代理地址及端口可达（支持 `comfdex-proxy-lock.json` 硬锁与 `nativeOnly`），子进程隔离覆写代理环境变量并拦截脚本覆写和工作目录项目配置。
+  - 禁止插件拉起外部浏览器登录（`cli.login` 及独立代理下非本机外链均拦截，AGY 触发 OAuth 提示即刻中止），运行中每 2 秒探活，首次失败即终止整个进程树且不对代理错误自动重试。
+- **弹窗体验优化与双端一致**：
+  - **Photoshop 插件版**：本机助手固定在 `comfdex-session\ComfdexCliBridge.exe` 稳定路径，勾选一次「记住我的选择」后重开/重载不再重复弹窗；会话心跳改为原子写入并延长模态窗容忍时间，同版本重载自动热复用；设置、SKILL 编辑、预览与危险操作确认收归面板内展示；打开设置或聊天页不自动探测 CLI 模型。
+  - **Windows 桌面版**：Electron 原生拉起所有本机助手与 CLI（全程 0 权限弹窗），修复桌面版 AGY Chat 退出时临时目录瞬态占用（`EBUSY`）覆盖回复的问题。
+
+首次安装请下载 `Comfdex-1.2.19-Windows-AllInOne.exe`（内含 Windows 桌面版与 Photoshop 插件），或按需下载 `Comfdex-1.2.19-PLUGINS.zip` / `Comfdex-Desktop-1.2.19-Windows-x64.exe`。已有用户可在「设置 → 更新」中自动联合升级。
+
+## Comfdex 1.2.13
+
+- **AI Work 全面开放 Comfdex 全部功能调用**（保持面板零冗余按钮）：
+  - **二次打光（`comfdex_run_relight`）**：支持 Work 直接配置 1–6 盏 3D 光源（面光/点光/平行光/聚光）、环境光、法线与阴影强度及人像眼神光，自动调用 MoGe-2 几何分析并 8/16 位无损回传「Comfdex · 二次打光」双层组（正片叠底阴影层 + 滤色灯光层），支持同文档复用几何缓存。
+  - **影视辉光（`comfdex_run_glow`）**：支持 Work 调用全部 4 套辉光预设（电影/柔焦/胶片晕光/大气散射）、原图高光或识别灯光（含手动灯光坐标 `pins`）、三种镜头模型与 AI 辅助胶片光韵分支，默认以 16-bit 滤色光效层无损回贴。
+  - **一键换衣、多图参考、自然光雾分层与任意服务器工作流（`comfdex_run_local_tool` / `comfdex_check_workflow` / `comfdex_list_capabilities`）**：开放次级参考图入口（`referenceImages` 支持本地绝对路径、ComfyUI `input/` 文件名、`ps:document` 及 `ps:layer:<图层ID>`），支持自然光雾 `layered` 分层/合成切换，并新增 `workflowPath` 直接读取、预检并运行 ComfyUI 工作流目录中的任意工作流。
+  - **吻君深度匹配追色（`ps_match_color` `mode: "deepMatch"`）**：Photoshop UXP 插件版 Work 现可直接调用吻君 1.8.3 深度匹配算法（带局部蒙版精修）。
+  - **云端生图多参考图与自然校色回贴（`comfdex_run_cloud_image`）**：支持附加 1–5 张本地参考图路径（`referenceImagePaths`），回贴自动遵循面板自然校色配置（可设 `naturalColor: false` 关闭）。
+  - **本机 ComfyUI / 秋叶整合包管理（`comfdex_local_comfy`）**：支持无文档状态下检查服务与显存状态、扫描本机整合包、连接已运行实例，或安全启动用户已选定保存的默认整合包（绝不自动启动未选定过的离线环境）。
+  - **工具目录全覆盖（`ps_tool_catalog`）**：统一检索全部 Photoshop 与 Comfdex 工具及调用示例。
+
+## Comfdex 1.2.12
+
+- **AI Work 专业修图与 MCP 式内置工具体系全面升级**（零新增面板按钮）：
+  - **内置工具发现与调度（`ps_tool_catalog`）**：统一管理全部 Photoshop 工具、参数定义与原生 `ps_batch_play` ActionJSON 示例，支持按关键词和工具名检索，按宿主能力自动暴露/隐藏工具。
+  - **多点取色与局部精修画笔（`ps_sample_colors` / `ps_retouch` / `ps_mask_brush`）**：支持 8/16 位 RGB 原画布像素坐标取色、独立新层非破坏性画笔、减淡、加深、仿制、纹理修复、污点修复、柔化、细节锐化与局部推移/收缩/膨胀（遵循当前选区）；UXP 插件支持直接局部绘制图层像素蒙版并保留笔触外蒙版。
+  - **自由变换、局部透视变形与高低频分离（`ps_transform` / `ps_perspective` / `ps_frequency_separation`）**：支持按中心旋转/缩放/翻转/位移指定图层；支持将可见合成图或指定图层矩形按凸四边形角点做 8/16 位无黑边透视投影到新图层；支持 8/16 位标准线性光高低频分离。
+  - **自动局部前后复查与分步检查点（`ps_checkpoint`）**：执行精修画笔、蒙版画笔与透视变形时自动读取操作前后局部预览并附带像素变化统计（兼容直连 API 与本地 CLI）；支持单轮内最多创建 4 个活动文档检查点并按需安全回退。
+- **连接入口精简与秋叶一键扫描启动**：将本机秋叶整合包扫描、记住目录、一键启动/复用连接收进顶部连接状态入口，折叠手动端口设置，扩展支持 `1024–65535` 本机端口。
+- **基础编辑新增「吻君 · 一键白棚」**：接入 `Comfdex_吻君 一键白棚.json` 与 `lm_wenjun_studio` 专用工作台（支持全棚修匀、地面去污、电商白底及 AI Work 全参数调用）。
+
+## Comfdex 1.1.4
+
+- 自然校色各模式新建的调整层统一以「吻君」开头。已有图层名称保持不变。
+
+## Comfdex 1.1.3
+
+- Photoshop 插件内的自然校色升级至 1.8.3（作者吻君）。原有校色开关和偏好继续生效。
+- 在「设置 → 偏好 → 校色方式」中可选深度匹配。回图透明外围被裁掉或读取缓存层级不同时，按文档坐标对齐有效区域和局部蒙版。底图覆盖不足时保留回图并提示原因。
+- 深度匹配适用于 8/16 位 RGB，自动计算调整层，使用 100% 强度。扩图使用精细曲线。
+
 ## Comfdex 1.1.0
 
 - **影视辉光工作台（基础编辑新增）**：支持实时预览电影柔光、星芒与前景景深遮挡效果，配套 ComfyUI 16-bit 节点按原图精度无损回贴到 Photoshop 新图层。

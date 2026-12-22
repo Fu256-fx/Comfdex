@@ -1,6 +1,7 @@
 import { AppError, readableError } from "../core/errors";
 import { normalizeComfyUrl } from "../core/config";
-import { parseWorkflow, validateWorkflow } from "../core/workflows";
+import { MAX_WORKFLOW_BYTES, parseWorkflow, validateWorkflow } from "../core/workflows";
+import { strToU8 } from "fflate";
 import type {
   ApiWorkflow,
   GeneratedAsset,
@@ -31,6 +32,7 @@ export class ComfyClient {
     init: RequestInit = {},
     binary: false | "input" | "output" = false,
     timeoutMs = 12000,
+    maxJsonBytes?: number,
   ): Promise<any> {
     const controller =
       typeof AbortController === "undefined"
@@ -74,7 +76,13 @@ export class ComfyClient {
           checkSize(bytes.byteLength);
           return bytes;
         }
+        if (maxJsonBytes && Number(response.headers?.get("content-length")) > maxJsonBytes) {
+          controller?.abort();
+          throw new AppError("COMFY_RESPONSE_SIZE", "模块或工作流超过 2 MiB。");
+        }
         const text = await response.text();
+        if (maxJsonBytes && (text.length > maxJsonBytes || strToU8(text).length > maxJsonBytes))
+          throw new AppError("COMFY_RESPONSE_SIZE", "模块或工作流超过 2 MiB。");
         if (text.length > 32 * 1024 * 1024)
           throw new AppError("COMFY_RESPONSE_SIZE", "服务响应超过首版限制。");
         try {
@@ -122,6 +130,10 @@ export class ComfyClient {
     }
   }
   async health(): Promise<{ ok: true }> {
+    await this.deviceMemory();
+    return { ok: true };
+  }
+  async deviceMemory() {
     let stats;
     try {
       stats = await this.request("/system_stats", {}, false, 4000);
@@ -143,7 +155,12 @@ export class ComfyClient {
         "COMFY_RESPONSE",
         "该地址未返回预期的 ComfyUI 服务信息。",
       );
-    return { ok: true };
+    const mib = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0
+      ? Math.round(value / MIB) : null;
+    return stats.devices.slice(0, 8).map((d: any) => ({
+      type: String(d?.type || "unknown").slice(0, 30),
+      totalMiB: mib(d?.vram_total), freeMiB: mib(d?.vram_free),
+    }));
   }
   async clearImageCache(): Promise<{ removed: number }> {
     return this.request("/comfdex/cache/clear", {
@@ -154,9 +171,9 @@ export class ComfyClient {
   }
   async getGlowNode(
     nodeId: string,
-    maxEdge = 1024,
+    maxEdge = 2560,
   ): Promise<{ cache_key: string; meta: Record<string, unknown> }> {
-    const safeEdge = Math.max(256, Math.min(1600, Math.round(maxEdge)));
+    const safeEdge = Math.max(256, Math.min(3072, Math.round(maxEdge)));
     return this.request(
       `/comfdex/glow/node/${encodeURIComponent(nodeId)}?max_edge=${safeEdge}`,
       {},
@@ -167,9 +184,9 @@ export class ComfyClient {
   async getGlowPass(
     cacheKey: string,
     passName: "rgb" | "depth" | "normal" | "matte",
-    maxEdge = 1024,
+    maxEdge = 2560,
   ): Promise<Uint8Array> {
-    const safeEdge = Math.max(256, Math.min(1600, Math.round(maxEdge)));
+    const safeEdge = Math.max(256, Math.min(3072, Math.round(maxEdge)));
     return this.request(
       `/comfdex/glow/passes/${encodeURIComponent(cacheKey)}/${passName}?max_edge=${safeEdge}`,
       {},
@@ -228,6 +245,7 @@ export class ComfyClient {
       {},
       false,
       4000,
+      MAX_WORKFLOW_BYTES,
     );
     return JSON.stringify(data);
   }
@@ -251,13 +269,16 @@ export class ComfyClient {
     return { ok: true, nodes, nodeCount: Object.keys(nodes).length };
   }
   async uploadImage(bytes: Uint8Array, filename: string): Promise<string> {
-    if (!/^[a-zA-Z0-9_-]{1,100}\.png$/.test(filename))
-      throw new AppError("FILENAME", "上传图片需要安全的 PNG 文件名。");
+    const ext = /^[a-zA-Z0-9_-]{1,100}\.(png|jpe?g|webp)$/i.exec(filename)?.[1]?.toLowerCase();
+    if (!ext)
+      throw new AppError("FILENAME", "上传图片需要安全的 PNG/JPG/WebP 文件名。");
+    const mime =
+      ext === "webp" ? "image/webp" : ext === "png" ? "image/png" : "image/jpeg";
     const boundary = `comfdex-${this.clientId.replace(/[^a-zA-Z0-9]/g, "").slice(-32)}-${Date.now()}`;
     const ascii = (text: string) =>
       Uint8Array.from(text, (character) => character.charCodeAt(0));
     const header = ascii(
-      `--${boundary}\r\nContent-Disposition: form-data; name="image"; filename="${filename}"\r\nContent-Type: image/png\r\n\r\n`,
+      `--${boundary}\r\nContent-Disposition: form-data; name="image"; filename="${filename}"\r\nContent-Type: ${mime}\r\n\r\n`,
     );
     const footer = ascii(
       `\r\n--${boundary}\r\nContent-Disposition: form-data; name="type"\r\n\r\ninput\r\n--${boundary}\r\nContent-Disposition: form-data; name="overwrite"\r\n\r\nfalse\r\n--${boundary}--\r\n`,

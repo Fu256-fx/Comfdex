@@ -12,10 +12,8 @@ import type { CloudSource } from "../core/cloud-source";
 import { inspectDocument } from "./images";
 import type { ImageCache } from "./image-cache";
 import { writeResultInModal } from "./write-result";
-import {
-  captureColorReference,
-  hasReferenceColorVariation,
-} from "./natural-color";
+import { captureColorReference } from "./natural-color";
+import { hasReferenceColorVariation } from "../core/natural-color";
 import type {
   NaturalColorResult,
   ResultWriteOptions,
@@ -240,9 +238,10 @@ export async function writeCloudSelection(
               const reference =
                 source?.colorReference ??
                 colorOptions.colorReference ??
-                (await captureColorReference(photoshop, destination, target));
+                (await captureColorReference(photoshop, destination, target, undefined, colorOptions.naturalColorSettings?.mode));
               colorOptions.colorReference =
                 reference.sample &&
+                colorOptions.naturalColorSettings?.mode !== "deepMatch" &&
                 !hasReferenceColorVariation(reference.sample)
                   ? { reason: "选区原图为纯色或缺少可匹配的色彩、明暗变化" }
                   : reference;

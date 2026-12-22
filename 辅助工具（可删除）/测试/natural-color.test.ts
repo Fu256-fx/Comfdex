@@ -121,6 +121,15 @@ function host(
       },
     },
     imaging: {
+      async putLayerMask({ layerID, imageData, targetBounds, replace }: any) {
+        calls.push({
+          type: "mask",
+          layerID,
+          targetBounds,
+          replace,
+          pixels: imageData.pixels.slice(),
+        });
+      },
       async getPixels(request: any) {
         calls.push({ type: "read", request, layerCount: layers.length });
         if (request.layerID === undefined && options.noReference)
@@ -185,6 +194,10 @@ function host(
           document.activeLayers = [
             layers.find((l) => l.id === c._target[0]._id),
           ];
+        if (c._obj === "make" && c.new?._class === "channel") {
+          document.activeLayers[0].hasUserMask = true;
+          return [{ _obj: "make" }];
+        }
         if (c._obj === "make") {
           made++;
           if (made === options.failMake)
@@ -238,7 +251,7 @@ test("natural color preserves the author's algorithm hash and restores default-o
   );
   assert.equal(
     createHash("sha256").update(algorithm).digest("hex"),
-    "991cf737366404cb63a4bea99a57ea21a52a70ab2830d5bff44800b642146cd5",
+    "7449779be22d379c1244062e1f42fdfe8187d9a99d81c1d6c07b6826d6c5a4b0",
   );
   assert.equal(defaultState().config.naturalColor, true);
   const old = defaultState();
@@ -593,15 +606,31 @@ test("cloud return uses same correction transaction, preserves selection alpha a
   assert.equal(h.calls.filter((c) => c.type === "modal").length, 1);
   const second = host();
   const name = "comfdex-01234567-89ab-cdef-0123-456789abcdef-cloud.png";
-  const jobs = new CloudJobs(second.ps, {
-    folder: async () => ({ getEntries: async () => [
-      { name, isFile: true, getMetadata: async () => ({}) },
-    ] }),
-    read: async () => ({ file: {}, bytes: png }),
-  } as any, async () => ({}) as any);
+  const jobs = new CloudJobs(
+    second.ps,
+    {
+      folder: async () => ({
+        getEntries: async () => [
+          { name, isFile: true, getMetadata: async () => ({}) },
+        ],
+      }),
+      read: async () => ({ file: {}, bytes: png }),
+    } as any,
+    async () => ({}) as any,
+  );
   const restored = await jobs.restoreLatest();
-  const first = await jobs.writeSelection(restored!.id, "one-click", "test", true);
-  const duplicate = await jobs.writeSelection(restored!.id, "one-click", "test", false);
+  const first = await jobs.writeSelection(
+    restored!.id,
+    "one-click",
+    "test",
+    true,
+  );
+  const duplicate = await jobs.writeSelection(
+    restored!.id,
+    "one-click",
+    "test",
+    false,
+  );
   assert.deepEqual(duplicate, first);
   assert.equal(second.layers.length, 4);
   assert.equal(second.calls.filter((c) => c.type === "modal").length, 1);
@@ -649,18 +678,42 @@ test("cloud result targets the original document and retains its captured select
     },
   };
   const png = encodePng(sample(12), 64, 64, 4);
-  const receipt = await writeCloudSelection(h.ps, "test", {} as any, png, "image/png", true, source);
+  const receipt = await writeCloudSelection(
+    h.ps,
+    "test",
+    {} as any,
+    png,
+    "image/png",
+    true,
+    source,
+  );
   assert.equal(receipt.documentId, h.document.id);
   assert.deepEqual(receipt.bounds, source.bounds);
   assert.equal(receipt.naturalColor?.status, "applied");
   assert.deepEqual([h.layers[1].pixels[3], h.layers[1].pixels[7]], [0, 128]);
   assert.equal(h.ps.app.activeDocument, another);
   assert.equal(h.document.selection, null);
-  assert.equal(h.calls.filter((call) => call.type === "read" && call.request.layerID === undefined).length, 0);
+  assert.equal(
+    h.calls.filter(
+      (call) => call.type === "read" && call.request.layerID === undefined,
+    ).length,
+    0,
+  );
   h.ps.app.documents = [another];
-  await assert.rejects(writeCloudSelection(h.ps, "test", {} as any, png, "image/png", true, source), {
-    code: "PS_DOCUMENT_CHANGED",
-  });
+  await assert.rejects(
+    writeCloudSelection(
+      h.ps,
+      "test",
+      {} as any,
+      png,
+      "image/png",
+      true,
+      source,
+    ),
+    {
+      code: "PS_DOCUMENT_CHANGED",
+    },
+  );
   assert.equal(h.layers.length, 4);
 });
 
@@ -755,8 +808,9 @@ test("basic outpaint without real generated overlap skips rather than creating e
 });
 
 test("real generated overlap produces nonidentity outpaint curves; neutral pairs and disabled color preserve the workflow result", async () => {
-  for (const [shift, enabled] of [
+  for (const [shift, enabled, deep] of [
     [12, true],
+    [12, true, true],
     [0, true],
     [12, false],
   ] as const) {
@@ -772,7 +826,9 @@ test("real generated overlap produces nonidentity outpaint curves; neutral pairs
     const downloads: string[] = [];
     const jobs = new LocalJob(h.ps, "test", undefined, async () => ({
       naturalColor: enabled,
-      naturalColorSettings: DEFAULT_NATURAL_COLOR_SETTINGS,
+      naturalColorSettings: deep
+        ? deepSettings
+        : DEFAULT_NATURAL_COLOR_SETTINGS,
     }));
     Object.assign(jobs, {
       job: { id: "generated-overlap", toolId: "outpaint", status: "writing" },
@@ -825,6 +881,10 @@ test("real generated overlap produces nonidentity outpaint curves; neutral pairs
         "adjustments use the raw generation, avoiding double correction with the baked seam match",
       );
       assert.equal(jobs.get()?.naturalColorResults?.[0].status, "applied");
+      assert.equal(
+        jobs.get()?.naturalColorResults?.[0].mode,
+        "precisionCurves",
+      );
     } else {
       assert.equal(adjustments.length, 0);
       assert.deepEqual(h.layers[1].pixels, main);
@@ -1326,7 +1386,19 @@ test("selection-required imported workflows honor natural color for selection an
           `${outputRange} return must honor the saved natural color switch: ${jobs.get()!.message}`,
         );
         if (applied) assert.equal(color?.mode, mode);
-        assert.equal(h.layers.length, applied ? 4 : 2);
+        // v1.8.3 fits B=0/C=0 for the full-document action fixture.
+        // A neutral brightness layer would have no effect.
+        const balanceOnly =
+          mode === "actionLayers" && outputRange === "document";
+        assert.equal(h.layers.length, applied ? (balanceOnly ? 3 : 4) : 2);
+        if (balanceOnly) {
+          assert.equal(h.layers[2].adjustment[0]._obj, "colorBalance");
+          assert.ok(
+            h.layers[2].adjustment[0].midtoneLevels.some(
+              (n: number) => n !== 0,
+            ),
+          );
+        }
         assert.equal(h.inspect().submissions, 1);
         assert.deepEqual(h.inspect().submitted.reference, h.graph.reference);
       }
@@ -1459,6 +1531,8 @@ test("both correction modes honor individual strengths and select-adjustment pre
     const types = h.calls
       .filter((c) => c._obj === "make")
       .map((c) => c.using.type._obj);
+    for (const layer of h.layers.slice(2))
+      assert.match(layer.name, /^吻君 · 自然校色 · .+ \[T2\]$/);
     assert.deepEqual(
       types,
       mode === "precisionCurves"
@@ -1622,6 +1696,24 @@ test("SDPPP direct image return creates editable correction layers for each new 
     [{ type: "resume", commit: true }],
   );
   const fail = host({ failMake: 3 });
+  const deepHost = host();
+  const deepReports: NaturalColorResult[] = [];
+  const deepDirect = new SdpppPhotoshop(deepHost.ps, async () => ({
+    naturalColor: true,
+    naturalColorSettings: deepSettings,
+    onNaturalColor: (color) => deepReports.push(color),
+  }));
+  await deepDirect.call("sendImages", params);
+  assert.deepEqual(
+    deepReports.map((r) => r.mode),
+    ["deepMatch", "deepMatch"],
+  );
+  assert.equal(
+    deepHost.calls.filter(
+      (c) => c.type === "read" && c.request.layerID === undefined,
+    ).length,
+    1,
+  );
   const failedReports: NaturalColorResult[] = [];
   const failing = new SdpppPhotoshop(fail.ps, async () => ({
     naturalColor: true,
@@ -1781,4 +1873,223 @@ test("trimmed cached layer keeps transparent padding in the correct half of the 
         x < 180 ? 0 : 255,
       );
   assert.equal(disposed, true);
+});
+const deepSettings = {
+  ...DEFAULT_NATURAL_COLOR_SETTINGS,
+  mode: "deepMatch",
+} as const;
+
+test("deep match aligns trimmed cache levels and writes each local mask at the actual return position", async () => {
+  const h = host();
+  const state = defaultState();
+  state.config.naturalColorSettings = deepSettings;
+  assert.equal(
+    restoreState(state).config.naturalColorSettings?.mode,
+    "deepMatch",
+  );
+  const getPixels = h.ps.imaging.getPixels;
+  const requestBounds = { x: 8, y: 4, width: 112, height: 88 };
+  h.ps.imaging.getPixels = async (request: any) => {
+    const read = await getPixels(request);
+    const level = request.layerID ? 1 : 2;
+    const scale = 2 ** level;
+    assert.equal(request.applyAlpha, false);
+    assert.equal(request.componentSize, undefined);
+    const data = request.layerID ? sample(12) : sample();
+    read.imageData.getData = async ({ fullRange }: any) => {
+      assert.equal(fullRange, false);
+      return Uint16Array.from(data, (v) => Math.round((v * 32768) / 255));
+    };
+    return {
+      ...read,
+      level,
+      sourceBounds: {
+        left: region.x / scale,
+        top: region.y / scale,
+        width: region.width / scale,
+        height: region.height / scale,
+      },
+    };
+  };
+  h.document.bitsPerChannel = 16;
+  let result: NaturalColorResult | undefined;
+  const pixels = new Uint8Array(requestBounds.width * requestBounds.height * 4);
+  await writeResult(
+    h.ps,
+    "test",
+    h.source,
+    requestBounds,
+    { ...requestBounds, pixels },
+    "deep",
+    {
+      naturalColor: true,
+      naturalColorSettings: {
+        ...deepSettings,
+        toneStrength: 0,
+        colorStrength: 0,
+      },
+      onNaturalColor: (value) => {
+        result = value;
+      },
+    },
+  );
+  assert.equal(result?.status, "applied", result?.reason);
+  assert.equal(result?.mode, "deepMatch");
+  assert.deepEqual(
+    result?.layerIds,
+    h.layers.slice(2).map((layer) => layer.id),
+  );
+  assert.ok(
+    h.layers.slice(2).every((layer) => layer.grouped && layer.opacity === 100),
+  );
+  for (const layer of h.layers.slice(2))
+    assert.match(layer.name, /^吻君｜深度 .+ \[T2\]$/);
+  const masks = h.calls.filter((c) => c.type === "mask");
+  assert.ok(masks.length > 0);
+  for (const mask of masks) {
+    assert.deepEqual(mask.targetBounds, { left: region.x, top: region.y });
+    assert.equal(mask.pixels.length, 64 * 64);
+    assert.ok(mask.pixels.some((v: number) => v > 0));
+    assert.equal(mask.replace, false);
+  }
+  assert.equal(h.document.activeLayers[0].id, 2);
+  assert.equal(h.calls.filter((c) => c.type === "dispose-read").length, 2);
+  assert.deepEqual(
+    h.calls.filter((c) => c.type === "resume").map((c) => c.commit),
+    [true],
+  );
+});
+
+test("deep match rejects uncovered, shifted, mismatched and HDR samples while retaining the returned layer", async () => {
+  for (const [issue, message] of [
+    ["coverage", /未覆盖/],
+    ["offset", /超出请求/],
+    ["profile", /颜色配置不同/],
+    ["hdr", /8\/16/],
+    ["missing", /实读范围/],
+    ["small", /32 × 32/],
+  ] as const) {
+    const h = host();
+    if (issue === "hdr") h.document.bitsPerChannel = 32;
+    const getPixels = h.ps.imaging.getPixels;
+    h.ps.imaging.getPixels = async (request: any) => {
+      const read = await getPixels(request);
+      read.sourceBounds = { ...request.sourceBounds };
+      if (issue === "coverage" && !request.layerID) read.sourceBounds.left++;
+      if (issue === "offset" && request.layerID) read.sourceBounds.right++;
+      if (issue === "small" && request.layerID) read.sourceBounds.right -= 40;
+      if (issue === "missing") delete read.sourceBounds;
+      if (issue === "profile")
+        read.imageData.colorProfile = request.layerID ? "sRGB" : "Display P3";
+      return read;
+    };
+    let result: NaturalColorResult | undefined;
+    await writeResult(
+      h.ps,
+      "test",
+      h.source,
+      region,
+      { ...region, pixels: sample(12) },
+      "deep",
+      {
+        naturalColor: true,
+        naturalColorSettings: deepSettings,
+        onNaturalColor: (value) => {
+          result = value;
+        },
+      },
+    );
+    assert.equal(result?.status, "skipped");
+    assert.match(result?.reason ?? "", message);
+    assert.equal(h.layers.length, 2);
+    assert.deepEqual(
+      h.calls.filter((c) => c.type === "resume").map((c) => c.commit),
+      [true],
+    );
+  }
+});
+
+test("deep match accepts a frozen cloud selection and honors select-adjustment", async () => {
+  const h = host({ noReference: true });
+  const receipt = await writeCloudSelection(
+    h.ps,
+    "test",
+    {} as any,
+    encodePng(sample(12), 64, 64, 4),
+    "image/png",
+    {
+      naturalColor: true,
+      naturalColorSettings: { ...deepSettings, selectAdjustment: true },
+    },
+    {
+      document: h.source,
+      bounds: region,
+      colorReference: {
+        sample: { width: 64, height: 64, components: 4, data: sample() },
+      },
+    },
+  );
+  assert.equal(
+    receipt.naturalColor?.mode,
+    "deepMatch",
+    receipt.naturalColor?.reason,
+  );
+  assert.equal(
+    h.document.activeLayers[0].id,
+    receipt.naturalColor?.layerIds?.at(-1),
+  );
+  const reads = h.calls.filter((c) => c.type === "read");
+  assert.equal(reads.length, 1);
+  assert.equal(reads[0].request.colorProfile, "sRGB IEC61966-2.1");
+});
+
+test("deep cloud matching skips flat and partially covered frozen references", async () => {
+  for (const flat of [true, false]) {
+    const h = host({ flatReference: flat });
+    const receipt = await writeCloudSelection(
+      h.ps,
+      "test",
+      {} as any,
+      encodePng(sample(12), 64, 64, 4),
+      "image/png",
+      { naturalColor: true, naturalColorSettings: deepSettings },
+      flat
+        ? undefined
+        : {
+            document: h.source,
+            bounds: region,
+            colorReference: {
+              sample: { width: 64, height: 64, components: 4, data: sample() },
+              sourceBounds: { ...region, width: 60 },
+            },
+          },
+    );
+    assert.equal(receipt.naturalColor?.status, "skipped");
+    assert.match(receipt.naturalColor?.reason ?? "", flat ? /纯色/ : /未覆盖/);
+    assert.equal(h.layers.length, 2);
+  }
+});
+
+test("deep local mask failures roll back the entire result transaction", async () => {
+  const h = host();
+  h.ps.imaging.putLayerMask = async () => {
+    throw Error("mask rejected");
+  };
+  await assert.rejects(
+    writeResult(
+      h.ps,
+      "test",
+      h.source,
+      region,
+      { ...region, pixels: sample(12) },
+      "deep",
+      { naturalColor: true, naturalColorSettings: deepSettings },
+    ),
+    /mask rejected/,
+  );
+  assert.equal(h.layers.length, 1);
+  assert.deepEqual(
+    h.calls.filter((c) => c.type === "resume").map((c) => c.commit),
+    [false],
+  );
 });

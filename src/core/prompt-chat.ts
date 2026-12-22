@@ -17,11 +17,12 @@ export interface ChatImage {
   height: number;
 }
 export type ChatSkillSnapshot = Pick<PromptSkill, "id" | "name" | "content">;
-export type ChatThinkingLevel = "off" | "low" | "high" | "xhigh";
+export type ChatThinkingLevel = "off" | "low" | "medium" | "high" | "xhigh";
 export const DEFAULT_CHAT_THINKING_LEVEL: ChatThinkingLevel = "high";
 export const CHAT_THINKING_LABELS: Record<ChatThinkingLevel, string> = {
   off: "关闭",
   low: "低",
+  medium: "中",
   high: "高",
   xhigh: "最高",
 };
@@ -29,7 +30,7 @@ export function isChatThinkingLevel(
   value: unknown,
 ): value is ChatThinkingLevel {
   return (
-    value === "off" || value === "low" || value === "high" || value === "xhigh"
+    value === "off" || value === "low" || value === "medium" || value === "high" || value === "xhigh"
   );
 }
 export type ChatMode = "chat" | "work";
@@ -38,6 +39,8 @@ export interface ToolLog {
   label: string;
   ok: boolean;
   summary: string;
+  durationMs?: number;
+  argsSummary?: string;
 }
 export interface TurnBaseline {
   documentId: number;
@@ -47,8 +50,17 @@ export interface TurnBaseline {
   rolledBack?: boolean;
 }
 export type ChatProgress =
-  | { phase: "tool"; name: string; label: string; status: "running" | "done" | "error"; summary?: string }
+  | {
+      phase: "tool";
+      name: string;
+      label: string;
+      status: "running" | "done" | "error";
+      summary?: string;
+      durationMs?: number;
+      argsSummary?: string;
+    }
   | { phase: "baseline"; baseline: Omit<TurnBaseline, "rolledBack"> }
+  | { phase: "reconnect"; attempt: number; max: number }
   | { phase: "thinking" }
   | { phase: "answer"; delta: string };
 export interface ChatStopSignal {
@@ -62,28 +74,46 @@ export interface ChatStopSignal {
 }
 export const CHAT_REQUEST_TIMEOUT_MS = 630000;
 export const MAX_CHAT_IMAGES = 4;
-export const CHAT_IMAGE_SIDE = 1536;
+export const CHAT_IMAGE_SIDE = 4096;
+export const CHAT_IMAGE_BYTES = 18 * 1024 * 1024;
+// Leave room for scanlines and compression overhead even for noisy RGBA PNGs.
+export const CHAT_IMAGE_PIXELS = 4_500_000;
+export function chatImageSize(width: number, height: number) {
+  const scale = Math.min(1, CHAT_IMAGE_SIDE / Math.max(width, height),
+    Math.sqrt(CHAT_IMAGE_PIXELS / (width * height)));
+  return {
+    width: Math.max(1, Math.floor(width * scale)),
+    height: Math.max(1, Math.floor(height * scale)),
+  };
+}
 export interface ChatMessage {
   mode?: ChatMode;
   toolLogs?: ToolLog[];
   baseline?: TurnBaseline;
   limitReached?: boolean;
+  errorReason?: string;
+  errorCode?: string;
+  elapsedMs?: number;
+  modelKey?: string;
   id: string;
   role: "user" | "assistant";
   text: string;
   images: ChatImage[];
   skillRef?: string | null;
+  skillRefs?: string[];
   thinkingLevel?: ChatThinkingLevel;
   incomplete?: true;
 }
 export interface PromptConversation {
   mode?: ChatMode;
   webSearch?: boolean;
+  chatSearch?: boolean;
   id: string;
   title: string;
   modelKey: string;
   skillId: string;
   draftSkillRef?: string;
+  skills?: { id: string; ref?: string }[];
   replyMode?: "complete";
   thinkingLevel?: ChatThinkingLevel;
   draft: string;
@@ -91,6 +121,15 @@ export interface PromptConversation {
   messages: ChatMessage[];
   updatedAt: number;
 }
+export function sentSkillRefs(message: ChatMessage) {
+  return message.skillRefs ?? (message.skillRef ? [message.skillRef] : []);
+}
+
+export function composeSkills(skills: ChatSkillSnapshot[]) {
+  if (skills.length < 2) return skills[0]?.content;
+  return skills.map(({name, content}, i) => `## SKILL ${i + 1} · ${name}\n${content}`).join("\n\n");
+}
+
 export interface ChatCacheData {
   schemaVersion: 1;
   cacheId: string;
@@ -229,10 +268,10 @@ export function validateChatCache(value: unknown): ChatCacheData {
         text(i.label, 160) &&
         Number.isSafeInteger(i.width) &&
         i.width > 0 &&
-        i.width <= 2048 &&
+        i.width <= CHAT_IMAGE_SIDE &&
         Number.isSafeInteger(i.height) &&
         i.height > 0 &&
-        i.height <= 2048,
+        i.height <= CHAT_IMAGE_SIDE && i.width * i.height <= CHAT_IMAGE_PIXELS,
     );
   if (
     !data ||
@@ -283,6 +322,7 @@ export function validateChatCache(value: unknown): ChatCacheData {
     if (
       !c ||
       !mode(c.mode) ||
+      (c.chatSearch !== undefined && typeof c.chatSearch !== "boolean") ||
       (c.webSearch !== undefined && typeof c.webSearch !== "boolean") ||
       !text(c.id, 100) ||
       !c.id ||
@@ -291,6 +331,10 @@ export function validateChatCache(value: unknown): ChatCacheData {
       !text(c.modelKey, 400) ||
       !text(c.skillId, 100) ||
       (c.draftSkillRef !== undefined && !rememberSkill(c.draftSkillRef)) ||
+      (c.skills !== undefined && (!Array.isArray(c.skills) || c.skills.length > 200 ||
+        c.skills.some(item => !item || !named(item.id, 100) ||
+          (item.ref !== undefined && (!rememberSkill(item.ref) || usedSkills.get(item.ref)?.id !== item.id))) ||
+        new Set(c.skills.map(item => item.id)).size !== c.skills.length)) ||
       (c.replyMode !== undefined && c.replyMode !== "complete") ||
       (c.thinkingLevel !== undefined &&
         !isChatThinkingLevel(c.thinkingLevel)) ||
@@ -309,14 +353,23 @@ export function validateChatCache(value: unknown): ChatCacheData {
           !mode(m.mode) ||
           (m.baseline !== undefined && (m.role !== "assistant" || !validBaseline(m.baseline))) ||
           (m.limitReached !== undefined && (m.role !== "assistant" || typeof m.limitReached !== "boolean")) ||
+          (m.errorReason !== undefined && (m.role !== "assistant" || !text(m.errorReason, 1000))) ||
+          (m.errorCode !== undefined && (m.role !== "assistant" || !text(m.errorCode, 100))) ||
+          (m.elapsedMs !== undefined && (m.role !== "assistant" || !Number.isSafeInteger(m.elapsedMs) || m.elapsedMs < 0)) ||
+          (m.modelKey !== undefined && (m.role !== "assistant" || !text(m.modelKey, 400))) ||
           (m.toolLogs !== undefined && (m.role !== "assistant" ||
             !Array.isArray(m.toolLogs) || m.toolLogs.length > 200 ||
             m.toolLogs.some(t => !t || !named(t.name, 100) || !named(t.label, 200) ||
-              typeof t.ok !== "boolean" || !text(t.summary, 2000)))) ||
+              typeof t.ok !== "boolean" || !text(t.summary, 2000) ||
+              (t.durationMs !== undefined && (!Number.isSafeInteger(t.durationMs) || t.durationMs < 0)) ||
+              (t.argsSummary !== undefined && !text(t.argsSummary, 500))))) ||
           !text(m.id, 100) ||
           !["user", "assistant"].includes(m.role) ||
           !text(m.text, 20000) ||
           !images(m.images) ||
+          (m.skillRefs !== undefined && (m.role !== "user" || !Array.isArray(m.skillRefs) ||
+            m.skillRefs.length > 200 || !m.skillRefs.every(rememberSkill) ||
+            new Set(m.skillRefs).size !== m.skillRefs.length)) ||
           (m.skillRef !== undefined &&
             (m.role !== "user" ||
               (m.skillRef !== null && !rememberSkill(m.skillRef)))) ||
@@ -346,11 +399,13 @@ export function validateChatCache(value: unknown): ChatCacheData {
       : {}),
     conversations: data.conversations.map((c) => ({
       ...(c.mode && { mode: c.mode }),
+      ...(c.chatSearch !== undefined && { chatSearch: c.chatSearch }),
       ...(c.webSearch !== undefined && { webSearch: c.webSearch }),
       id: c.id,
       title: c.title,
       modelKey: c.modelKey,
       skillId: c.skillId,
+      ...(c.skills && { skills: c.skills.map(({id, ref}) => ref ? {id, ref} : {id}) }),
       ...(c.draftSkillRef === undefined
         ? {}
         : { draftSkillRef: c.draftSkillRef }),
@@ -363,12 +418,24 @@ export function validateChatCache(value: unknown): ChatCacheData {
         ...(m.mode && { mode: m.mode }),
         ...(m.baseline && { baseline: copyBaseline(m.baseline) }),
         ...(m.limitReached ? { limitReached: true } : {}),
-        ...(m.toolLogs && { toolLogs: m.toolLogs.map(({name, label, ok, summary}) =>
-          ({name, label, ok, summary})) }),
+        ...(m.errorReason ? { errorReason: m.errorReason } : {}),
+        ...(m.errorCode ? { errorCode: m.errorCode } : {}),
+        ...(m.elapsedMs !== undefined ? { elapsedMs: m.elapsedMs } : {}),
+        ...(m.modelKey ? { modelKey: m.modelKey } : {}),
+        ...(m.toolLogs && { toolLogs: m.toolLogs.map(({name, label, ok, summary, durationMs, argsSummary}) =>
+          ({
+            name,
+            label,
+            ok,
+            summary,
+            ...(durationMs !== undefined ? { durationMs } : {}),
+            ...(argsSummary ? { argsSummary } : {}),
+          })) }),
         id: m.id,
         role: m.role,
         text: m.text,
         images: m.images.map(copyImage),
+        ...(m.skillRefs && { skillRefs: [...m.skillRefs] }),
         ...(m.skillRef === undefined ? {} : { skillRef: m.skillRef }),
         ...(m.thinkingLevel ? { thinkingLevel: m.thinkingLevel } : {}),
         ...(m.incomplete ? { incomplete: true } : {}),
@@ -379,22 +446,52 @@ export function validateChatCache(value: unknown): ChatCacheData {
   return result;
 }
 
+export function formatWorkTurnMemory(message: ChatMessage): string {
+  const baseText = message.baseline?.rolledBack
+    ? "[此轮 PS 修改已回退]\n" + message.text
+    : message.text;
+  if (message.role !== "assistant" || !message.toolLogs?.length) {
+    return baseText.slice(0, 20000);
+  }
+  const shouldAttachLogs = message.incomplete || message.limitReached;
+  if (!shouldAttachLogs) return baseText.slice(0, 20000);
+  const okSteps = message.toolLogs.filter((t) => t.ok);
+  const failSteps = message.toolLogs.filter((t) => !t.ok);
+  const tail = message.toolLogs
+    .slice(-10)
+    .map((t) => `- ${t.label}(${t.name})${t.ok ? "" : "[失败]"}：${t.summary}`)
+    .join("\n");
+  const status = message.incomplete
+    ? `本轮中途中断${message.errorReason ? `（原因：${message.errorReason}）` : ""}`
+    : "本轮已达工具调用上限";
+  const docHint = message.baseline?.documentName
+    ? `文档：${message.baseline.documentName}；`
+    : "";
+  const header = `[Work 续跑记录 · ${status} · ${docHint}已执行 ${message.toolLogs.length} 步（成功 ${okSteps.length}，失败 ${failSteps.length}）。接续前请先 ps_inspect_scene 核对当前文档图层，勿重复已完成修改。]\n最近步骤：\n${tail}`;
+  const combined = baseText.trim() ? `${baseText.trim()}\n\n${header}` : header;
+  return combined.slice(0, 20000);
+}
+
 export function chatContext(messages: ChatMessage[]): ChatMessage[] {
   // Retain complete recent turns within the API's 40-message / 100k limits.
+  // Keep interrupted Work turns that already executed tools so "继续" does not lose progress.
   const context: ChatMessage[] = [];
   let length = 0,
     imageCount = 0;
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
-    if (message.incomplete) continue;
+    if (message.incomplete && !(message.mode === "work" && message.toolLogs?.length)) continue;
+    const effectiveLength = message.mode === "work" && message.toolLogs?.length
+      ? formatWorkTurnMemory(message).length
+      : message.text.length;
     if (
       context.length >= 38 ||
-      length + message.text.length > 80000 ||
+      length + effectiveLength > 80000 ||
       imageCount + message.images.length > 12
     )
       break;
     context.unshift(message);
-    length += message.text.length;
+    length += effectiveLength;
     imageCount += message.images.length;
   }
   while (context[0]?.role === "assistant") context.shift();

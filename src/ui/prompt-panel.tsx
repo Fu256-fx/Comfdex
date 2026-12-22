@@ -1,6 +1,9 @@
+import { agyBase, agyChoice, agyTier } from "../core/agy";
+import { PanelPage } from "./panel-dialog";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { StoredState } from "../types";
-import { CLI_ENGINES, CLI_LABELS } from "../core/cli-config";
+import { cliServiceEngine, cliServiceId } from "../core/cli-config";
+import { useCliServices } from "./cli-models";
 import { createUuid } from "../core/id";
 import { AppError, readableError } from "../core/errors";
 import {
@@ -9,6 +12,9 @@ import {
   DEFAULT_CHAT_THINKING_LEVEL,
   MAX_CHAT_IMAGES,
   chatContext,
+  composeSkills,
+  formatWorkTurnMemory,
+  sentSkillRefs,
   isChatThinkingLevel,
   newConversation,
   parsePromptSkill,
@@ -24,7 +30,7 @@ import type {
 } from "../core/prompt-chat";
 import { builtinSkills } from "../data/builtin-skills";
 import { promptChatStore } from "../services/prompt-chat-store";
-import { ApiCenter, type ApiModel } from "../services/api-center";
+import { ApiCenter } from "../services/api-center";
 import { chatThinkingOptions } from "../services/chat-thinking";
 import { isPhotoshopHost, requestHost } from "../services/bridge";
 import {
@@ -35,7 +41,12 @@ import {
 import { chatImagePng, isChatImageFile } from "./chat-image-file";
 import { promptTemplates } from "./catalog";
 import { Icon } from "./icons";
-import { cleanupSummary, confirmCleanup, type CacheReceipt } from "./workspace-cache";
+import { cleanupSummary, cleanupWarning, type CacheReceipt } from "./workspace-cache";
+
+function formatDuration(ms?: number) {
+  if (ms === undefined || !Number.isFinite(ms)) return "";
+  return ms >= 1000 ? `${(ms / 1000).toFixed(ms >= 10000 ? 0 : 1)}s` : `${Math.round(ms)}ms`;
+}
 
 type Step = ToolLog & { running?: boolean };
 function ToolSteps({steps}: {steps?: Step[]}) {
@@ -46,7 +57,14 @@ function ToolSteps({steps}: {steps?: Step[]}) {
         {s.running ? <Icon name="refresh" size={12} spin /> : <b>{s.ok ? "✓" : "!"}</b>}
         {s.label} <span>{s.running ? "执行中" : s.summary}</span>
       </summary>
-      <div>{s.name} · {s.summary || "正在等待结果"}</div>
+      <div>
+        {[
+          s.name,
+          s.durationMs !== undefined ? formatDuration(s.durationMs) : "",
+          s.argsSummary || "",
+          s.summary || "正在等待结果",
+        ].filter(Boolean).join(" · ")}
+      </div>
     </details>)}
   </div>;
 }
@@ -55,7 +73,7 @@ const previews = new Map<string, string>();
 window.addEventListener("comfdex-cache-changed", () => previews.clear());
 function rememberPreview(name: string, url: string) {
   previews.set(name, url);
-  if (previews.size > 24) previews.delete(previews.keys().next().value!);
+  if (previews.size > 8) previews.delete(previews.keys().next().value!);
 }
 function ChatImageView({ image }: { image: ChatImage }) {
   const [url, setUrl] = useState(previews.get(image.name) ?? "");
@@ -153,7 +171,7 @@ export function PromptPanel({
   ) => Promise<void>;
   onSend: (target: "workflow" | "cloud", text: string) => void;
   notify: (text: string) => void;
-  openSettings: () => void;
+  openSettings: (tab: "services" | "cli" | "network") => void;
 }) {
   const [store, setStore] = useState(promptChatStore.get);
   const [acting,setActing] = useState(false);
@@ -165,6 +183,7 @@ export function PromptPanel({
     id: string;
     text: string;
     thinking: boolean;
+    reconnect?: string;
     steps?: Step[];
   }>();
   const followReply = useRef(true);
@@ -187,7 +206,7 @@ export function PromptPanel({
   } | null>(null);
   const [savingSkill, setSavingSkill] = useState(false);
   const [skillError, setSkillError] = useState("");
-  const editorDialog = useRef<HTMLDialogElement>(null);
+  const [confirmation,setConfirmation] = useState<"clear" | TurnBaseline>();
   const drawerElement = useRef<HTMLElement>(null);
   const blank = useRef(newConversation());
   const composer = useRef<HTMLTextAreaElement>(null);
@@ -200,33 +219,48 @@ export function PromptPanel({
     data?.conversations.find((c) => c.id === data.activeId) ?? blank.current;
   const allSkills = [...state.promptSkills, ...builtinSkills];
   const skillSnapshots = data?.skillSnapshots;
-  const skill =
-    (conversation.draftSkillRef
-      ? skillSnapshots?.[conversation.draftSkillRef]
-      : undefined) ?? allSkills.find((s) => s.id === conversation.skillId);
+  const oldRef = conversation.draftSkillRef;
+  const oldId = (oldRef && skillSnapshots?.[oldRef]?.id) || conversation.skillId;
+  const choices = conversation.skills ?? (oldId ? [{id: oldId, ref: oldRef}] : []);
+  const selectedSkills = choices.flatMap(({id, ref}) => {
+    const skill = ref ? skillSnapshots?.[ref] : allSkills.find(s => s.id === id);
+    return skill ? [{skill, ref}] : [];
+  });
+  function toggleSkill(id: string) {
+    const next = selectedSkills.map(({skill, ref}) => ({id: skill.id, ref}));
+    const index = next.findIndex(item => item.id === id);
+    if (index >= 0) next.splice(index, 1);
+    else next.push({id, ref: undefined});
+    patch({ skills: next, skillId: "", draftSkillRef: undefined });
+  }
   const cli = state.config.cliBridge;
   const cloudPaused = state.config.localOnly;
-  const localModels = cli?.enabled ? CLI_ENGINES.map(id => ({
-    service: {id:"cli", name:"本地 CLI"},
-    model: {id, label:CLI_LABELS[id], capabilities:["chat","vision"]} as ApiModel,
-  })) : [];
+  const {entries:localModels,catalogs} = useCliServices(state.config,active,conversation.modelKey);
   const cloudModels = new ApiCenter(state.apiServices.filter(s => s.id !== "cli")).modelsFor("chat");
   const models = [...localModels, ...cloudModels];
-  const preferred = localModels.find(item => item.model.id === cli?.engine);
   const previousCli = conversation.modelKey?.startsWith("cli:");
-  const selected =
-    models.find(
-      ({ service, model }) =>
-        (!cloudPaused || !preferred || service.id === "cli") &&
-        `${service.id}:${model.id}` === conversation.modelKey,
-    ) || preferred || (!previousCli ? models[0] : undefined);
-  const usingCli = selected?.service.id === "cli" && cli?.enabled === true;
-  const modelReady = !!selected && (usingCli || !cloudPaused);
+  const legacyEngine = cliServiceEngine(conversation.modelKey);
+  const preferredEngine = legacyEngine ?? cli?.engine ?? "codex";
+  const preferred = localModels.find(item => item.service.id === cliServiceId(preferredEngine));
+  // Never silently transfer an existing conversation to another provider.
+  const previousAgy = conversation.modelKey?.startsWith("cli:agy:") ? conversation.modelKey.slice(8) : "";
+  const selectedKey = previousAgy ? "cli:agy:" + agyBase(previousAgy) : conversation.modelKey;
+  const selected = models.find(({ service, model }) =>
+    service.id + ":" + model.id === selectedKey)
+    ?? (legacyEngine ? preferred : conversation.modelKey ? undefined : cli?.enabled ? preferred : cloudModels[0]);
+  const usingCli = !!cliServiceEngine(selected?.service.id);
+  const needsCli = usingCli || (!selected && (previousCli || (!conversation.modelKey && !!cli?.enabled)));
+  const needsProxy = state.config.networkProxy === "invalid" || (needsCli && !state.config.networkProxy);
+  const modelReady = !!selected && (usingCli || !cloudPaused) && !needsProxy;
   const modelKey = selected
     ? `${selected.service.id}:${selected.model.id}`
     : "";
-  const thinkingLevel =
-    conversation.thinkingLevel ?? DEFAULT_CHAT_THINKING_LEVEL;
+  const isAgy = selected?.service.id === "cli:agy";
+  const levels = isAgy ? selected.model.agyLevels : undefined;
+  const requested = conversation.thinkingLevel ?? agyTier(previousAgy) ?? DEFAULT_CHAT_THINKING_LEVEL;
+  const agy = isAgy ? agyChoice(selected.model,requested) : undefined;
+  const thinkingLevel = agy?.level ?? (requested === "medium" && !levels ? DEFAULT_CHAT_THINKING_LEVEL : requested);
+  const automatic = isAgy && /^gemini-pro-orchestrator(?:-|$)/.test(selected.model.id) && !levels;
   const cloudService = state.apiServices.find(s => s.id === selected?.service.id);
   const thinking = selected && cloudService
     ? chatThinkingOptions(cloudService, selected.model.id, thinkingLevel) : undefined;
@@ -236,7 +270,7 @@ export function PromptPanel({
   const vision = selected?.model.capabilities.includes("vision") ?? false;
   const photoshopHost = isPhotoshopHost();
   const work = photoshopHost && conversation.mode === "work";
-  const webEnabled = work && !cloudPaused && conversation.webSearch === true;
+  const webEnabled = !cloudPaused && (work ? conversation.webSearch : conversation.chatSearch) === true;
   const lastBaseline = [...conversation.messages].reverse().find(m => m.baseline && !m.baseline.rolledBack)?.baseline;
   const busy = !!sendingId || capturing || acting;
   const canSend =
@@ -290,17 +324,7 @@ export function PromptPanel({
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
   }, [active, editingSkill]);
-  useLayoutEffect(() => {
-    if (!editingSkill) return;
-    const dialog = editorDialog.current;
-    const opener = document.activeElement as HTMLElement | null;
-    dialog?.showModal();
-    dialog?.querySelector("input")?.focus();
-    return () => {
-      dialog?.close();
-      opener?.focus({ preventScroll: true });
-    };
-  }, [editingSkill]);
+  useEffect(() => { setConfirmation(undefined); }, [conversation.id,active,work,busy]);
   useLayoutEffect(() => {
     if (active && drawer)
       drawerElement.current
@@ -313,7 +337,6 @@ export function PromptPanel({
     setEditor(draft);
   }
   function closeEditor() {
-    editorDialog.current?.close();
     setEditor(null);
   }
 
@@ -321,18 +344,18 @@ export function PromptPanel({
     id: string,
     change: (c: PromptConversation) => PromptConversation,
     create?: PromptConversation,
-    snapshot?: { ref: string; skill: ChatSkillSnapshot },
+    snapshots?: Record<string, ChatSkillSnapshot>,
   ) {
     promptChatStore.update((current) => {
       const exists = current.conversations.some((c) => c.id === id);
       return {
         ...current,
         activeId: current.activeId || id,
-        ...(snapshot
+        ...(snapshots
           ? {
               skillSnapshots: {
                 ...current.skillSnapshots,
-                [snapshot.ref]: snapshot.skill,
+                ...snapshots,
               },
             }
           : {}),
@@ -367,7 +390,7 @@ export function PromptPanel({
     composer.current?.focus();
   }
   async function rollback(b:TurnBaseline) {
-    if (busy || !window.confirm(`恢复「${b.documentName}」到此轮开始前？此后对该文档的修改也会撤销。`)) return;
+    if (busy) return;
     setActing(true);
     setError("");
     try {
@@ -384,7 +407,7 @@ export function PromptPanel({
     finally { setActing(false); }
   }
   async function clearWorkspace() {
-    if (busy || !confirmCleanup()) return;
+    if (busy) return;
     setActing(true);
     setError("");
     try {
@@ -410,45 +433,50 @@ export function PromptPanel({
     const id = conversation.id;
     const mode = work ? "work" : "chat";
     const complete = !work && conversation.replyMode === "complete";
-    const skillRef = skill
-      ? (Object.entries(skillSnapshots ?? {}).find(
-          ([, saved]) =>
-            saved.id === skill.id &&
-            saved.name === skill.name &&
-            saved.content === skill.content,
-        )?.[0] ?? createUuid())
-      : null;
+    const instructions = composeSkills(selectedSkills.map(item => item.skill));
+    if (instructions && instructions.length > 100000) {
+      setError("所选 SKILL 合计超过 10 万字，请移除部分模板。");
+      return;
+    }
+    const snapshots: Record<string, ChatSkillSnapshot> = {};
+    const skillRefs = selectedSkills.map(({skill: {id, name, content}, ref}) => {
+      const key = ref ?? Object.entries(skillSnapshots ?? {}).find(([, saved]) =>
+        saved.id === id && saved.name === name && saved.content === content)?.[0] ?? createUuid();
+      snapshots[key] = {id, name, content};
+      return key;
+    });
     const user: ChatMessage = {
       id: createUuid(),
       role: "user",
       mode,
       text: draftText.trim() || (work ? "请分析这张图片，先给我修图建议。" : "请根据这张图片帮我整理修图提示词。"),
       images: overrideDraft ? [] : conversation.images,
-      skillRef,
-      thinkingLevel: usingCli ? undefined : thinkingLevel,
+      skillRefs,
+      thinkingLevel: automatic ? undefined : thinkingLevel,
     };
     if (conversation.messages.length >= 298) {
       setError("这个对话已达 300 条消息，请新建对话继续。");
       return;
     }
     const nextMessages = [...conversation.messages, user];
-    const chosenSkill = skill && {
-      id: skill.id,
-      name: skill.name,
-      content: skill.content,
-    };
     const answerId = createUuid();
     const controller = new AbortController();
     abortReply.current = controller;
     let text = "";
     let thinking = false;
+    let reconnect: string | undefined;
     let frame: number | undefined;
     let completed = false;
     let baseline: TurnBaseline | undefined;
     let limitReached = false;
     let logs: ToolLog[] = [];
     let running: Step | undefined;
-    function storeReply(reply: string, incomplete = false) {
+    const turnStartedAt = Date.now();
+    function storeReply(
+      reply: string,
+      options: { incomplete?: boolean; errorReason?: string; errorCode?: string } = {},
+    ) {
+      const elapsedMs = Math.max(0, Date.now() - turnStartedAt);
       patchConversation(id, (c) => ({
         ...c,
         messages: [
@@ -457,10 +485,18 @@ export function PromptPanel({
             id: answerId,
             role: "assistant",
             mode,
-            ...(work && { toolLogs: logs, baseline, ...(limitReached ? { limitReached: true } : {}) }),
+            ...(work && {
+              toolLogs: logs,
+              baseline,
+              elapsedMs,
+              ...(modelKey ? { modelKey } : {}),
+              ...(limitReached ? { limitReached: true } : {}),
+            }),
             text: reply,
             images: [],
-            ...(incomplete ? { incomplete: true as const } : {}),
+            ...(options.errorReason ? { errorReason: options.errorReason.slice(0, 1000) } : {}),
+            ...(options.errorCode ? { errorCode: options.errorCode.slice(0, 100) } : {}),
+            ...(options.incomplete ? { incomplete: true as const } : {}),
           },
         ],
         updatedAt: Date.now(),
@@ -477,7 +513,7 @@ export function PromptPanel({
         messages: nextMessages,
         draft: overrideDraft ? c.draft : "",
         images: overrideDraft ? c.images : [],
-        thinkingLevel: undefined,
+        thinkingLevel: agy?.level,
         modelKey,
         updatedAt: Date.now(),
         title:
@@ -486,9 +522,7 @@ export function PromptPanel({
             : user.text.slice(0, 28),
       }),
       conversation,
-      skillRef && chosenSkill
-        ? { ref: skillRef, skill: chosenSkill }
-        : undefined,
+      snapshots,
     );
     try {
       await promptChatStore.flush();
@@ -497,19 +531,23 @@ export function PromptPanel({
         work ? "agent.run" : "api.chat",
         {
           id: selected.service.id,
-          modelId: selected.model.id,
-          thinkingLevel,
-          ...(work ? { webEnabled } : {}),
+          modelId: agy?.id ?? selected.model.id,
+          thinkingLevel: automatic ? undefined : thinkingLevel,
+          webEnabled,
           messages: [
-            ...(!work || chosenSkill ? [{
+            ...(!work || instructions ? [{
               role: "system" as const,
               text:
-                chosenSkill?.content ??
+                instructions ??
                 "你是 Comfdex 的图像提示词助手。请结合对话和参考图，帮助用户编写、修改、翻译图像生成与修图提示词。用中文交流，尊重用户想保留的主体、服装、饰品、文字和构图。需要时简短询问缺失信息。",
             }] : []),
             ...recent.map((m) => ({
               role: m.role,
-              text: m.baseline?.rolledBack ? ("[此轮 PS 修改已回退]\n" + m.text).slice(0,20000) : m.text,
+              text: work
+                ? formatWorkTurnMemory(m)
+                : m.baseline?.rolledBack
+                  ? ("[此轮 PS 修改已回退]\n" + m.text).slice(0, 20000)
+                  : m.text,
               ...(m.images.length
                 ? { images: m.images.map((i) => i.name) }
                 : {}),
@@ -517,28 +555,34 @@ export function PromptPanel({
           ],
           uploadConsent: true,
           stream: !complete,
+          vision,
+          autoReconnect: true,
         },
         work ? 3600000 : CHAT_REQUEST_TIMEOUT_MS,
-        complete
-          ? undefined
-          : (progress) => {
-              if (progress.phase === "answer")
-                text = (text + progress.delta).slice(0, 20000);
-              else if (progress.phase === "baseline") baseline = progress.baseline;
-              else if (progress.phase === "tool") {
-                const {name,label,status,summary} = progress;
-                if (status === "running") running = {name,label,running:true,ok:false,summary:""};
-                else {
-                  logs = [...logs,{name,label,ok:status === "done",summary:summary ?? ""}];
-                  running = undefined;
-                }
-              } else thinking = true;
-              if (frame === undefined)
-                frame = requestAnimationFrame(() => {
-                  frame = undefined;
-                  setLiveReply({ id, text, thinking,steps:running ? [...logs,running] : logs });
-                });
-            },
+        (progress) => {
+          reconnect = progress.phase === "reconnect" ? `正在重连 ${progress.attempt}/${progress.max}` : undefined;
+          if (progress.phase === "answer")
+            text = (text + progress.delta).slice(0, 20000);
+          else if (progress.phase === "baseline") baseline = progress.baseline;
+          else if (progress.phase === "tool") {
+            const {name,label,status,summary,durationMs,argsSummary} = progress;
+            if (status === "running") {
+              running = {name,label,running:true,ok:false,summary:"",...(argsSummary ? {argsSummary} : {})};
+            } else {
+              logs = [...logs,{
+                name,label,ok:status === "done",summary:summary ?? "",
+                ...(durationMs !== undefined ? {durationMs} : {}),
+                ...(argsSummary ? {argsSummary} : {}),
+              }];
+              running = undefined;
+            }
+          } else if (progress.phase === "thinking") thinking = true;
+          if (frame === undefined)
+            frame = requestAnimationFrame(() => {
+              frame = undefined;
+              setLiveReply({ id, text, thinking, reconnect, steps:running ? [...logs,running] : logs });
+            });
+        },
         controller.signal,
       );
       baseline = result.baseline ?? baseline;
@@ -548,14 +592,28 @@ export function PromptPanel({
       completed = true;
       await promptChatStore.flush();
     } catch (failure) {
-      if (!completed && (text.trim() || baseline || logs.length || running)) {
-        if (running) logs.push({name:running.name,label:running.label,ok:false,summary:"操作中断，请检查结果"});
-        storeReply(text || "本轮已中断，请检查执行记录和 PS 文档。", true);
+      const stopped = failure instanceof AppError && failure.code === "CHAT_STOPPED";
+      const errorCode = failure instanceof AppError ? failure.code : undefined;
+      const errorReason = stopped ? "用户已手动停止" : readableError(failure);
+      if (!completed && (text.trim() || baseline || logs.length || running || (work && !stopped))) {
+        if (running) {
+          logs.push({
+            name: running.name,
+            label: running.label,
+            ok: false,
+            summary: stopped ? "已手动停止，请检查结果" : `操作中断（${errorReason}）`,
+            ...(running.argsSummary ? { argsSummary: running.argsSummary } : {}),
+          });
+        }
+        const fallbackText = stopped
+          ? "已手动停止，请检查执行记录和 PS 文档。"
+          : `本轮已中断（${errorReason}），请检查执行记录和 PS 文档。`;
+        storeReply(text || fallbackText, { incomplete: true, errorReason, errorCode });
         void promptChatStore.flush().catch(() => {});
       }
-      if (failure instanceof AppError && failure.code === "CHAT_STOPPED") {
+      if (stopped) {
         notify(
-          text.trim() ? "已停止回复，已收到的文字已保留。" : "已停止回复。",
+          text.trim() ? "已停止，保留已有回复。" : "已停止回复。",
         );
       } else if (promptChatStore.get().data?.activeId === id) {
         setError(readableError(failure));
@@ -598,7 +656,10 @@ export function PromptPanel({
       draft: message.text,
       images: message.images,
       messages: conversation.messages.slice(0, index),
-      draftSkillRef: message.skillRef ?? undefined,
+      skills: sentSkillRefs(message).flatMap(ref => {
+        const item = skillSnapshots?.[ref];
+        return item ? [{id: item.id, ref}] : [];
+      }),
       replyMode: complete ? "complete" : undefined,
       thinkingLevel: message.thinkingLevel,
     } satisfies PromptConversation;
@@ -610,8 +671,8 @@ export function PromptPanel({
     setError("");
     notify(
       complete
-        ? "已复制到新对话，可修改后用完整回复模式发送。"
-        : "已复制到新对话，修改后即可发送。",
+        ? "已切换至完整回复模式。"
+        : "已复制到新对话。",
     );
     composer.current?.focus();
   }
@@ -746,13 +807,24 @@ export function PromptPanel({
       requestHost<PromptSkill[]>("skill.pick", { folder }, 300000),
     );
   }
-  function fillDraft(text: string) {
+  function fillDraft(text: string, moveIds: string[] = []) {
+    const draft = conversation.draft ? `${conversation.draft}\n\n${text}` : text;
+    if (draft.length > 20000) {
+      const message = "输入框最多 2 万字，长模板可直接勾选使用。";
+      if (drawer === "skills") {
+        setImportError(message);
+        drawerElement.current?.querySelector(".chat-drawer-scroll")?.scrollTo(0, 0);
+      } else setError(message);
+      return;
+    }
     patch({
-      draft: (conversation.draft
-        ? `${conversation.draft}\n\n${text}`
-        : text
-      ).slice(0, 20000),
+      draft,
+      ...(moveIds.length && {
+        skills: choices.filter(({id}) => !moveIds.includes(id)),
+        skillId: "", draftSkillRef: undefined,
+      }),
     });
+    setImportError("");
     setDrawer(null);
     composer.current?.focus();
   }
@@ -853,7 +925,6 @@ export function PromptPanel({
           {conversation.title}
         </span>
         {photoshopHost && <>
-          {work && (
             <button
               type="button"
               className="agent-web-toggle"
@@ -861,22 +932,21 @@ export function PromptPanel({
               disabled={!data || busy || cloudPaused}
               title={
                 cloudPaused
-                  ? "仅本地模式下已禁用联网搜索"
+                  ? "在网络设置中启用搜索"
                   : webEnabled
-                    ? "已开启免 Key 联网搜索与网页读取（点击关闭）"
-                    : "已关闭联网搜索（点击开启）"
+                    ? "关闭联网搜索"
+                    : "开启联网搜索"
               }
-              onClick={() => patch({ webSearch: !webEnabled })}
+              onClick={() => patch(work ? { webSearch: !webEnabled } : { chatSearch: !webEnabled })}
             >
               <Icon name="globe" size={13} />
               联网
             </button>
-          )}
-          <button className="agent-rollback" disabled={busy || !lastBaseline}
-            title={lastBaseline?.documentName ?? "尚无可用的 Work 基线"}
-            onClick={() => lastBaseline && void rollback(lastBaseline)}>返回上一轮基线</button>
+          {work && <button className="agent-rollback" disabled={busy || !lastBaseline}
+            title={lastBaseline?.documentName ?? "暂无可回退的修改"}
+            onClick={() => lastBaseline && setConfirmation(lastBaseline)}>撤销本轮</button>}
           <button className="icon-button" disabled={busy}
-            aria-label="清理脚本与缓存" title="清理脚本与缓存" onClick={() => void clearWorkspace()}>
+            aria-label="清理脚本与缓存" title="清理脚本与缓存" onClick={() => setConfirmation("clear")}>
             <Icon name="trash" size={16} />
           </button>
         </>}
@@ -890,11 +960,22 @@ export function PromptPanel({
           <Icon name="plus" size={18} />
         </button>
       </div>
-      {work && (
-        <div className="agent-note">
-          Work 可操作 PS（含 ACR / 滤镜 / 动作 / 蒙版）并发送图层信息{vision ? "与预览" : ""}
-          {webEnabled ? " · 已开启联网" : " · 联网已关"} · 可在 SKILL 栏选用审美库。
+      {confirmation && <section className="inline-confirm" aria-label="确认操作">
+        <p role="alert">{confirmation === "clear" ? cleanupWarning :
+          "恢复「" + confirmation.documentName + "」到此轮开始前？之后对该文档的修改也会撤销。"}</p>
+        <div className="button-row">
+          <button className="secondary-button" onClick={() => setConfirmation(undefined)}>取消</button>
+          <button className="secondary-button danger-text" disabled={busy} onClick={() => {
+            setConfirmation(undefined);
+            void (confirmation === "clear" ? clearWorkspace() : rollback(confirmation));
+          }}>{confirmation === "clear" ? "确认清理" : "确认回退"}</button>
         </div>
+      </section>}
+      {!work && webEnabled && (
+        <div className="agent-note">搜索使用本条消息的前 120 字</div>
+      )}
+      {work && !conversation.messages.length && (
+        <div className="agent-note">{usingCli ? "Work 允许本机 CLI 通过 MCP 编辑 PS 文档" : "Work 可编辑 PS 文档"}，并向模型发送图层信息{vision && "与预览图"}。</div>
       )}
       <div
         className={`chat-messages ${conversation.messages.length ? "" : "is-empty"}`}
@@ -926,7 +1007,7 @@ export function PromptPanel({
               <Icon name="spark" size={27} />
             </div>
             <h2>{work ? "想在 Photoshop 里改什么？" : "聊聊你想怎么改。"}</h2>
-            <p>{work ? "首次修改前自动创建本轮历史快照。" : "写下想法、拖入图片，或加入 PS 选区。"}</p>
+            <p>{work ? "修改前自动创建快照。" : "写下想法、拖入图片，或加入 PS 选区。"}</p>
             <div className="chat-starters">
               {work ? [
                 ["ACR 电影调色","检查画面，用 Camera Raw 智能滤镜做自然电影感调色，保留肤色与高光层次。"],
@@ -947,9 +1028,6 @@ export function PromptPanel({
           </div>
         ) : (
           conversation.messages.map((message) => {
-            const sentSkill = message.skillRef
-              ? skillSnapshots?.[message.skillRef]
-              : undefined;
             return (
               <article
                 className={`chat-message ${message.role}`}
@@ -976,40 +1054,40 @@ export function PromptPanel({
                 {photoshopHost && message.baseline && <div className="agent-baseline">
                   {message.baseline.rolledBack ? <span>已回退</span> :
                     <button className="agent-rollback" disabled={busy}
-                      onClick={() => void rollback(message.baseline!)}>回退到此轮前</button>}
+                      onClick={() => setConfirmation(message.baseline!)}>回退到此轮前</button>}
                   {message.baseline.documentName}
                 </div>}
-                {work && message.role === "assistant" && message.limitReached && (
+                {work && message.role === "assistant" && (message.limitReached || message.incomplete) && (
                   <div className="agent-continue-bar">
-                    <span>本轮已达工具调用上限</span>
+                    <span>
+                      {message.limitReached
+                        ? "本轮已达工具调用上限"
+                        : message.errorReason
+                          ? `本轮中断：${message.errorReason}`
+                          : "本轮中途中断"}
+                    </span>
                     <button
                       type="button"
                       className="agent-continue-btn"
                       disabled={busy || !modelReady}
-                      onClick={() => void send("请接续上一步，继续完成剩余操作。")}
+                      onClick={() => void send("请先核对当前文档图层状态，接续上一步继续完成剩余操作。")}
                     >
                       继续执行
                     </button>
                   </div>
                 )}
-                {message.role === "user" &&
-                  (sentSkill ? (
-                    <details className="chat-message-skill">
-                      <summary>
-                        <Icon name="style" size={12} /> SKILL · {sentSkill.name}
-                      </summary>
+                {sentSkillRefs(message).map(ref => {
+                  const sentSkill = skillSnapshots?.[ref];
+                  return sentSkill && (
+                    <details className="chat-message-skill" key={ref}>
+                      <summary><Icon name="style" size={12} /> SKILL · {sentSkill.name}</summary>
                       <div>{sentSkill.content}</div>
                     </details>
-                  ) : (
-                    <div className="chat-message-skill">
-                      {message.skillRef === null
-                        ? "未使用 SKILL"
-                        : "SKILL 未记录"}
-                    </div>
-                  ))}
-                {message.incomplete && (
+                  );
+                })}
+                {message.incomplete && !work && (
                   <p className="chat-message-skill">
-                    回复中断 · 已保留收到的文字
+                    回复中断{message.errorReason ? ` · ${message.errorReason}` : ""}
                   </p>
                 )}
                 <div className="chat-message-actions">
@@ -1074,7 +1152,7 @@ export function PromptPanel({
             >
               <span className="chat-speaker">Comfdex</span>
               <ToolSteps steps={liveReply.steps} />
-              {!liveReply.text && !liveReply.steps?.some(s => s.running) && <span className="agent-note">正在分析结果…</span>}
+              {!liveReply.text && !liveReply.steps?.some(s => s.running) && <span className="agent-note">{liveReply.reconnect ?? "正在分析结果…"}</span>}
               <ChatText text={liveReply.text} />
             </article>
           ) : (
@@ -1082,7 +1160,8 @@ export function PromptPanel({
               <span />
               <span />
               <span />
-              {liveReply?.thinking && liveReply.id === conversation.id
+              {liveReply?.reconnect && liveReply.id === conversation.id ? liveReply.reconnect
+                : liveReply?.thinking && liveReply.id === conversation.id
                 ? "模型正在推理"
                 : conversation.replyMode === "complete"
                   ? "等待完整回复"
@@ -1150,17 +1229,18 @@ export function PromptPanel({
             ))}
           </div>
         )}
-        {skill && (
-          <div className="chat-skill-chip">
-            <Icon name="style" size={13} />
-            <span>{skill.name}</span>
-            <button
-              className="icon-button"
-              aria-label="取消当前 SKILL"
-              onClick={() => patch({ skillId: "", draftSkillRef: undefined })}
-            >
-              <Icon name="close" size={12} />
-            </button>
+        {!!selectedSkills.length && (
+          <div className="chat-skill-chips">
+            {selectedSkills.map(({skill}) => (
+              <div className="chat-skill-chip" key={skill.id}>
+                <Icon name="style" size={13} />
+                <span title={skill.name}>{skill.name}</span>
+                <button className="icon-button" aria-label={`移除 SKILL ${skill.name}`}
+                  onClick={() => toggleSkill(skill.id)}>
+                  <Icon name="close" size={12} />
+                </button>
+              </div>
+            ))}
           </div>
         )}
         <textarea
@@ -1220,43 +1300,45 @@ export function PromptPanel({
             disabled={!data || !!sendingId}
             onChange={(event) => patch({ modelKey: event.target.value })}
           >
-            {!selected && <option value="">选择模型</option>}
+            {!selected && <option value="">{needsCli && catalogs[preferredEngine].loading ? "获取模型中…" : "选择模型"}</option>}
             {models.map(({ service, model }) => (
               <option
                 key={`${service.id}:${model.id}`}
                 value={`${service.id}:${model.id}`}
-                disabled={cloudPaused && service.id !== "cli"}
+                disabled={cliServiceEngine(service.id) ? !state.config.networkProxy : cloudPaused}
               >
                 {service.name} / {model.label}
                 {model.capabilities.includes("vision") ? " · 看图" : ""}
               </option>
             ))}
           </select>
-          {!usingCli && <label className="chat-thinking-level">
+          <label className="chat-thinking-level">
             <span>思考</span>
             <select
               aria-label="思考强度"
               title={
-                !thinking?.parameters
-                  ? "本条消息的思考强度。该模型通过提示词接收此偏好。"
+                levels ? "本对话的 AGY 思考强度" : automatic ? "由模型自动决定" : usingCli ? "本条消息的思考强度" : !thinking?.parameters
+                  ? "通过提示词设置思考强度"
                   : thinking.approximate
-                    ? "当前模型使用最接近的支持档位。"
-                    : "本条消息的思考强度，发送后恢复默认高。"
+                    ? "使用最接近的档位"
+                    : "发送后恢复为高"
               }
-              value={thinkingLevel}
-              disabled={!data || !!sendingId}
+              value={automatic ? "auto" : thinkingLevel}
+              disabled={!data || !!sendingId || automatic}
               onChange={(event) => {
                 const value = event.target.value;
                 if (isChatThinkingLevel(value)) patch({ thinkingLevel: value });
               }}
             >
-              {Object.entries(CHAT_THINKING_LABELS).map(([value, label]) => (
+              {automatic ? <option value="auto">自动</option> : Object.entries(CHAT_THINKING_LABELS)
+                .filter(([value]) => levels ? levels.some(l => l === value) : value !== "medium")
+                .map(([value, label]) => (
                 <option key={value} value={value}>
                   {label}
                 </option>
               ))}
             </select>
-          </label>}
+          </label>
           {sendingId ? (
             <button
               type="button"
@@ -1283,15 +1365,15 @@ export function PromptPanel({
       {(!modelReady || (hasImages && !vision)) && (
         <div className="chat-footnote">
           {!modelReady ? (
-            <button onClick={openSettings}>
-              {previousCli ? "本地 CLI 已关闭，请选择模型" : !models.length
-                ? "在设置中添加 LLM 模型"
-                : "在设置中启用云端对话"}
+            <button onClick={() => openSettings(needsProxy ? "network" : needsCli ? "cli"
+              : cloudPaused && models.length ? "network" : "services")}>
+              {needsProxy ? "配置独立代理" : needsCli ? (cli?.enabled ? "选择 CLI 模型" : "启用本地 CLI")
+                : cloudPaused && models.length ? "启用云端 API" : "设置对话模型"}
               <Icon name="arrow" size={11} />
             </button>
           ) : (
             <span className="chat-vision-note">
-              当前对话有附图，请切换到带“看图”能力的模型。
+              请选择支持看图的模型。
             </span>
           )}
         </div>
@@ -1308,8 +1390,17 @@ export function PromptPanel({
             <span>
               {drawer === "history"
                 ? (data?.conversations.length ?? 0)
-                : allSkills.length}
+                : selectedSkills.length ? `已选 ${selectedSkills.length}` : "可多选"}
             </span>
+            {drawer === "skills" && (
+              <div className="chat-skills-done">
+                {selectedSkills.length > 1 && <button className="text-button"
+                  onClick={() => fillDraft(selectedSkills.map(({skill}) => skill.content).join("\n\n"),
+                    selectedSkills.map(({skill}) => skill.id))}>填入所选</button>}
+                <button className="text-button"
+                  onClick={() => { setDrawer(null); composer.current?.focus(); }}>完成</button>
+              </div>
+            )}
             <button
               className="icon-button"
               aria-label="关闭侧栏"
@@ -1468,7 +1559,7 @@ export function PromptPanel({
                 )}
                 <p className="chat-library-label">
                   {skillTab === "aesthetic"
-                    ? "预装审美库 · 适配 Work 调色/排版与 Chat 生图"
+                    ? "审美库"
                     : skillTab === "prompt"
                       ? "修图提示词模板"
                       : skillTab === "custom"
@@ -1477,23 +1568,21 @@ export function PromptPanel({
                 </p>
                 {library.map((item) => {
                   const builtin = builtinSkills.some((s) => s.id === item.id);
+                  const position = selectedSkills.findIndex(({skill}) => skill.id === item.id);
                   const isAesthetic = item.category === "aesthetic";
                   return (
                     <div
-                      className={`chat-skill-card ${skill?.id === item.id ? "selected" : ""} ${isAesthetic ? "is-aesthetic" : ""}`}
+                      className={`chat-skill-card ${position >= 0 ? "selected" : ""} ${isAesthetic ? "is-aesthetic" : ""}`}
                       key={item.id}
                     >
                       <button
                         className="chat-skill-use"
                         disabled={!data}
-                        onClick={() => {
-                          patch({ skillId: item.id, draftSkillRef: undefined });
-                          setDrawer(null);
-                          composer.current?.focus();
-                        }}
+                        aria-pressed={position >= 0}
+                        onClick={() => toggleSkill(item.id)}
                       >
                         <div>
-                          <strong>{item.name}</strong>
+                          <strong>{position >= 0 && <b className="skill-order">{position + 1}</b>}{item.name}</strong>
                           <small className={isAesthetic ? "skill-badge-aesthetic" : undefined}>
                             {isAesthetic ? "审美库" : builtin ? "内置" : "自定义"}
                           </small>
@@ -1503,7 +1592,7 @@ export function PromptPanel({
                       <div className="chat-skill-card-actions">
                         <button
                           className="text-button"
-                          onClick={() => fillDraft(item.content)}
+                          onClick={() => fillDraft(selectedSkills[position]?.skill.content ?? item.content, [item.id])}
                         >
                           填入输入框
                         </button>
@@ -1584,15 +1673,8 @@ export function PromptPanel({
         </aside>
       )}
       {editor && (
-        <dialog
-          ref={editorDialog}
-          className="chat-editor-dialog"
-          aria-labelledby="skill-editor-title"
-          onCancel={(event) => {
-            event.preventDefault();
-            if (!savingSkill) closeEditor();
-          }}
-        >
+        <PanelPage className="chat-editor-dialog" titleId="skill-editor-title"
+          onBack={() => { if (!savingSkill) closeEditor(); }}>
           <form
             className="chat-skill-editor"
             onSubmit={async (event) => {
@@ -1693,7 +1775,7 @@ export function PromptPanel({
               </button>
             </div>
           </form>
-        </dialog>
+        </PanelPage>
       )}
       {dragging && (
         <div className="chat-drop-overlay">

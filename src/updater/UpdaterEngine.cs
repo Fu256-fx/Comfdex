@@ -26,6 +26,7 @@ namespace ComfdexUpdate {
     public bool? preferBundle { get; set; }
     public string updateSource { get; set; }
     public string cnbRepository { get; set; }
+    public string networkProxy { get; set; }
     public string mirrorBaseUrl { get; set; }
   }
 
@@ -774,6 +775,7 @@ namespace ComfdexUpdate {
           return;
         }
         var request = (HttpWebRequest)WebRequest.Create(current);
+        if (Request.networkProxy != null) request.Proxy = new FixedProxy(Request.networkProxy, current);
         request.UserAgent = "Comfdex-Updater";
         request.Accept = current.Host == "api.github.com" ? "application/vnd.github+json" : "*/*";
         request.AllowAutoRedirect = false;

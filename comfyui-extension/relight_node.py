@@ -300,6 +300,7 @@ def _compute_shadow_map_low_gpu(
     ax: float,
     ay: float,
     shadows: dict,
+    confidence=None,
 ) -> torch.Tensor | None:
     strength = float(shadows["strength"])
     if strength <= 0.0 or not light.get("castShadow", True):
@@ -317,7 +318,7 @@ def _compute_shadow_map_low_gpu(
         az = math.radians(float(light.get("azimuth", 0.0)))
         el = math.radians(float(light.get("elevation", 45.0)))
         ldx = math.cos(el) * math.sin(az)
-        ldy = math.sin(el)
+        ldy = -math.sin(el)
         ldz = math.cos(el) * math.cos(az)
         dir_u = ldx / ax
         dir_v = ldy / ay
@@ -340,21 +341,27 @@ def _compute_shadow_map_low_gpu(
 
     softness = max(0.0, min(1.0, float(shadows["softness"])))
     depth_in = depth_low.unsqueeze(1)
+    if confidence is not None:
+        depth_in=torch.stack((depth_low,confidence),1)
     d0 = depth_low
     occ = torch.zeros(B, hl, wl, device=dev, dtype=torch.float32)
     window = 0.04
 
     for i in range(1, _SHADOW_STEPS + 1):
         t = (i / _SHADOW_STEPS) * max_dist
-        su = (xc + dir_u * t).clamp(0.0, 1.0)
-        sv = (yc + dir_v * t).clamp(0.0, 1.0)
+        su = xc + dir_u * t
+        sv = yc + dir_v * t
         ray_z = d0 + dir_z * t
         grid = torch.stack([su * 2.0 - 1.0, sv * 2.0 - 1.0], dim=-1)
-        scene_z = F.grid_sample(
+        hit = F.grid_sample(
             depth_in, grid, mode="bilinear", padding_mode="border", align_corners=True
-        ).squeeze(1)
-        surplus = scene_z - ray_z - (_SHADOW_BIAS + _SHADOW_SLOPE * t)
-        occ = torch.maximum(occ, (surplus / window).clamp(0.0, 1.0))
+        )
+        surplus = hit[:,0] - ray_z - (_SHADOW_BIAS + _SHADOW_SLOPE * t)
+        sample = (surplus / window).clamp(0.0, 1.0)
+        if confidence is not None:
+            inside=(su>=0)&(su<=1)&(sv>=0)&(sv<=1)
+            sample=_ramp(sample)*(.18+.82*hit[:,1])*inside
+        occ = torch.maximum(occ,sample)
 
     return _blur_shadow_map_gpu(occ, depth_low, softness)
 
@@ -369,6 +376,7 @@ def _calc_light_tile_gpu(
     yc: torch.Tensor,
     xc: torch.Tensor,
     depth_edge: float,
+    visibility=1.0,
 ) -> torch.Tensor:
     B, th, tw = depth_tile.shape
     dev = normals_xyz.device
@@ -378,11 +386,11 @@ def _calc_light_tile_gpu(
         az = math.radians(float(light.get("azimuth", 0.0)))
         el = math.radians(float(light.get("elevation", 45.0)))
         ldx = math.cos(el) * math.sin(az)
-        ldy = math.sin(el)
+        ldy = -math.sin(el)
         ldz = math.cos(el) * math.cos(az)
-        return (
-            normals_xyz[..., 0] * ldx + normals_xyz[..., 1] * ldy + normals_xyz[..., 2] * ldz
-        ).clamp(min=0.0)
+        cosine = normals_xyz[..., 0] * ldx + normals_xyz[..., 1] * ldy + normals_xyz[..., 2] * ldz
+        sky = max(0., min(1., float(light.get("skyMix", 0.))))
+        return sky*(.5 + cosine/3) + (1-sky)*cosine.clamp_min(0)*visibility
 
     if lt not in ("point", "spot"):
         return torch.zeros(B, th, tw, device=dev, dtype=torch.float32)
@@ -406,7 +414,7 @@ def _calc_light_tile_gpu(
     d_fall_sq = dx.pow(2) + dy.pow(2) + (dz * z_weight).pow(2)
     r_sq = radius * radius
     f = (1.0 - d_fall_sq / r_sq).clamp(min=0.0, max=1.0)
-    dist_att = f * f
+    dist_att = f * f * visibility
 
     dot_raw = (
         normals_xyz[..., 0] * ldx_t + normals_xyz[..., 1] * ldy_t + normals_xyz[..., 2] * ldz_t
@@ -467,6 +475,202 @@ def _select_work_device(rgb: torch.Tensor) -> torch.device:
     return rgb.device
 
 
+def _mean_map(x, r):
+    """Separable local average with replicated boundary, BHWC."""
+    m=x.permute(0,3,1,2)
+    k=2*r+1
+    m=F.avg_pool2d(F.pad(m,(r,r,0,0),"replicate"),(1,k),1)
+    return F.avg_pool2d(F.pad(m,(0,0,r,r),"replicate"),(k,1),1).permute(0,2,3,1)
+
+
+def _ramp(x):
+    a=x.clamp(0,1)
+    return a*a*(3-2*a)
+
+
+def _splat_geometry(rgb, normals, depth, points, intrinsics):
+    """Single-view Gaussian surface splats, rasterized on the source camera grid.
+
+    Each MoGe point has a tangent ellipsoid with a thin normal axis. Project
+    its covariance through the perspective Jacobian. A source at pixel (i,j)
+    deposits normalized depth and normal moments into its 7x7 footprint.
+    Use source properties for the ellipse, receiver color for edge agreement.
+    No extrapolated backsides or texture synthesis.
+    """
+    b,h,w,_=rgb.shape
+    raw=_decode_unit_normals(normals)
+    z=depth[...,:1].float().clamp(0,1)
+    p=points.float()
+    if p.shape[:3]!=(b,h,w) or not torch.isfinite(p).all():
+        raise ValueError("MoGe points must be finite and aligned with the input image")
+    # OpenGL normals have been flipped to screen Y; convert Z to camera space.
+    nx,ny,nz=raw.unbind(-1)
+    nz=-nz
+    px,py,pz=p.unbind(-1)
+    tx=px/pz.clamp_min(1e-5)
+    ty=py/pz.clamp_min(1e-5)
+    k=intrinsics.reshape(-1,3,3)
+    fx=(k[:,0,0]*w).view(-1,1,1)
+    fy=(k[:,1,1]*h).view(-1,1,1)
+    # World-space radius corresponds to approximately one pixel at each Z.
+    ref=(fx*fy).clamp_min(1e-5).sqrt()
+    sx,sy=fx/ref,fy/ref
+    ax,ay=nx-tx*nz,ny-ty*nz
+    luma=(rgb*rgb.new_tensor([.2126,.7152,.0722])).sum(-1,keepdim=True)
+    detail=_mean_map((luma-_mean_map(luma,1)).abs(),3)
+    # A strong depth jump with little local detail is characteristic of an
+    # out-of-focus silhouette. Never snap it to a hard binary contour.
+    d=z.permute(0,3,1,2)
+    span=(F.max_pool2d(d,11,1,5)+F.max_pool2d(-d,11,1,5)).permute(0,2,3,1)
+    edge=_ramp((span-.025)/.18)
+    soft=1-_ramp((detail-.0015)/.012)
+    rough=(raw-_mean_map(raw,3)).norm(dim=-1,keepdim=True)
+    uncertain=torch.maximum(edge*(.24+.76*soft),_ramp((rough-.09)/.5)*(.45+.55*soft))
+    uncertain=torch.maximum(uncertain,soft*_ramp((z-.64)/.25)*.65)
+    uncertain=_mean_map(uncertain,3).clamp(0,1)
+    trust=1-uncertain
+    scale=(.8+.95*uncertain[...,0]).square()
+    a=scale*sx*sx*(1+tx*tx-.93*ax*ax)+.25
+    c=scale*sy*sy*(1+ty*ty-.93*ay*ay)+.25
+    cross=scale*sx*sy*(tx*ty-.93*ax*ay)
+    det=(a*c-cross.square()).clamp_min(.01)
+    inv=torch.stack([c/det,-cross/det,a/det],-1)
+    values=torch.cat([raw,z],-1)
+    out=torch.zeros_like(values)
+    total=torch.zeros_like(z)
+    opacity=(.15+.85*trust)/det.sqrt().unsqueeze(-1)
+    # Integer-centered projected samples allow an ordered forward splat
+    # without scatter atomics or wraparound at frame boundaries.
+    for dy in range(-3,4):
+        if abs(dy)>=h: continue
+        for dx in range(-3,4):
+            if abs(dx)>=w: continue
+            src=(slice(None),slice(max(0,-dy),min(h,h-dy)),slice(max(0,-dx),min(w,w-dx)))
+            dst=(slice(None),slice(max(0,dy),min(h,h+dy)),slice(max(0,dx),min(w,w+dx)))
+            xx,xy,yy=inv[src].unbind(-1)
+            quad=(xx*dx*dx+2*xy*dx*dy+yy*dy*dy).unsqueeze(-1)
+            chroma=(rgb[src]-rgb[dst]).square().sum(-1,keepdim=True)
+            dz=z[src]-z[dst]
+            compat=chroma/(.012+.095*uncertain[dst])+dz.square()/(.003+.065*uncertain[dst])
+            weight=opacity[src]*torch.exp(-.5*(quad+compat))
+            out[dst].addcmul_(values[src],weight)
+            total[dst].add_(weight)
+    out/=total.clamp_min(1e-7)
+    normal=F.normalize(out[...,:3],dim=-1,eps=1e-6)
+    normal=normal*normal.new_tensor([1.,-1.,1.])
+    return normal*.5+.5,out[...,3:].expand(-1,-1,-1,3),trust.expand(-1,-1,-1,3)
+
+
+class ComfdexGaussianGeometry:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required":{"rgb":("IMAGE",),"normals":("IMAGE",),"depth":("IMAGE",),
+                            "geometry":("MOGE_GEOMETRY",)}}
+    RETURN_TYPES=("IMAGE","IMAGE","IMAGE")
+    RETURN_NAMES=("normals","depth","confidence")
+    FUNCTION,CATEGORY="execute","Comfdex/Relight"
+
+    @torch.inference_mode()
+    def execute(self,rgb,normals,depth,geometry):
+        def project(device):
+            result=[]
+            for i in range(len(rgb)):
+                if mm: mm.throw_exception_if_processing_interrupted()
+                args=[v[i:i+1].to(device=device,dtype=torch.float32) for v in
+                      (rgb[...,:3],normals,depth,geometry["points"],geometry["intrinsics"])]
+                result.append(tuple(x.cpu() for x in _splat_geometry(*args)))
+            return tuple(torch.cat(parts,0) for parts in zip(*result))
+        try:
+            return project(_select_work_device(rgb))
+        except torch.cuda.OutOfMemoryError:
+            pass
+        torch.cuda.empty_cache()
+        return project(torch.device("cpu"))
+
+
+def _protect_splat_gain(gain, d, confidence, normals, rgb, ambient, radius=7):
+    """Keep the two sides of a depth step separate. Only filter lighting."""
+    _, h, w = d.shape
+    z = d.unsqueeze(1)
+    weight = .015 + confidence.unsqueeze(1).square()
+    field = torch.cat((gain.permute(0, 3, 1, 2) * weight, weight), dim=1)
+    # Accumulate one offset at a time to avoid an H x W x kernel tensor.
+    for horizontal in (True, False):
+        pad = (radius, radius, 0, 0) if horizontal else (0, 0, radius, radius)
+        buf = F.pad(field, pad, "replicate")
+        depths = F.pad(z, pad, "replicate")
+        field = torch.zeros_like(field)
+        for k in range(2 * radius + 1):
+            y, x = (0, k) if horizontal else (k, 0)
+            dz = (z - depths[:, :, y:y+h, x:x+w]) / .065
+            gate = (1 + dz.square().square()).reciprocal()
+            field.addcmul_(buf[:, :, y:y+h, x:x+w], gate)
+    avg = (field[:, :3] / field[:, 3:].clamp_min(1e-6)).permute(0, 2, 3, 1)
+    gain = torch.lerp(gain, avg, (1 - confidence[..., None]) * .98)
+
+    # MoGe depth is near-white. Limit only the foreground side and leave
+    # front-facing surfaces alone, so front lighting cannot outline the sky.
+    reach = 3 * radius + 1
+    padded = F.pad(z, (reach,) * 4, "replicate")
+    near = torch.zeros_like(z)
+    for k in range(1, reach + 1):
+        far = z
+        for dy, dx in ((-k, 0), (k, 0), (0, -k), (0, k)):
+            y, x = reach + dy, reach + dx
+            far = torch.minimum(far, padded[:, :, y:y+h, x:x+w])
+        t = 1 - (k - 1) / reach
+        near = torch.maximum(near, _ramp((z - far - .045) / .16) * (t*t*(3-2*t)))
+    edge = near * _ramp((1 - normals[..., 2].unsqueeze(1)) / .22)
+    edge = F.max_pool2d(edge, 3, 1, 1)
+    for pad, kernel in (((1, 1, 0, 0), (1, 1, 1, 3)), ((0, 0, 1, 1), (1, 1, 3, 1))):
+        taps = edge.new_tensor([.25, .5, .25]).view(kernel)
+        edge = F.conv2d(F.pad(edge, pad, "replicate"), taps)
+    edge = torch.minimum(edge, near).permute(0, 2, 3, 1)
+    small = F.interpolate(rgb[..., :3].permute(0, 3, 1, 2).float(), size=(h, w),
+                          mode="bilinear", align_corners=False).to(gain.device)
+    luma = .2126 * small[:, 0] + .7152 * small[:, 1] + .0722 * small[:, 2]
+    highlight = edge * _ramp((luma[..., None] - .3) / .65)
+    knee = ambient.clamp_min(1) - .44 * (1 - ambient).clamp(0, 1) * highlight
+    extra = (gain - knee).clamp_min(0)
+    return torch.minimum(gain, knee) + extra / (1 + (4 * edge + 5 * highlight) * extra)
+
+
+def _render_splat_frame(rgb,n,d,confidence,amb,entries,ax,ay,state,device,tile_size):
+    """Evaluate lighting on splats, then upsample gain, not normals.
+    Blending opposed normals and renormalizing can create a false bright rim.
+    """
+    _,h,w,c=rgb.shape
+    _,lh,lw=d.shape
+    u=torch.linspace(0,1,lw,device=device)[None,None,:].expand_as(d)
+    v=torch.linspace(0,1,lh,device=device)[None,:,None].expand_as(d)
+    gain=amb.expand(1,lh,lw,3).clone()
+    strength=state["shadows"]["strength"]
+    for light,color in entries:
+        occ=_compute_shadow_map_low_gpu(d,light,ax,ay,state["shadows"],confidence)
+        visibility = 1. if occ is None else 1-strength*occ*(.2+.8*confidence)
+        contrib=_calc_light_tile_gpu(n,d,d,light,ax,ay,v,u,state["depth_edge"],visibility)
+        gain+=color*contrib[...,None]
+    gain = _protect_splat_gain(gain, d, confidence, n, rgb, amb)
+    gain=gain.permute(0,3,1,2)
+    out=torch.empty_like(rgb)
+    if c==4: out[...,3:]=rgb[...,3:]
+    for y in range(0,h,tile_size):
+        if mm: mm.throw_exception_if_processing_interrupted()
+        for x in range(0,w,tile_size):
+            yy,xx=torch.meshgrid(torch.arange(y,min(y+tile_size,h),device=device,dtype=torch.float32),
+                                 torch.arange(x,min(x+tile_size,w),device=device,dtype=torch.float32),indexing="ij")
+            grid=torch.stack(((xx+.5)*2/w-1,(yy+.5)*2/h-1),-1)[None]
+            light=F.grid_sample(gain,grid,padding_mode="border",align_corners=False).permute(0,2,3,1)
+            sl=(slice(None),slice(y,y+tile_size),slice(x,x+tile_size),slice(0,3))
+            base=rgb[sl].to(device=device,dtype=torch.float32)
+            # Smooth highlight roll-off, identity at unit gain and exact darkening.
+            room=(1-base).clamp_min(1e-6)
+            delta=base*(light-1)
+            val=base+torch.where(delta>0,room*delta/(room+delta.clamp_min(0)),delta)
+            out[sl]=val.clamp(0,1).to(rgb.device,dtype=rgb.dtype)
+    return out
+
+
 def _relight_frame_on_device(
     rgb_frame: torch.Tensor,
     normals_frame: torch.Tensor,
@@ -474,6 +678,7 @@ def _relight_frame_on_device(
     state: dict,
     work_dev: torch.device,
     tile_size: int = _TILE_SIZE,
+    confidence=None,
 ) -> torch.Tensor:
     """Relight a single (1, H, W, C) frame using bounded-VRAM tiled GPU execution."""
     _, H, W, C = rgb_frame.shape
@@ -490,7 +695,9 @@ def _relight_frame_on_device(
         ).squeeze(1)
 
     unit_normals_low = _decode_unit_normals(n_low_in)
-    if need_upsample:
+    if confidence is not None:
+        rgb_low = None
+    elif need_upsample:
         rgb_low = F.interpolate(
             rgb_frame[..., :3].float().permute(0, 3, 1, 2),
             size=(hl, wl),
@@ -499,7 +706,8 @@ def _relight_frame_on_device(
     else:
         rgb_low = rgb_frame[..., :3].to(device=work_dev, dtype=torch.float32)
 
-    unit_normals_low, d_low_in = _refine_flying_edges(rgb_low, unit_normals_low, d_low_in)
+    if confidence is None:
+        unit_normals_low, d_low_in = _refine_flying_edges(rgb_low, unit_normals_low, d_low_in)
     normals_low = _apply_normal_strength(unit_normals_low, state["normal_strength"])
 
     amb_rgb = torch.tensor(_hex_to_rgb(state["ambient_color"]), dtype=torch.float32, device=work_dev)
@@ -516,6 +724,10 @@ def _relight_frame_on_device(
     max_dim = float(max(H, W))
     ax = W / max_dim
     ay = H / max_dim
+    if confidence is not None:
+        conf=confidence[...,0].to(device=work_dev,dtype=torch.float32).clamp(0,1)
+        return _render_splat_frame(rgb_frame,normals_low,d_low_in,conf,amb_val,active_lights,ax,ay,
+                                   state,work_dev,tile_size)
     full_u = torch.linspace(0.0, 1.0, W, device=work_dev, dtype=torch.float32)
     full_v = torch.linspace(0.0, 1.0, H, device=work_dev, dtype=torch.float32)
 
@@ -545,11 +757,10 @@ def _relight_frame_on_device(
         yc = full_v.view(1, H, 1).expand(1, H, W)
         light_accum = amb_val.expand(1, H, W, 3).clone()
         for light, color_gain, s_idx in light_entries:
+            visibility = 1.0 if s_idx < 0 or s_t is None else 1.0 - shadow_strength * s_t[..., s_idx]
             contrib = _calc_light_tile_gpu(
-                n_t, d_t, d_low_in, light, ax, ay, yc, xc, state["depth_edge"]
+                n_t, d_t, d_low_in, light, ax, ay, yc, xc, state["depth_edge"], visibility
             )
-            if s_idx >= 0 and s_t is not None:
-                contrib = contrib * (1.0 - shadow_strength * s_t[..., s_idx])
             light_accum.add_(contrib.unsqueeze(-1) * color_gain)
         res = (rgb_t * light_accum).clamp(0.0, 1.0).to(device=rgb_frame.device, dtype=rgb_frame.dtype)
         if C == 4:
@@ -585,11 +796,10 @@ def _relight_frame_on_device(
             light_accum = amb_val.expand(1, th, tw, 3).clone()
 
             for light, color_gain, s_idx in light_entries:
+                visibility = 1.0 if s_idx < 0 or s_t is None else 1.0 - shadow_strength * s_t[..., s_idx]
                 contrib = _calc_light_tile_gpu(
-                    n_t, d_t, d_low_in, light, ax, ay, yc, xc, state["depth_edge"]
+                    n_t, d_t, d_low_in, light, ax, ay, yc, xc, state["depth_edge"], visibility
                 )
-                if s_idx >= 0 and s_t is not None:
-                    contrib = contrib * (1.0 - shadow_strength * s_t[..., s_idx])
                 light_accum.add_(contrib.unsqueeze(-1) * color_gain)
 
             tile_out = (rgb_t * light_accum).clamp(0.0, 1.0)
@@ -605,20 +815,25 @@ def _relight(
     depth: torch.Tensor,
     lights_config: str = "{}",
     tile_size: int = _TILE_SIZE,
+    confidence=None,
 ) -> torch.Tensor:
     state = _parse_state(lights_config)
+    if (confidence is not None and state["ambient_intensity"] == 1
+            and _hex_to_rgb(state["ambient_color"]) == (1.,1.,1.)
+            and all(float(light.get("intensity",1)) <= 0 for light in state["lights"])):
+        return rgb.clone()
     work_dev = _select_work_device(rgb)
     B = rgb.shape[0]
 
     def run_all(dev: torch.device) -> torch.Tensor:
         if B == 1:
-            return _relight_frame_on_device(rgb, normals, depth, state, dev, tile_size=tile_size)
+            return _relight_frame_on_device(rgb, normals, depth, state, dev, tile_size=tile_size,confidence=confidence)
         out = None
         for i in range(B):
             n_i = normals[min(i, normals.shape[0] - 1)].unsqueeze(0)
             d_i = depth[min(i, depth.shape[0] - 1)].unsqueeze(0)
             frame_out = _relight_frame_on_device(
-                rgb[i].unsqueeze(0), n_i, d_i, state, dev, tile_size=tile_size
+                rgb[i].unsqueeze(0), n_i, d_i, state, dev, tile_size=tile_size,confidence=confidence[min(i,len(confidence)-1)].unsqueeze(0) if confidence is not None else None
             )
             if out is None:
                 out = frame_out.new_empty((B,) + tuple(frame_out.shape[1:]))
@@ -646,6 +861,7 @@ if _HAS_COMFY:
                     io.Image.Input("rgb"),
                     io.Image.Input("normals"),
                     io.Image.Input("depth"),
+                    io.Image.Input("confidence", optional=True),
                     io.String.Input("lights_config", default="{}", multiline=False, optional=True),
                 ],
                 outputs=[io.Image.Output(display_name="relit_image")],
@@ -659,8 +875,8 @@ if _HAS_COMFY:
                 return lights_config
 
         @classmethod
-        def execute(cls, rgb, normals, depth, lights_config="{}") -> io.NodeOutput:
-            return io.NodeOutput(_relight(rgb, normals, depth, lights_config))
+        def execute(cls, rgb, normals, depth, lights_config="{}",confidence=None) -> io.NodeOutput:
+            return io.NodeOutput(_relight(rgb, normals, depth, lights_config,confidence=confidence))
 
 
 def demo() -> None:

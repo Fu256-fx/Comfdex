@@ -47,6 +47,10 @@ export async function readChatStream(
 
     const choice = value?.choices?.[0];
     const candidate = value?.candidates?.[0];
+    if (value?.promptFeedback?.blockReason || choice?.message?.refusal || choice?.delta?.refusal ||
+        choice?.finish_reason === "content_filter" ||
+        ["SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "RECITATION"].includes(candidate?.finishReason))
+      throw new AppError("API_CHAT_RESPONSE", "模型拒绝了本次请求。");
     const parts = Array.isArray(candidate?.content?.parts)
       ? candidate.content.parts
       : [];

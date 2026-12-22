@@ -371,3 +371,34 @@ test("empty autogrow inputs honor the backend minimum count", () => {
     assert.equal(result.valid, min === 0);
   }
 });
+
+import { imagePreviewGraph } from "../../src/core/image-preview";
+
+const samplePreview = { version: 1, module: "image", inputNode: "1", outputNode: "3" };
+const previewGraph: ApiWorkflow = {
+  "1": {class_type: "ComfdexLoadImage16", inputs: {image:"image.png", file_path:"external.png"}},
+  "2": {class_type: "ImageInvert", inputs: {image:["1",0]}},
+  "3": {class_type: "ComfdexSaveImage16", inputs: {images:["2",0], direct_output_path:"external.png"}},
+  "4": {class_type: "SaveImage", inputs: {images:["1",0]}},
+  "5": {class_type: "ComfdexRelight", inputs: {rgb:["1",0]}},
+};
+test("preview declaration survives profile restoration and rejects unknown modules and disconnected effects", () => {
+  const read = (preview:unknown) => readWorkflowDescriptor({declaration:"comfdex",schemaVersion:1,
+    profiles:[{id:"main",mode:"normal",model:"base",controls:[],selectors:[]}],preview}, previewGraph,false);
+  const spec={...samplePreview,profileId:"main"};
+  assert.deepEqual(read(spec).preview,spec);
+  for(const patch of [{module:"url"}, {script:"alert()"}, {version:2}, {profileId:"missing"},
+    {module:"relight", effectNode:"5"}, {outputNode:"2"}])
+    assert.throws(()=>read({...spec,...patch}), /预览模块/);
+});
+test("image preview uses just its upstream nodes and strips direct paths without editing the source", () => {
+  const before=JSON.stringify(previewGraph);
+  const graph=imagePreviewGraph(previewGraph,"1","3",true);
+  assert.deepEqual(Object.keys(graph).sort(),["1","2","3"]);
+  assert.equal(graph["1"].inputs.file_path,"");
+  assert.equal(graph["3"].class_type,"PreviewImage");
+  assert.deepEqual(graph["3"].inputs.images,["2",0]);
+  assert.equal(imagePreviewGraph(previewGraph,"1","3",false)["3"].inputs.direct_output_path,"");
+  assert.equal(JSON.stringify(previewGraph),before);
+  assert.throws(()=>imagePreviewGraph({...previewGraph,"6":previewGraph["1"]},"6","3",true),/主图未连接/);
+});

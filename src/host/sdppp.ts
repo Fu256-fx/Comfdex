@@ -369,6 +369,7 @@ export class SdpppPhotoshop {
               [
                 {
                   _obj: "select",
+                  _options: { dialogOptions: "silent" },
                   _target: [{ _ref: "layer", _id: layer.id }],
                   makeVisible: false,
                 },
@@ -405,6 +406,8 @@ export class SdpppPhotoshop {
                       this.photoshop,
                       document,
                       target,
+                      undefined,
+                      colorOptions.naturalColorSettings?.mode,
                     ),
                   );
               }
@@ -456,6 +459,9 @@ export class SdpppPhotoshop {
                         target,
                         references.get(JSON.stringify(target)),
                         colorOptions.naturalColorSettings,
+                        undefined,
+                        undefined,
+                        () => !this.canMutate(),
                       )
                     : {
                         status: "skipped",

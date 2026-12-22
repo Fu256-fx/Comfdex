@@ -249,7 +249,7 @@ export class AutoUpdater {
     return parsed.status;
   }
 
-  async launch(release: UpdateRelease | undefined): Promise<AutoUpdateStatus> {
+  async launch(release: UpdateRelease | undefined, networkProxy?: string): Promise<AutoUpdateStatus> {
     const isDesktop = this.updaterPlatform?.initiator === "desktop";
     if (!hasAutoUpdatePackage(release, isDesktop))
       throw new AppError(
@@ -350,6 +350,7 @@ export class AutoUpdater {
       });
       await request.write(JSON.stringify({
         ...requestPayload,
+        ...(networkProxy && { networkProxy }),
         updateSource: release!.updateSource ?? "auto",
         cnbRepository: release!.cnbRepository ?? "",
         mirrorBaseUrl: release!.mirrorBaseUrl ?? "",

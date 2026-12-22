@@ -5,6 +5,7 @@ import { isDeepSeekEndpoint } from "./deepseek";
 const guidance: Record<ChatThinkingLevel, string> = {
   off: "本次直接给出可用的答案，尽量减少内部分析。",
   low: "本次做简短的必要检查，优先给出可直接使用的答案。",
+  medium: "本次适度分析，检查关键条件后给出答案。",
   high: "本次认真检查约束、上下文和参考素材，确认答案完整且一致后再回复。",
   xhigh: "本次充分分析并逐项核对约束、上下文和参考素材，复核答案后再回复。",
 };

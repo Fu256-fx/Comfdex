@@ -9,6 +9,7 @@ import type {
 import type { Bounds } from "../types";
 import { normalizeNaturalColorSettings } from "../core/natural-color";
 import { to8BitPixels } from "../core/image-input";
+import { applyDeepColor, readDeepSample } from "./deep-color";
 import type { RgbaImage } from "../core/image-result";
 import type {
   NaturalColorResult,
@@ -25,9 +26,11 @@ export async function readColorSample(
   bounds: Bounds,
   layerId?: number,
 ): Promise<ColorSample> {
-  const { pixels: data, width, height } = await readScaledPixels(
-    photoshop, documentId, bounds, 360, layerId,
-  );
+  const {
+    pixels: data,
+    width,
+    height,
+  } = await readScaledPixels(photoshop, documentId, bounds, 360, layerId);
   // The author's candidate loop rejects black RGB but does not reject
   // alpha directly. Mask only these temporary samples so transparent
   // hidden RGB and feathered edges cannot influence a fitted curve.
@@ -89,10 +92,10 @@ export async function readScaledPixels(
     const left = b ? Number(b.left) * factor : bounds.x;
     const top = b ? Number(b.top) * factor : bounds.y;
     const spanX = b
-      ? (Number(b.right) - Number(b.left)) * factor
+      ? Number(b.width ?? b.right - b.left) * factor
       : bounds.width;
     const spanY = b
-      ? (Number(b.bottom) - Number(b.top)) * factor
+      ? Number(b.height ?? b.bottom - b.top) * factor
       : bounds.height;
     if (
       ![left, top, spanX, spanY].every(Number.isFinite) ||
@@ -133,12 +136,25 @@ export async function captureColorReference(
   document: any,
   bounds: Bounds,
   excludedMask?: Uint8Array,
+  mode?: NaturalColorSettings["mode"],
 ): Promise<NaturalColorReference> {
   const rgb = photoshop.constants?.DocumentMode?.RGB;
   if (rgb !== undefined && document.mode !== undefined && document.mode !== rgb)
     return { reason: "当前文档不是 RGB 模式" };
   if (bounds.width < 32 || bounds.height < 32)
     return { reason: "回传区域宽高小于 32 像素" };
+  if (mode === "deepMatch" && !excludedMask) {
+    try {
+      return { sample: await readDeepSample(photoshop, document, bounds) };
+    } catch (error) {
+      return {
+        reason:
+          error instanceof Error
+            ? error.message.slice(0, 180)
+            : "深度匹配未能读取底图",
+      };
+    }
+  }
   try {
     const sample = await readColorSample(photoshop, document.id, bounds);
     if (excludedMask) {
@@ -166,29 +182,6 @@ export async function captureColorReference(
   } catch {
     return { reason: "Photoshop 未能读取回传前的原图像素" };
   }
-}
-
-export function hasReferenceColorVariation(sample: ColorSample): boolean {
-  let first: number | undefined;
-  for (
-    let offset = 0;
-    offset < sample.data.length;
-    offset += sample.components
-  ) {
-    const r = sample.data[offset],
-      g = sample.data[offset + 1],
-      b = sample.data[offset + 2];
-    if (
-      (sample.components > 3 && sample.data[offset + 3] < 220) ||
-      Math.min(r, g, b) < 10 ||
-      Math.max(r, g, b) > 245
-    )
-      continue;
-    const color = (r << 16) | (g << 8) | b;
-    if (first === undefined) first = color;
-    else if (color !== first) return true;
-  }
-  return false;
 }
 
 export function curveDescriptor(channel: string, points: CurvePoint[]) {
@@ -248,7 +241,7 @@ async function createAdjustment(
     using: {
       _obj: "adjustmentLayer",
       group: true,
-      name: `耀AI · 自然校色 · ${name} [T${targetId}]`,
+      name: `吻君 · 自然校色 · ${name} [T${targetId}]`,
       type,
     },
   });
@@ -310,14 +303,36 @@ export async function applyNaturalColor(
   preferences?: NaturalColorSettings,
   analysisBounds?: Bounds,
   suppliedTarget?: ColorSample,
+  cancelled?: () => boolean,
 ): Promise<NaturalColorResult> {
   const settings = normalizeNaturalColorSettings(preferences);
-  if (!settings.colorStrength && !settings.toneStrength)
-    return { status: "skipped", reason: "色彩与明暗强度均为 0%" };
   if (!reference?.sample)
     return { status: "skipped", reason: reference?.reason ?? "原图无可用参考" };
   if (photoshop.app.activeDocument?.id !== document.id)
     return { status: "skipped", reason: "回传目标文档不在前台" };
+  if (settings.mode === "deepMatch") {
+    if (!suppliedTarget && !analysisBounds)
+      return applyDeepColor(
+        photoshop,
+        document,
+        targetId,
+        bounds,
+        reference.sample,
+        settings.selectAdjustment,
+        reference.sourceBounds,
+        cancelled,
+      );
+    // Outpaint probes describe overlap samples without document coordinates.
+    // A local mask derived from them would land on unrelated pixels.
+    Object.assign(settings, {
+      mode: "precisionCurves",
+      colorStrength: 100,
+      toneStrength: 100,
+      atmosphere: 0,
+    });
+  }
+  if (!settings.colorStrength && !settings.toneStrength)
+    return { status: "skipped", reason: "色彩与明暗强度均为 0%" };
   let analysis;
   let target: ColorSample;
   const sampleBounds = analysisBounds ?? bounds;
@@ -380,14 +395,18 @@ export async function applyNaturalColor(
     settings.mode === "actionLayers"
       ? {
           _obj: "colorBalance",
-          shadowLevels: [0, 0, 0],
+          shadowLevels: toPhotoshopBalanceLevels(analysis.colorBalance.shadows),
           midtoneLevels: toPhotoshopBalanceLevels(
             analysis.colorBalance.midtones,
           ),
-          highlightLevels: [0, 0, 0],
+          highlightLevels: toPhotoshopBalanceLevels(
+            analysis.colorBalance.highlights,
+          ),
           preserveLuminosity: true,
         }
       : curvesType(analysis.curves);
+  const toneCurves =
+    analysis.tone.channels ?? Array(3).fill(analysis.tone.curve);
   const toneType =
     settings.mode === "actionLayers"
       ? {
@@ -402,11 +421,7 @@ export async function applyNaturalColor(
             presetKind: { _enum: "presetKindType", _value: "presetKindCustom" },
             adjustment: [curveDescriptor("composite", analysis.tone.curve)],
           }
-        : curvesType([
-            analysis.tone.curve,
-            analysis.tone.curve,
-            analysis.tone.curve,
-          ]);
+        : curvesType(toneCurves);
   const changes = (curves: CurvePoint[][]) =>
     curves.some((points) =>
       points.some((point) => Math.abs(point.vertical - point.horizontal) > 0.5),
@@ -414,8 +429,12 @@ export async function applyNaturalColor(
   const colorChanges =
     !!settings.colorStrength &&
     (settings.mode === "actionLayers"
-      ? toPhotoshopBalanceLevels(analysis.colorBalance.midtones).some(
-          (value) => value !== 0,
+      ? [
+          analysis.colorBalance.shadows,
+          analysis.colorBalance.midtones,
+          analysis.colorBalance.highlights,
+        ].some((levels) =>
+          toPhotoshopBalanceLevels(levels).some((value) => value !== 0),
         )
       : changes(analysis.curves));
   const toneChanges =
@@ -423,7 +442,7 @@ export async function applyNaturalColor(
     (settings.mode === "actionLayers"
       ? analysis.brightnessContrast.brightness !== 0 ||
         analysis.brightnessContrast.contrast !== 0
-      : changes([analysis.tone.curve]));
+      : changes(suppliedTarget ? [analysis.tone.curve] : toneCurves));
   if (!colorChanges && !toneChanges)
     return { status: "skipped", reason: "参考与生成内容已匹配，无需额外校色" };
   await play(photoshop, {

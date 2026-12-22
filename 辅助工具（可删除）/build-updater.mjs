@@ -52,6 +52,7 @@ export function compileUpdater(output, sources, main, kind = "exe") {
       `/out:${output}`,
       ...references.map((name) => `/reference:${name}`),
       path.join(root, "src/updater/UpdaterEngine.cs"),
+      path.join(root, "src/cli/FixedProxy.cs"),
       metadata,
       ...sources,
     ],

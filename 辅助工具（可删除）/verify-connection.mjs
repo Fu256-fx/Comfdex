@@ -15,6 +15,7 @@ const server = createPreviewServer();
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const origin = `http://127.0.0.1:${server.address().port}`;
 let browser;
+const panelOnly = process.argv.includes("--panel-only");
 const checks = [],
   requests = [],
   errors = [];
@@ -27,6 +28,7 @@ try {
   const page = await browser.newPage({
     viewport: { width: 680, height: 1000 },
   });
+  if (panelOnly) page.setDefaultTimeout(4500);
   page.on("pageerror", (error) => errors.push(error.message));
   const files = new Map(),
     secrets = new Map(),
@@ -195,6 +197,12 @@ try {
     clearTimeout,
     fetch: async (url, init) => {
       requests.push(url);
+      if (panelOnly) {
+        if (url.endsWith("/system_stats")) return Response.json({system:{},devices:[]});
+        if (url.endsWith("/object_info")) return Response.json({SaveImage:{input:{}}});
+        if (url.includes("/userdata?")) return Response.json([]);
+        throw Error("Unexpected request in offline panel test: " + url);
+      }
       if (url.endsWith("/comfdex/cache/clear")) return Response.json({ removed: 0 });
       if (url === "https://grsaiapi.com/v1/api/generate") {
         assert.equal(init.headers.Authorization, "Bearer fake-grs-ui-key");
@@ -251,12 +259,14 @@ try {
   });
   await page.goto(origin);
   await page
-    .getByRole("button", { name: "切换至 PS 蓝 主题", exact: true })
+    .getByRole("button", { name: "界面主题", exact: true })
     .waitFor();
   await page.getByRole("button", { name: "设置", exact: true }).click();
+  await page.getByRole("tab",{name:"ComfyUI",exact:true}).click();
+  await page.getByText("手动连接",{exact:true}).click();
   const address = page.getByRole("textbox", { name: "服务地址", exact: true });
   await address.fill("http://127.0.0.1:8189");
-  const detect = page.getByRole("button", { name: "检测连接", exact: true });
+  const detect = page.getByRole("button", { name: "连接 ComfyUI", exact: true });
   assert.equal(await detect.isEnabled(), true);
   const connectedAt = Date.now();
   await detect.click();
@@ -265,6 +275,20 @@ try {
   assert.ok(healthyMs < 2200, `live local connection took ${healthyMs}ms`);
   await page.getByRole("status").filter({ hasText: "种节点" }).waitFor();
   await page.getByRole("button", { name: "关闭设置", exact: true }).click();
+  if (panelOnly) {
+    await page.getByRole("button", {name:"设置",exact:true}).click();
+    await page.getByRole("tab",{name:"偏好",exact:true}).click();
+    await page.getByRole("button",{name:"清理缓存",exact:true}).click();
+    const warning = page.locator(".inline-confirm");
+    await warning.getByText(/全部对话和草稿/).waitFor();
+    assert.equal(await page.locator("dialog:modal").count(),0);
+    await warning.getByRole("button",{name:"取消"}).click();
+    await page.keyboard.press("Escape");
+    await page.locator("dialog[open]").waitFor({state:"hidden"});
+    assert.deepEqual(errors,[]);
+    assert.ok(!requests.some(url=>url.includes("cache/clear")));
+    console.log("Offline panel passed: manual connection, inline cache cancellation, keyboard return");
+  } else {
   assert.equal(await page.locator(".tool-card").count(), 5);
   await page.getByRole("button", { name: /图像编辑.*已匹配/ }).click();
   await page.getByLabel("主模型", { exact: true }).waitFor();
@@ -751,6 +775,7 @@ try {
     JSON.stringify(report, null, 2),
   );
   console.log(JSON.stringify(report, null, 2));
+  }
 } finally {
   await browser?.close();
   await new Promise((resolve) => server.close(resolve));

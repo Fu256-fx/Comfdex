@@ -5,7 +5,9 @@ import "./document-pixels.test";
 import "./basic-run.test";
 import "./cache-cloud.test";
 import "./agent.test";
+import "./agent-update.test";
 import "./cli-bridge.test";
+import "./network.test";
 import "./task-progress.test";
 import "./task-queue.test";
 import "./workflow-canvas.test";
@@ -14,9 +16,29 @@ import "./sdppp.test";
 import "./sdppp-return.test";
 import "./workflow-output-size.test";
 import "./relight.test";
+import "./glow.test";
+import "./studio.test";
 import "./updates.test";
 import "./numeric-stepper.test";
+import "./native-invocation.test";
+import { quickPackage } from "../../src/core/local-comfy";
+import { tools, resolveToolWorkflow } from "../../src/ui/catalog";
 import assert from "node:assert/strict";
+test("秋叶快速连接只自动复用唯一运行实例或上次选中的整合包", () => {
+  const a = {root: "D:\\low memory", port: 8189, status: "online"} as const;
+  const b = {root: "E:\\ComfyUI-aki", port: 8188, status: "offline"} as const;
+  assert.equal(quickPackage([b]), undefined);
+  assert.equal(quickPackage([b, a]), a);
+  assert.equal(quickPackage([a, {...b, status: "starting"}]), undefined);
+  assert.equal(quickPackage([a, b], b.root.toLowerCase()), b);
+  assert.equal(quickPackage([a], b.root), undefined);
+});
+test("吻君白棚匹配原工作流文件名并优先根目录", () => {
+  const tool = tools.find(item => item.id === "white-studio")!;
+  const path = "Comfdex_吻君 一键白棚.json";
+  const file = {path, size: 1, modified: 1};
+  assert.equal(resolveToolWorkflow(tool, [{...file, path: "旧版/" + path}, file])?.path, path);
+});
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import {
@@ -381,7 +403,7 @@ test("local configuration keeps migration data and rejects unpermitted URLs with
     normalizeComfyUrl("http://localhost:8189/"),
     "http://localhost:8189",
   );
-  for (const port of [8188, 8189]) {
+  for (const port of [8188, 8189, 8198, 1024, 65535]) {
     assert.equal(
       normalizeComfyUrl(`http://127.0.0.1:${port}/`),
       `http://localhost:${port}`,
@@ -389,7 +411,9 @@ test("local configuration keeps migration data and rejects unpermitted URLs with
   }
   for (const url of [
     "http://example.com:8188",
-    "http://127.0.0.1:8198",
+    "http://127.0.0.1:1023",
+    "http://localhost:65536",
+    "http://localhost",
     "http://u:p@localhost:8188",
     "http://localhost:8188/?key=private",
     "http://localhost.example.com:8189",

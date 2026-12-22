@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { sections, tools, resolveToolWorkflow } from "./catalog";
+import { quickPackage } from "../core/local-comfy";
 import { PromptPanel } from "./prompt-panel";
 import { ConnectionSettings } from "./connection-settings";
 import type { ServiceMutation, SettingsTab } from "./connection-settings";
@@ -13,16 +14,28 @@ import { NaturalColorControl } from "./natural-color-control";
 import { createUuid } from "../core/id";
 import { PLUGIN_VERSION } from "../core/updates";
 import { Field } from "./fields";
+import { StudioFullscreenApp, WorkflowPreview } from "./workflow-preview";
 import { WorkflowControls } from "./workflow-controls";
 import { SdpppPanel } from "./sdppp-panel";
+import { InvocationModeBar, NativeWindowCard } from "./native-invocation-bar";
 import { isSdpppCanvas } from "../core/sdppp-runtime";
+import {
+  analyzeWorkflowInvocation,
+  readPreferredInvocationMode,
+  workflowModeKey,
+  writePreferredInvocationMode,
+} from "../core/native-invocation";
 import { updateSdpppJob } from "../services/sdppp-runtime";
 import { BrandMark, Icon } from "./icons";
 import type { Tool } from "./catalog";
 import type {
   ApiWorkflow,
+  CanvasWorkflowDocument,
   ConnectionStatus,
   HostInfo,
+  InvocationMode,
+  LocalComfyPackage,
+  NativeWindowSession,
   NodeCatalog,
   SectionId,
   StoredState,
@@ -50,6 +63,7 @@ import {
 } from "../core/workflows";
 import {
   parseWorkflowDocument,
+  parseWorkflowDocumentForInvocation,
   bindCapturedInput,
   updateWorkflowInput,
   readWorkflowDescriptor,
@@ -57,6 +71,7 @@ import {
 } from "../core/workflow-document";
 import {
   isPhotoshopHost,
+  nativeWindow,
   requestHost,
   stateStore,
   testComfyConnection,
@@ -185,8 +200,15 @@ function App() {
   const [connection, setConnection] =
     useState<ConnectionStatus>("disconnected");
   const [connectionMessage, setConnectionMessage] = useState("");
+  const [localPackages, setLocalPackages] = useState<LocalComfyPackage[]>([]);
+  const [localBusy, setLocalBusy] = useState(false);
+  const localAttempt = useRef(0);
   const [catalog, setCatalog] = useState<NodeCatalog>();
   const [serverWorkflows, setServerWorkflows] = useState<ServerWorkflow[]>([]);
+  const [nativeSession, setNativeSession] = useState<NativeWindowSession>({
+    open: false,
+    state: "closed",
+  });
   const [workflowScanBusy, setWorkflowScanBusy] = useState(false);
   const [workflowScanError, setWorkflowScanError] = useState("");
   const [workflowSourceUrl, setWorkflowSourceUrl] = useState("");
@@ -263,7 +285,7 @@ function App() {
           setLoaded(true);
         }
       });
-    if (isPhotoshopHost())
+    if (isPhotoshopHost()) {
       requestHost<HostInfo>("hello")
         .then((value) => {
           if (alive) setHost(value);
@@ -271,8 +293,19 @@ function App() {
         .catch((error) => {
           if (alive) setNotice(readableError(error));
         });
+      nativeWindow
+        .status()
+        .then((session) => {
+          if (alive && session) setNativeSession(session);
+        })
+        .catch(() => {});
+    }
+    const offNative = nativeWindow.onStatus((session) => {
+      if (alive) setNativeSession(session);
+    });
     return () => {
       alive = false;
+      offNative();
     };
   }, []);
   useEffect(() => {
@@ -383,6 +416,8 @@ function App() {
         ?.focus({ preventScroll: true });
   }, [section, tool]);
   function stopConnectionCheck() {
+    localAttempt.current++;
+    setLocalBusy(false);
     connectAttempt.current++;
     workflowScan.current++;
     setWorkflowScanBusy(false);
@@ -393,7 +428,71 @@ function App() {
     setConnectionMessage("");
     setCatalog(undefined);
   }
-  async function connect(value: string) {
+  async function localComfy(mode: "quick" | "scan" | "select", root?: string) {
+    if (localBusy || connection === "connecting") return;
+    const attempt = ++localAttempt.current;
+    const current = () => attempt === localAttempt.current;
+    const saved = state.config.comfyPackageRoot;
+    setLocalBusy(true);
+    setConnectionMessage(mode === "select" ? "正在检查整合包…" : "正在扫描本机秋叶整合包…");
+    try {
+      const target = mode === "quick" ? saved : mode === "select" ? root : undefined;
+      let item: LocalComfyPackage | undefined;
+      if (!target) {
+        const { packages } = await requestHost<{packages: LocalComfyPackage[]}>(
+          "comfy.scanLocal", { root: root || saved }, 30000,
+        );
+        if (!current()) return;
+        setLocalPackages(packages);
+        if (mode === "quick") item = quickPackage(packages);
+        if (!item) {
+          setConnectionMessage(packages.length
+            ? "选择一个整合包，连接成功后将记住目录。"
+            : "未找到整合包。可填写整合包根目录再扫描，或手动连接。");
+          return;
+        }
+      }
+      if (target) {
+        setConnectionMessage("正在检查并启动秋叶…");
+        const { packages } = await requestHost<{packages: LocalComfyPackage[]}>(
+          "comfy.startLocal", { root: target }, 30000,
+        );
+        if (!current()) return;
+        item = packages[0];
+        setLocalPackages(list => [...packages, ...list.filter(p => p.root !== target)]);
+      }
+      if (!item) throw new Error("请重新扫描整合包。");
+      const { port, root: packageRoot } = item;
+      const url = normalizeComfyUrl(`http://localhost:${port}`);
+      if (item.status === "starting") {
+        const deadline = Date.now() + 180000;
+        setConnectionMessage(`秋叶正在启动 · 等待端口 ${port}，可关闭设置继续等待。`);
+        while (current()) {
+          await new Promise(resolve => setTimeout(resolve, 1500));
+          if (!current()) return;
+          try {
+            await testComfyConnection(url);
+            break;
+          } catch {
+            if (Date.now() >= deadline)
+              throw new Error(`端口 ${port} 等待超时，请检查秋叶启动日志或稍后重新扫描。`);
+          }
+        }
+      }
+      if (!current()) return;
+      await connect(url, packageRoot);
+    } catch (error) {
+      if (!current()) return;
+      const message = readableError(error);
+      setConnectionMessage(message);
+      setNotice(message);
+    } finally {
+      if (current()) setLocalBusy(false);
+    }
+  }
+  async function connect(value: string, packageRoot?: string) {
+    localAttempt.current++;
+    setLocalBusy(false);
     const attempt = ++connectAttempt.current;
     setConnection("connecting");
     setConnectionMessage("正在检查本机连接…");
@@ -411,13 +510,15 @@ function App() {
       void refreshWorkflows(url);
       setConnectionMessage("已连接，读取节点中…");
       void save((latest) =>
-        attempt === connectAttempt.current && latest.config.comfyUrl !== url
-          ? { config: { comfyUrl: url } }
+        attempt === connectAttempt.current && (latest.config.comfyUrl !== url ||
+          (packageRoot && latest.config.comfyPackageRoot !== packageRoot))
+          ? { config: { comfyUrl: url, comfyPackageRoot: packageRoot ?? "" } }
           : undefined,
       ).catch((error) => {
         if (attempt === connectAttempt.current)
           setNotice(`服务已连接，但地址未保存：${readableError(error)}`);
       });
+      setLocalPackages([]);
       void loadComfyNodes(url)
         .then((result) => {
           if (attempt !== connectAttempt.current) return;
@@ -474,6 +575,10 @@ function App() {
       setPrompt={setWorkflowPrompt}
       presets={state.presets}
       catalog={catalog}
+      theme={theme}
+      naturalColor={state.config.naturalColor !== false}
+      nativeSession={nativeSession}
+      onNativeSession={setNativeSession}
       host={host}
       serverWorkflows={serverWorkflows}
       serverUrl={workflowSourceUrl}
@@ -510,10 +615,10 @@ function App() {
           <button
             className={`connection-chip ${connection}`}
             onClick={() => showSettings(undefined, "comfy")}
-            title="打开 ComfyUI 连接设置"
+            title={localBusy ? connectionMessage : "打开 ComfyUI 连接设置"}
           >
             <span className="status-dot" />
-            {statusLabels[connection]}
+            {localBusy ? "连接中" : statusLabels[connection]}
           </button>
           <ThemeSwitcher
             selected={theme}
@@ -653,6 +758,11 @@ function App() {
                   job={job}
                   repairGrid={state.config.repairGrid !== false}
                   returnOptions={returnOptions}
+                  theme={theme}
+                  naturalColor={state.config.naturalColor !== false}
+                  nativeSession={nativeSession}
+                  onNativeSession={setNativeSession}
+                  notify={setNotice}
                   onJob={setJob}
                   tool={tool}
                   catalog={catalog}
@@ -771,7 +881,7 @@ function App() {
                           promptSkills: promptSkills(latest.promptSkills),
                         }));
                       }}
-                      openSettings={() => showSettings()}
+                      openSettings={(tab) => showSettings(undefined, tab)}
                       onSend={(target, text) => {
                         target === "workflow"
                           ? setWorkflowPrompt(text)
@@ -867,6 +977,9 @@ function App() {
           message={connectionMessage}
           connect={connect}
           cancelCheck={stopConnectionCheck}
+          localComfy={localComfy}
+          localBusy={localBusy}
+          localPackages={localPackages}
           close={() => setSettings(false)}
         />
       )}
@@ -881,6 +994,10 @@ function WorkflowPanel({
   setPrompt,
   presets,
   catalog,
+  theme,
+  naturalColor,
+  nativeSession,
+  onNativeSession,
   host,
   serverWorkflows,
   serverUrl,
@@ -899,6 +1016,10 @@ function WorkflowPanel({
   setPrompt: (value: string) => void;
   presets: WorkflowPreset[];
   catalog?: NodeCatalog;
+  theme: ThemeId;
+  naturalColor: boolean;
+  nativeSession: NativeWindowSession;
+  onNativeSession: (session: NativeWindowSession) => void;
   host?: HostInfo | null;
   serverWorkflows: ServerWorkflow[];
   serverUrl: string;
@@ -911,6 +1032,10 @@ function WorkflowPanel({
   notify: (message: string) => void;
 }) {
   const [workflow, setWorkflow] = useState<ApiWorkflow>();
+  const [canvasFallback, setCanvasFallback] = useState<CanvasWorkflowDocument>();
+  const [rawText, setRawText] = useState("");
+  const [rawFormat, setRawFormat] = useState<"canvas" | "api">("api");
+  const [preferredMode, setPreferredMode] = useState<InvocationMode | undefined>();
   const [sdpppCanvas, setSdpppCanvas] = useState<string>();
   const [bindings, setBindings] = useState<WorkflowBinding[]>([]);
   const [name, setName] = useState("");
@@ -940,6 +1065,24 @@ function WorkflowPanel({
     () => (workflow ? selectWorkflowProfile(workflow, profile) : undefined),
     [workflow, profile],
   );
+  const invocationMatch = useMemo(() => {
+    if (!rawText) return undefined;
+    try {
+      const doc = workflow
+        ? { workflow, descriptor }
+        : canvasFallback;
+      return analyzeWorkflowInvocation({
+        rawText,
+        document: doc,
+        catalog,
+        preferredMode,
+      });
+    } catch {
+      return undefined;
+    }
+  }, [rawText, workflow, descriptor, canvasFallback, catalog, preferredMode]);
+  const activeMode: InvocationMode = invocationMatch?.mode ?? (sdpppCanvas ? "sdppp" : "nodes");
+  const modeKey = rawText ? workflowModeKey(name || "workflow", rawText) : "";
   const imageNodes = Object.entries(activeWorkflow ?? {}).filter(
     ([, node]) =>
       node.class_type === "LoadImage" ||
@@ -954,12 +1097,16 @@ function WorkflowPanel({
     photoshopSelection?.inputNode ??
     (imageNodes.some(([id]) => id === inputNode)
       ? inputNode
-      : (imageNodes[0]?.[0] ?? ""));
+      : (imageNodes.find(([id]) => id === invocationMatch?.invocation.inputNode)?.[0] ??
+        imageNodes[0]?.[0] ??
+        ""));
   const selectedOutput =
     photoshopSelection?.outputNode ??
     (outputNodes.some(([id]) => id === outputNode)
       ? outputNode
-      : (outputNodes[0]?.[0] ?? ""));
+      : (outputNodes.find(([id]) => id === invocationMatch?.invocation.outputNode)?.[0] ??
+        outputNodes[0]?.[0] ??
+        ""));
   const declared =
     descriptor.declaration === "comfdex" ||
     !!descriptor.controls?.length ||
@@ -1021,9 +1168,17 @@ function WorkflowPanel({
     setOpeningPath("");
   }, [serverUrl]);
   function openDocument(text: string, title: string) {
-    if (isSdpppCanvas(parseWorkflowJson(text))) {
+    const parsedJson = parseWorkflowJson(text) as Record<string, unknown>;
+    const format: "canvas" | "api" = Array.isArray(parsedJson?.nodes) ? "canvas" : "api";
+    const storedMode = readPreferredInvocationMode(workflowModeKey(title, text));
+    setRawText(text);
+    setRawFormat(format);
+    setPreferredMode(storedMode);
+    if (isSdpppCanvas(parsedJson)) {
       setSdpppCanvas(text);
       setWorkflow(undefined);
+      setCanvasFallback(undefined);
+      setDescriptor({ sdppp: true });
       setName(title);
       setPresetId("");
       setWorkflowVersion((version) => version + 1);
@@ -1031,7 +1186,21 @@ function WorkflowPanel({
       return;
     }
     setSdpppCanvas(undefined);
-    const document = parseWorkflowDocument(text, catalog);
+    const document = parseWorkflowDocumentForInvocation(text, catalog);
+    if ("parseFallbackReason" in document) {
+      setCanvasFallback(document);
+      setWorkflow(undefined);
+      setDescriptor(document.descriptor);
+      setProfileId("");
+      setBindings([]);
+      setName(title);
+      setPresetId("");
+      setPromptTarget("");
+      setWorkflowVersion((version) => version + 1);
+      setImportError("");
+      return;
+    }
+    setCanvasFallback(undefined);
     selectWorkflowProfile(document.workflow, document.descriptor.profiles?.[0]);
     setWorkflowVersion((version) => version + 1);
     setWorkflow(document.workflow);
@@ -1064,6 +1233,8 @@ function WorkflowPanel({
       openDocument(boundWorkflow.text, boundWorkflow.name.replace(/\.json$/i, ""));
     } catch (error) {
       setWorkflow(undefined);
+      setCanvasFallback(undefined);
+      setRawText("");
       setSdpppCanvas(undefined);
       setImportError(readableError(error));
     }
@@ -1141,8 +1312,8 @@ function WorkflowPanel({
           }}
         />
       </div>}
-      {!boundWorkflow && !sdpppCanvas && !workflow && (
-        <p className="field-note">支持画布 / API JSON（≤ 2 MB）</p>
+      {!boundWorkflow && !sdpppCanvas && !workflow && !canvasFallback && (
+        <p className="field-note">导入画布或 API JSON（≤ 2 MB），选择直接运行或先看效果。</p>
       )}
       {boundWorkflow && !serverUrl && !importError && (
         <p className="field-note">连接 ComfyUI 后可读取参数并运行工作流。</p>
@@ -1276,23 +1447,89 @@ function WorkflowPanel({
           </button>
         </div>
       )}
-      {sdpppCanvas && serverUrl && (
-        <SdpppPanel
-          key={`${serverUrl}:${workflowVersion}`}
-          visible={active}
-          text={sdpppCanvas}
-          serverUrl={serverUrl}
-          scope={boundWorkflow ? "basic" : "workflow"}
-          name={name}
-          presetId={presetId}
-          host={host}
-          onJob={onJob}
-          onSave={boundWorkflow ? undefined : onSave}
-          notify={notify}
+      {invocationMatch && rawText && (
+        <InvocationModeBar
+          match={invocationMatch}
+          activeMode={activeMode}
+          onSelectMode={(next) => {
+            setPreferredMode(next);
+            if (modeKey) writePreferredInvocationMode(modeKey, next);
+          }}
+          onResetAuto={() => {
+            setPreferredMode(undefined);
+            if (modeKey) writePreferredInvocationMode(modeKey, undefined);
+          }}
         />
       )}
-      {workflow && validation && (
-        <>
+      {activeMode === "sdppp" && (sdpppCanvas || (rawFormat === "canvas" && rawText)) && serverUrl && (
+        <div key={`${workflowVersion}:sdppp`} className="invocation-stage">
+          <SdpppPanel
+            key={`${serverUrl}:${workflowVersion}`}
+            visible={active}
+            text={sdpppCanvas ?? rawText}
+            serverUrl={serverUrl}
+            scope={boundWorkflow ? "basic" : "workflow"}
+            name={name}
+            presetId={presetId}
+            host={host}
+            onJob={onJob}
+            onSave={boundWorkflow ? undefined : onSave}
+            notify={notify}
+          />
+        </div>
+      )}
+      {activeMode === "native-window" && rawText && (
+        <div key={`${workflowVersion}:native`} className="invocation-stage">
+          <NativeWindowCard
+            title={name || "ComfyUI 工作流"}
+            rawText={rawText}
+            workflowFormat={rawFormat}
+            serverUrl={serverUrl}
+            theme={theme}
+            naturalColor={naturalColor}
+            match={invocationMatch}
+            session={nativeSession}
+            onSession={onNativeSession}
+            notify={notify}
+          />
+        </div>
+      )}
+      {workflow && invocationMatch?.preview && (
+        <button type="button" className="text-button" onClick={async()=>{
+          const snippet = JSON.stringify({extra:{comfdex:{preview:true}}},null,2);
+          try {
+            await navigator.clipboard.writeText(snippet);
+            notify("已复制大图接入配置");
+          } catch {
+            const area=window.document.createElement("textarea");
+            area.value=snippet;
+            window.document.body.appendChild(area);
+            try {area.select(); if (!window.document.execCommand("copy")) throw Error();
+              notify("已复制大图接入配置");
+            } catch { notify("请手动复制 "+snippet); }
+            finally {area.remove();}
+          }
+        }}>复制大图接入配置</button>
+      )}
+      {activeMode === "studio" && workflow && invocationMatch?.preview && (
+        <div key={`${workflowVersion}:studio`} className="invocation-stage">
+          <div className="form-panel">
+            <WorkflowPreview
+              key={`${serverUrl}:${workflowVersion}:${invocationMatch.preview.module}`}
+              module={invocationMatch.preview.module}
+              previewSpec={invocationMatch.preview}
+              workflow={{ workflow, descriptor }}
+              serverUrl={serverUrl}
+              disabled={starting || saving}
+              busy={false}
+              onJob={onJob}
+              catalog={catalog}
+            />
+          </div>
+        </div>
+      )}
+      {activeMode === "nodes" && workflow && validation && (
+        <div key={`${workflowVersion}:nodes`} className="invocation-stage">
           {(profile || descriptor.controls?.length || extraControls.length) && (
             <WorkflowControls
               workflow={workflow}
@@ -1443,6 +1680,9 @@ function WorkflowPanel({
                       source: "parameter",
                     })),
                   );
+                  const declaredOutputs = descriptor.outputs?.filter((spec) =>
+                    Boolean(graph[spec.nodeId]),
+                  );
                   startToken.current ||= createUuid();
                   onJob(
                     await requestHost<BasicJob>("job.start", {
@@ -1466,6 +1706,12 @@ function WorkflowPanel({
                         ]),
                       ],
                       workflowOutputNode: selectedOutput,
+                      ...(declaredOutputs?.length
+                        ? { workflowOutputLayers: declaredOutputs }
+                        : {}),
+                      ...(descriptor.outputGroup !== undefined
+                        ? { workflowOutputGroup: descriptor.outputGroup }
+                        : {}),
                     }),
                   );
                   startToken.current = "";
@@ -1737,7 +1983,7 @@ function WorkflowPanel({
             <Icon name="check" size={16} />
             {saving ? "保存中…" : "保存本地预设"}
           </button>}
-        </>
+        </div>
       )}
       {!boundWorkflow && <>
       <div className="section-toolbar saved-heading">
@@ -1764,13 +2010,19 @@ function WorkflowPanel({
                       return;
                     }
                     setSdpppCanvas(undefined);
-                    const parsed = parseWorkflow(
-                      JSON.stringify(preset.workflow),
+                    setCanvasFallback(undefined);
+                    const serialized = JSON.stringify(preset.workflow);
+                    setRawText(serialized);
+                    setRawFormat("api");
+                    setPreferredMode(
+                      readPreferredInvocationMode(workflowModeKey(preset.name, serialized)),
                     );
+                    const parsed = parseWorkflow(serialized);
                     const restoredDescriptor = readWorkflowDescriptor(
                       {
                         schemaVersion: 1,
                         declaration: preset.descriptor?.declaration,
+                        preview:preset.descriptor?.preview,
                         profiles: preset.descriptor?.profiles,
                         controls: preset.descriptor?.controls,
                         photoshopSelection: preset.descriptor?.photoshopSelection,
@@ -1832,7 +2084,9 @@ function WorkflowPanel({
   );
 }
 createRoot(document.getElementById("root")!).render(
-  window.location.hash === "#relight-fullscreen" ? (
+  window.location.hash === "#studio-fullscreen" ? (
+    <StudioFullscreenApp />
+  ) : window.location.hash === "#relight-fullscreen" ? (
     <RelightFullscreenApp />
   ) : window.location.hash === "#glow-fullscreen" ? (
     <GlowFullscreenApp />

@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef } from "react";
+import { createPortal } from "react-dom";
 import type { ReactNode } from "react";
 import { Icon } from "./icons";
 
@@ -21,35 +22,11 @@ export function PanelDialog({
   onDismiss: () => void;
   children: ReactNode;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  useLayoutEffect(() => {
-    const opener = document.activeElement;
-    const element = dialog.current;
-    element?.showModal();
-    return () => {
-      element?.close();
-      if (opener instanceof HTMLElement && opener.isConnected)
-        opener.focus({ preventScroll: true });
-    };
-  }, []);
-
   function dismiss() {
     if (!closeDisabled) onDismiss();
   }
-
   return (
-    <dialog
-      ref={dialog}
-      className={`panel-dialog ${className}`}
-      aria-labelledby={titleId}
-      onCancel={(event) => {
-        event.preventDefault();
-        dismiss();
-      }}
-      onClick={(event) => {
-        if (event.target === event.currentTarget) dismiss();
-      }}
-    >
+    <PanelPage className={"panel-dialog " + className} titleId={titleId} onBack={dismiss}>
       <header className="panel-dialog-header">
         <h2 id={titleId}>{title}</h2>
         <div className="panel-dialog-header-actions">
@@ -65,6 +42,38 @@ export function PanelDialog({
         </div>
       </header>
       {children}
-    </dialog>
+    </PanelPage>
   );
+}
+
+// Keep editors inside the webview. An open non-modal dialog supplies the
+// accessible name, while the previous page stays mounted with its scroll state.
+export function PanelPage({className,titleId,onBack,children}:{
+  className:string; titleId:string; onBack:()=>void; children:ReactNode;
+}) {
+  const page = useRef<HTMLDialogElement>(null);
+  const back = useRef(onBack);
+  back.current = onBack;
+  useLayoutEffect(() => {
+    const element = page.current!;
+    const opener = document.activeElement;
+    const previous = Array.from(document.querySelectorAll<HTMLElement>("body > #root, body > .panel-page"))
+      .filter(item => item !== element && !item.hasAttribute("inert"));
+    previous.forEach(item => item.setAttribute("inert",""));
+    (element.querySelector<HTMLElement>(".chat-editor-fields input, button:not(:disabled)") ?? element).focus({preventScroll:true});
+    const key = (event:KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented && !element.hasAttribute("inert")) {
+        event.preventDefault();
+        back.current();
+      }
+    };
+    window.addEventListener("keydown",key);
+    return () => {
+      window.removeEventListener("keydown",key);
+      previous.forEach(item => item.removeAttribute("inert"));
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({preventScroll:true});
+    };
+  },[]);
+  return createPortal(<dialog ref={page} open className={"panel-page " + className}
+    aria-labelledby={titleId}>{children}</dialog>,document.body);
 }

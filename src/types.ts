@@ -58,6 +58,20 @@ export interface ReferenceImage {
   height?: number;
   noSelection?: boolean;
 }
+export type PsBlendMode =
+  | "normal"
+  | "screen"
+  | "multiply"
+  | "linearDodge"
+  | "overlay"
+  | "softLight";
+export interface WorkflowOutputLayerSpec {
+  nodeId: string;
+  name?: string;
+  blendMode?: PsBlendMode;
+  opacity?: number;
+  extractMode?: "screen-diff";
+}
 export interface BasicJobRequest {
   expectedDocumentId?: number;
   requestId: string;
@@ -70,6 +84,8 @@ export interface BasicJobRequest {
   repairGrid?: boolean;
   workflowInputNodes?: string[];
   workflowOutputNode?: string;
+  workflowOutputLayers?: WorkflowOutputLayerSpec[];
+  workflowOutputGroup?: string | boolean;
   workflowSelectionRequired?: boolean;
   workflowOutputRange?: "selection" | "document";
   workflowPreserveColor?: boolean;
@@ -153,6 +169,7 @@ export interface WorkflowNode {
   _meta?: {
     title?: string;
     comfdex_hint?: string;
+    comfdex_widgets?: Record<string,string>;
     comfdex_mask?: string;
     comfdex_source?: {
       documentId: number;
@@ -164,6 +181,9 @@ export interface WorkflowNode {
 }
 export type ApiWorkflow = Record<string, WorkflowNode>;
 export interface NodeDefinition {
+  image_upload?: boolean;
+  comfdex_interactive?: boolean;
+  interactive?: boolean;
   input?: {
     required?: Record<string, unknown[]>;
     optional?: Record<string, unknown[]>;
@@ -202,6 +222,13 @@ export interface WorkflowControl {
   hint?: string;
   maskChannel?: string;
   options?: string[];
+  min?: number;
+  max?: number;
+  step?: number;
+  default?: string | number | boolean;
+  unit?: string;
+  group?: string;
+  controlType?: "slider" | "range" | "color" | "toggle" | "select" | "seed" | "text";
   when?: { nodeId: string; field: string; value: string | number | boolean };
 }
 export interface WorkflowProfile {
@@ -211,11 +238,64 @@ export interface WorkflowProfile {
   selectors: { nodeId: string; field: string; value: boolean }[];
   controls: WorkflowControl[];
 }
+export type InvocationMode = "nodes" | "studio" | "native-window" | "sdppp";
+export type BuiltinStudio = "atmosphere" | "glow" | "relight" | "image";
+export interface NativeWindowSize { width: number; height: number }
+export interface WorkflowInvocationSpec {
+  mode?: InvocationMode;
+  studioPath?: string;
+  entryNode?: string;
+  inputNode?: string;
+  outputNode?: string;
+  windowSize?: NativeWindowSize;
+}
+export interface WorkflowNodeMatch {
+  id: string;
+  type: string;
+  inputField?: string;
+}
+export interface WorkflowMatchResult {
+  mode: InvocationMode;
+  confidence: "explicit" | "high" | "heuristic" | "default";
+  reason: string;
+  availableModes: InvocationMode[];
+  preferredMode?: InvocationMode;
+  studio?: BuiltinStudio;
+  preview?: BuiltinWorkflowPreviewSpec;
+  interactiveNodes: WorkflowNodeMatch[];
+  psInputNodes: WorkflowNodeMatch[];
+  psOutputNodes: WorkflowNodeMatch[];
+  invocation: WorkflowInvocationSpec;
+  canUseNativeWindow: boolean;
+  parseFallbackReason?: string;
+}
+
+export interface BuiltinWorkflowPreviewSpec {
+  version:1;
+  module:BuiltinStudio;
+  live?:boolean;
+  inputNode:string;
+  outputNode:string;
+  effectNode?:string;
+  profileId?:string;
+  title?:string;
+}
+export interface NativeWorkflowPreviewSpec extends Omit<WorkflowInvocationSpec, "mode"> {
+  version: 1;
+  module: "native";
+  title?: string;
+}
+export type WorkflowPreviewSpec = BuiltinWorkflowPreviewSpec | NativeWorkflowPreviewSpec;
 export interface WorkflowDescriptor {
+  preview?: BuiltinWorkflowPreviewSpec;
+  nativePreview?: NativeWorkflowPreviewSpec;
+  invocation?: WorkflowInvocationSpec;
   declaration?: "comfdex";
   profiles?: WorkflowProfile[];
   sdppp?: boolean;
   controls?: WorkflowControl[];
+  outputs?: WorkflowOutputLayerSpec[];
+  outputGroup?: string | boolean;
   photoshopSelection?: {
     inputNode: string;
     outputNode: string;
@@ -225,6 +305,72 @@ export interface WorkflowDescriptor {
 export interface WorkflowDocument {
   workflow: ApiWorkflow;
   descriptor: WorkflowDescriptor;
+}
+export interface CanvasWorkflowDocument {
+  format: "canvas";
+  canvas: Record<string, unknown>;
+  descriptor: WorkflowDescriptor;
+  parseFallbackReason: string;
+  workflow?: undefined;
+}
+export interface NativeWindowTheme {
+  background: string;
+  foreground?: string;
+  accent?: string;
+  dark?: boolean;
+}
+export interface NativeWindowOpenRequest extends Omit<WorkflowInvocationSpec, "mode"> {
+  url: string;
+  title: string;
+  workflowText: string;
+  workflowFormat: "canvas" | "api";
+  inputField?: string;
+  theme?: NativeWindowTheme;
+  naturalColor?: boolean;
+  autoCapture?: boolean;
+}
+export interface NativeWindowSession {
+  open: boolean;
+  id?: string;
+  title?: string;
+  state: "closed" | "opening" | "ready" | "capturing" | "rendering" | "writing" | "completed" | "error";
+  photoshopConnected?: boolean;
+  lastSync?: number;
+  progress?: number;
+  message?: string;
+  error?: string;
+  jobId?: string;
+}
+export interface NativeWindowStatusEvent {
+  channel: "comfdex:native-window:status";
+  session: NativeWindowSession;
+}
+export interface NativeWindowCapture {
+  image: string;
+  mask?: string;
+  bounds: Bounds;
+  bitDepth?: number;
+  inputNode?: string;
+  inputField?: string;
+}
+export interface NativeWindowSubmitOptions {
+  outputNode?: string;
+  naturalColor?: boolean;
+}
+export type NativeWindowImageAsset = Pick<GeneratedAsset, "filename" | "subfolder" | "type">;
+
+/** Available in the top-level ComfyUI native window on both desktop hosts. */
+export interface ComfdexNativeHost {
+  /** Capture/upload the current Photoshop selection or, if absent, the whole document. */
+  captureFromPhotoshop(): Promise<NativeWindowCapture>;
+  /** Run an API graph, or serialize the live ComfyUI canvas when omitted. */
+  submitWorkflow(workflow?: ApiWorkflow, options?: NativeWindowSubmitOptions): Promise<BasicJob>;
+  /** Write a PNG asset from this ComfyUI server's output or temp store. */
+  writeBackImage(asset: NativeWindowImageAsset, options?: { naturalColor?: boolean }): Promise<{ layerId: number }>;
+  getTheme(): NativeWindowTheme;
+  onThemeChange(listener: (theme: NativeWindowTheme) => void): () => void;
+  setStatus(message: string): void;
+  close(): Promise<void>;
 }
 export interface ServerWorkflow {
   path: string;
@@ -241,14 +387,26 @@ export interface ValidationResult {
 export type CliEngineId = "codex" | "agy" | "claude";
 export type CliEffort = "default" | "low" | "medium" | "high" | "xhigh" | "max";
 export interface CliBridgeConfig {
+  nativeOnly?: boolean;
   enabled: boolean;
   engine: CliEngineId;
   model?: string;
   effort?: CliEffort;
   commands?: Partial<Record<CliEngineId, string>>;
+  preferredModels?: Partial<Record<CliEngineId, string>>;
+  savedModels?: Partial<Record<CliEngineId, import("./services/api-center").ApiModel[]>>;
   workingDirectory?: string;
 }
+export interface LocalComfyPackage {
+  root: string;
+  port: number;
+  status: "online" | "starting" | "offline" | "occupied";
+}
+
 export interface AppConfig {
+  comfyPackageRoot?: string;
+  networkProxy?: string;
+  networkProxyLocked?: boolean;
   cliBridge?: CliBridgeConfig;
   updateSource?: "auto" | "mirror" | "github";
   updateMirrorUrl?: string;

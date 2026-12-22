@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   BASIC_TOOL_ICON,
   BASIC_TOOL_NOTE_LIMIT,
@@ -6,6 +6,7 @@ import {
   basicToolIcons,
   validateBasicToolSource,
 } from "../core/basic-tools";
+import { analyzeWorkflowInvocation } from "../core/native-invocation";
 import { AppError, readableError } from "../core/errors";
 import { createUuid } from "../core/id";
 import { MAX_WORKFLOW_BYTES } from "../core/workflows";
@@ -133,6 +134,14 @@ export function BasicToolEditor({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
+  const detectedMatch = useMemo(() => {
+    if (!source?.text) return undefined;
+    try {
+      return analyzeWorkflowInvocation({ rawText: source.text });
+    } catch {
+      return undefined;
+    }
+  }, [source?.text]);
 
   async function perform(action: () => Promise<void>) {
     setBusy(true);
@@ -240,6 +249,25 @@ export function BasicToolEditor({
           {source && (
             <span className="basic-tool-file small-muted">{source.name}</span>
           )}
+        </div>
+        {detectedMatch && (
+          <div style={{ marginTop: 8 }}>
+            <span className="invocation-match-pill">
+              <Icon
+                name={
+                  detectedMatch.mode === "native-window"
+                    ? "window"
+                    : detectedMatch.mode === "studio"
+                      ? "studio"
+                      : "nodes"
+                }
+                size={13}
+              />
+              <span>{detectedMatch.reason}</span>
+            </span>
+          </div>
+        )}
+        <div style={{ display: "none" }}>
           <input
             ref={fileInput}
             className="file-input"

@@ -1,9 +1,11 @@
 import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { createConnection } from "node:net";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { CLI_ENGINES, CLI_LABELS, CLI_POWERSHELL, CLI_TIMEOUT, cliInvocation, cliPng, requireCli } from "../core/cli-config";
+import { AGY_SETTINGS, cliAnswer, CLI_ENGINES, CLI_LABELS, CLI_POWERSHELL, CLI_TIMEOUT, cliInvocation, cliPng, requireCli } from "../core/cli-config";
 import { AppError } from "../core/errors";
+import { cliProxyEnv, requireCliProxy } from "../core/network";
 import type { ChatStopSignal } from "../core/prompt-chat";
 import type { CliBridge } from "../host/platform";
 import type { CliBridgeConfig, CliEngineId } from "../types";
@@ -74,7 +76,37 @@ function stopTree(child: ReturnType<typeof spawn>) {
   });
 }
 
-function execute(file: string, args: string[], cwd: string, prompt: string, timeout: number, signal?: ChatStopSignal) {
+function checkProxyReachable(address: string, signal?: ChatStopSignal, timeoutMs = 2500): Promise<void> {
+  const url = new URL(address);
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(stopped());
+    const socket = createConnection({ host: url.hostname, port: Number(url.port || 80) });
+    let done = false;
+    const finish = (err?: AppError) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      socket.destroy();
+      if (err) reject(err);
+      else resolve();
+    };
+    const onAbort = () => finish(stopped());
+    const fail = () =>
+      finish(
+        new AppError(
+          "PROXY_FAILED",
+          `代理连接失败（${address}），已阻止 CLI 运行。`,
+        ),
+      );
+    const timer = setTimeout(fail, timeoutMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    socket.once("connect", () => finish());
+    socket.once("error", fail);
+  });
+}
+
+function execute(file: string, args: string[], cwd: string, prompt: string, timeout: number, signal?: ChatStopSignal, proxy?: string, profile?: {engine:CliEngineId; dir:string}) {
   return new Promise<string>((resolve, reject) => {
     if (signal?.aborted) return reject(stopped());
     const batch = /\.(cmd|bat)$/i.test(file);
@@ -86,7 +118,7 @@ function execute(file: string, args: string[], cwd: string, prompt: string, time
     }
     const child = spawn(file, args, {
       cwd, windowsHide: true, windowsVerbatimArguments: batch,
-      env: { ...process.env, PYTHONUTF8: "1" },
+      env: cliProxyEnv(process.env, proxy, profile),
     });
     let out = "", err = "", failure: AppError | undefined;
     const kill = (reason: AppError) => {
@@ -94,14 +126,27 @@ function execute(file: string, args: string[], cwd: string, prompt: string, time
       failure = reason;
       stopTree(child);
     };
+    let probeTimer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleProbe = () => {
+      if (!proxy || failure || child.exitCode !== null) return;
+      probeTimer = setTimeout(() => {
+        if (failure || child.exitCode !== null) return;
+        void checkProxyReachable(proxy, signal, 1500).then(scheduleProbe, err =>
+          kill(err instanceof AppError ? err : new AppError("PROXY_FAILED", "代理连接异常，已停止 CLI。")));
+      }, 2000);
+    };
+    scheduleProbe();
     const abort = () => kill(stopped());
     const timer = setTimeout(() => kill(new AppError("CLI_TIMEOUT", "CLI 响应超时。")), timeout);
     signal?.addEventListener("abort", abort);
     child.stdout.setEncoding("utf8").on("data", chunk => { out += chunk; });
-    child.stderr.setEncoding("utf8").on("data", chunk => { err = (err + chunk).slice(-2048); });
+    child.stderr.setEncoding("utf8").on("data", chunk => { err = (err + chunk).slice(-2048);
+      if (profile?.engine === "agy" && /Authentication required|accounts\.google\.com\/o\/oauth/i.test(err))
+        kill(new AppError("PROXY_BROWSER", "AGY 需要重新授权，已停止登录流程。")); });
     child.once("error", () => { failure ??= new AppError("CLI_START", "无法启动 CLI，请检查路径和工作目录。"); });
     child.once("close", code => {
       clearTimeout(timer);
+      if (probeTimer) clearTimeout(probeTimer);
       signal?.removeEventListener("abort", abort);
       if (failure) reject(failure);
       else if (code !== 0) reject(new AppError("CLI_EXIT", err.trim().slice(-240) || "CLI 运行失败。"));
@@ -116,6 +161,15 @@ async function locate(config: CliBridgeConfig, engine: CliEngineId, signal?: Cha
   requireCli(config);
   const custom = config.commands?.[engine];
   if (custom) return await isFile(custom) ? custom : "";
+  if (process.env.LOCALAPPDATA) {
+    const managed = path.join(process.env.LOCALAPPDATA, "Comfdex", "cli", engine, engine === "codex" ? "bin/codex.exe" : engine + ".exe");
+    if (await isFile(managed)) return managed;
+  }
+  const native = engine === "agy" ? path.join(process.env.LOCALAPPDATA || "", "agy", "bin", "agy.exe")
+    : engine === "codex" ? path.join(process.env.APPDATA || "", "npm/node_modules/@openai/codex/node_modules/@openai",
+      "codex-win32-" + process.arch, "vendor", (process.arch === "arm64" ? "aarch64" : "x86_64") + "-pc-windows-msvc/bin/codex.exe")
+      : path.join(process.env.USERPROFILE || "", ".local/bin/claude.exe");
+  if (path.isAbsolute(native) && await isFile(native)) return native;
   const output = await execute(system("where.exe"), ["$PATH:" + engine + ".*"], tmpdir(), "", 8000, signal)
     .catch(error => { if (error.code !== "CLI_EXIT") throw error; return ""; });
   // where.exe uses the Windows code page on some systems. Recover Unicode paths from PATH.
@@ -133,16 +187,35 @@ async function locate(config: CliBridgeConfig, engine: CliEngineId, signal?: Cha
   return "";
 }
 
+async function checkProject(directory:string | undefined,engine:CliEngineId) {
+  if (!directory) return;
+  const names = engine === "codex" ? [".codex"] : engine === "claude" ? [".claude",".mcp.json"]
+    : [".gemini",".agents",".agent",".antigravity",".mcp.json"];
+  for (let dir = path.resolve(directory); ; dir = path.dirname(dir)) {
+    if (dir !== path.resolve(directory) && dir.toLowerCase() === homedir().toLowerCase()) break;
+    for (const name of names) {
+      const present = await stat(path.join(dir,name)).then(() => true, error => error.code !== "ENOENT");
+      if (present) throw new AppError("PROXY_OVERRIDE", "工作目录包含 CLI 项目配置。请清空工作目录设置，使用独立临时目录。");
+    }
+    if (path.dirname(dir) === dir) return;
+  }
+}
+
 export const desktopCliBridge: CliBridge = {
   async detect(config, signal) {
     requireCli(config);
     return Promise.all(CLI_ENGINES.map(async engine => ({ engine, path: await locate(config, engine, signal) })));
   },
   async run(request, signal) {
+    if (request.work) throw new AppError("CLI_MCP","Work 需要本机 MCP 助手。");
     const {config, engine} = request;
     requireCli(config);
+    const proxy = requireCliProxy(request.proxy);
     const file = await locate(config, engine, signal);
     if (!file) throw new AppError("CLI_MISSING", "未找到 " + CLI_LABELS[engine] + "。");
+    if (!/\.exe$/i.test(file) && (config.nativeOnly || /(?:all|https?|grpc|no)_proxy|node_use_env_proxy|openai_base_url|anthropic_base_url|agy_llm_gateway/i.test(await readFile(file, "utf8"))))
+      throw new AppError("PROXY_OVERRIDE", "独立代理已锁定，请选择 CLI 的 exe 文件。");
+    await checkProject(config.workingDirectory,engine);
     const dir = await mkdtemp(path.join(tmpdir(), "comfdex-cli-"));
     try {
       const images: string[] = [];
@@ -161,14 +234,16 @@ export const desktopCliBridge: CliBridge = {
         args.unshift("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", bootstrap, file);
         program = system("WindowsPowerShell\\v1.0\\powershell.exe");
       }
-      const stdout = await execute(program, args, config.workingDirectory || dir, prompt, CLI_TIMEOUT, signal);
+      if (engine === "agy") await writeFile(path.join(dir,"comfdex-settings.json"), AGY_SETTINGS);
+      await checkProxyReachable(proxy, signal);
+      const stdout = await execute(program, args, config.workingDirectory || dir, prompt, CLI_TIMEOUT, signal, proxy, {engine,dir});
       if (engine === "codex") {
         const answer = await readFile(output, "utf8").catch(() => "");
         if (answer.trim()) return answer.trim();
       }
-      return stdout.trim();
+      return cliAnswer(engine, stdout);
     } finally {
-      await rm(dir, {recursive:true, force:true, maxRetries:5});
+      await rm(dir, {recursive:true, force:true, maxRetries:10, retryDelay:150}).catch(() => {});
     }
   },
 };

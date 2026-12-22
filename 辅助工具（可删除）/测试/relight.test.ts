@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   createRelightEngine,
+  directionalAnglesFromPin,
+  directionalPinFromAngles,
   readRelightGraph,
   relightConfig,
 } from "../../src/ui/relight-preview";
@@ -11,6 +13,7 @@ import {
 } from "../../src/core/workflow-output-size";
 import { encodePng16, placePixels16 } from "../../src/core/image-input";
 import { decodePng, prepareResult } from "../../src/core/image-result";
+import { renderRelightLayerPair } from "../../src/core/relight-render";
 import { putDocumentPixels } from "../../src/host/document-pixels";
 import type { RelightLight } from "../../src/ui/relight-preview";
 import type { WorkflowDocument } from "../../src/types";
@@ -434,3 +437,343 @@ test("16-bit PNG encode/decode, prepareResult, putDocumentPixels, and graph upgr
   assert.equal(fallback["1"].class_type, "LoadImage");
   assert.equal(fallback["11"].class_type, "SaveImage");
 });
+
+test("relight supports softbox, directional sun/moon, dark-guarded specular, portrait catchlight, and Multiply+Screen layers", () => {
+  const width = 48;
+  const height = 48;
+  const rgb = makeImageData(width, height, [160, 160, 160, 255]);
+  // Dark left half (RGB=10, e.g. black hair) vs bright right half (RGB=180, e.g. skin)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 4;
+      const v = x < width / 2 ? 10 : 180;
+      rgb.data[i] = rgb.data[i + 1] = rgb.data[i + 2] = v;
+    }
+  }
+  const normals = makeImageData(width, height, encodeNormal(0, 0, 1));
+  const depth = makeImageData(width, height, [128, 128, 128, 255]);
+  const { render, sampleDepth } = createRelightEngine(rgb, normals, depth);
+
+  // 1. Dark-area anti-gray guard suppresses specular lift on dark hair vs bright skin
+  const sun = baseLight({
+    type: "directional",
+    azimuth: 0,
+    elevation: 0,
+    intensity: 1.0,
+    specular: 1.0,
+    roughness: 0.25,
+    color: "#ffffff",
+  });
+  const lightOnly = new Uint8ClampedArray(
+    render([sun], {
+      ambient: 0.4,
+      normalStrength: 1.0,
+      shadowStrength: 0,
+      viewMode: "light",
+    }).data,
+  );
+  const shadowOnly = new Uint8ClampedArray(
+    render([sun], {
+      ambient: 0.4,
+      normalStrength: 1.0,
+      shadowStrength: 0,
+      viewMode: "shadow",
+    }).data,
+  );
+  const comp = new Uint8ClampedArray(
+    render([sun], {
+      ambient: 0.4,
+      normalStrength: 1.0,
+      shadowStrength: 0,
+      viewMode: "final",
+    }).data,
+  );
+  const darkPx = (24 * width + 10) * 4;
+  const brightPx = (24 * width + 36) * 4;
+  assert.ok(
+    lightOnly[darkPx] < lightOnly[brightPx] * 0.5,
+    `dark-area anti-gray guard should limit specular on dark pixels: dark=${lightOnly[darkPx]}, bright=${lightOnly[brightPx]}`,
+  );
+
+  // 2. Exact Multiply + Screen PS layer identity: Screen(base * shadow, light) == composite
+  for (const idx of [darkPx, brightPx]) {
+    const b = rgb.data[idx] / 255;
+    const s = shadowOnly[idx] / 255;
+    const l = lightOnly[idx] / 255;
+    const recomposed = Math.round((b * s + (1 - b * s) * l) * 255);
+    assert.ok(
+      Math.abs(recomposed - comp[idx]) <= 2,
+      `Screen(base*shadow, light) must match composite: got ${recomposed} vs ${comp[idx]}`,
+    );
+  }
+
+  // 3. Softbox (area) widens diffuse wrap smoothly past the point-light terminator
+  const grazingNormals = makeImageData(width, height, encodeNormal(0.28, 0, 0.96));
+  const softEngine = createRelightEngine(
+    makeImageData(width, height, [160, 160, 160, 255]),
+    grazingNormals,
+    depth,
+  );
+  const sidePoint = baseLight({ type: "point", x: 0.0, y: 0.5, z: 0.56, radius: 2.0, intensity: 1.5 });
+  const sideArea = baseLight({
+    type: "area",
+    x: 0.0,
+    y: 0.5,
+    z: 0.56,
+    radius: 2.0,
+    areaSize: 1.4,
+    intensity: 1.5,
+  });
+  const ptVal = softEngine.render([sidePoint], { ambient: 0, normalStrength: 1, shadowStrength: 0 }).data[(24 * width + 24) * 4];
+  const areaVal = softEngine.render([sideArea], { ambient: 0, normalStrength: 1, shadowStrength: 0 }).data[(24 * width + 24) * 4];
+  assert.ok(areaVal > ptVal + 5, `softbox wrap should illuminate grazing angles more smoothly: area=${areaVal}, point=${ptVal}`);
+
+  // 4. Portrait catchlight brightens inside iris and stays clipped above the upper eyelid
+  const darkIris = makeImageData(width, height, [20, 20, 20, 255]);
+  const eyeEngine = createRelightEngine(darkIris, normals, depth);
+  const eyes = [
+    { x: 0.35, y: 0.5, radius: 0.16 },
+    { x: 0.7, y: 0.5, radius: 0.16 },
+  ];
+  const keyLamp = baseLight({ type: "area", x: 0.4, y: 0.35, z: 1.2, intensity: 1.5, areaSize: 0.6 });
+  const withEye = new Uint8ClampedArray(
+    eyeEngine.render([keyLamp], {
+      ambient: 0.5,
+      normalStrength: 1,
+      shadowStrength: 0,
+      eyes,
+      catchlight: { shape: "auto", brightness: 1.4, size: 0.3, softness: 0.1 },
+      viewMode: "light",
+    }).data,
+  );
+  const withoutEye = new Uint8ClampedArray(
+    eyeEngine.render([keyLamp], {
+      ambient: 0.5,
+      normalStrength: 1,
+      shadowStrength: 0,
+      viewMode: "light",
+    }).data,
+  );
+  let maxEyeBoost = 0;
+  for (let y = 18; y <= 30; y++) {
+    for (let x = 11; x <= 23; x++) {
+      const idx = (y * width + x) * 4;
+      maxEyeBoost = Math.max(maxEyeBoost, withEye[idx] - withoutEye[idx]);
+    }
+  }
+  assert.ok(maxEyeBoost > 40, `expected bright catchlight inside iris, got maxEyeBoost=${maxEyeBoost}`);
+  // Outside the iris (far corner) must be untouched by catchlight
+  assert.equal(withEye[0], withoutEye[0]);
+
+  // 5. Directional 2D pin <-> angle round-trip and config serialization
+  const pin = directionalPinFromAngles(35, 40);
+  const back = directionalAnglesFromPin(pin.x, pin.y);
+  assert.ok(Math.abs(back.azimuth - 35) <= 1 && Math.abs(back.elevation - 40) <= 1);
+  const cfg = JSON.parse(
+    relightConfig([sideArea, sun], {
+      ambient: 0.45,
+      normalStrength: 1.1,
+      shadowStrength: 0.3,
+      eyes,
+      catchlight: { shape: "box", brightness: 1.1, size: 0.25, softness: 0.12 },
+      sampleDepth,
+    }),
+  );
+  assert.equal(cfg.lights[0].type, "area");
+  assert.equal(cfg.lights[0].areaSize, 1.4);
+  assert.equal(cfg.lights[1].type, "directional");
+  assert.equal(cfg.lights[1].specular, 1.0);
+  assert.equal(cfg.eyes.length, 2);
+  assert.equal(cfg.catchlight.shape, "box");
+});
+
+test("client-side renderRelightLayerPair produces exact 8-bit and 16-bit Multiply+Screen layers with bokeh protection and catchlights", () => {
+  const w = 32;
+  const h = 32;
+  const px8 = new Uint8Array(w * h * 4);
+  const px16 = new Uint16Array(w * h * 4);
+  const normPx = new Uint8Array(w * h * 4);
+  const depthPx = new Uint8Array(w * h * 4);
+  const confPx = new Uint8Array(w * h * 4);
+  const flatN = encodeNormal(0, 0, 1);
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      // Left half dark (hair), right half mid-bright (skin), with fine 16-bit ramp
+      const v16 = x < w / 2 ? 2570 + x * 7 : 40000 + y * 23;
+      const v8 = Math.round((v16 * 255) / 65535);
+      const a16 = x === 0 && y === 0 ? 32768 : 65535;
+      px16[i] = px16[i + 1] = px16[i + 2] = v16;
+      px16[i + 3] = a16;
+      px8[i] = px8[i + 1] = px8[i + 2] = v8;
+      px8[i + 3] = Math.round((a16 * 255) / 65535);
+
+      // Sharp normal step on top half vs flat bottom half
+      const n = x < w / 2 ? encodeNormal(-0.4, 0, 0.9) : flatN;
+      normPx[i] = n[0];
+      normPx[i + 1] = n[1];
+      normPx[i + 2] = n[2];
+      normPx[i + 3] = 255;
+
+      depthPx[i] = depthPx[i + 1] = depthPx[i + 2] = 128;
+      depthPx[i + 3] = 255;
+
+      // Low confidence (bokeh foreground) on top half, high confidence on bottom half
+      const confVal = y < h / 2 ? 12 : 245;
+      confPx[i] = confPx[i + 1] = confPx[i + 2] = confVal;
+      confPx[i + 3] = 255;
+    }
+  }
+
+  const sun = baseLight({
+    type: "directional",
+    azimuth: 45,
+    elevation: 25,
+    intensity: 1.5,
+    specular: 0.9,
+    roughness: 0.25,
+    color: "#fff4e0",
+  });
+  const eyes = [{ x: 0.72, y: 0.72, radius: 0.14 }];
+  const opts = {
+    ambient: 0.35,
+    normalStrength: 1.2,
+    shadowStrength: 0,
+    eyes,
+    catchlight: { shape: "round" as const, brightness: 1.3, size: 0.3, softness: 0.1 },
+  };
+
+  // 1. 16-bit with confidence bokeh protection
+  const res16 = renderRelightLayerPair(
+    { width: w, height: h, pixels: px8, pixels16: px16 },
+    {
+      normals: { width: w, height: h, pixels: normPx },
+      depth: { width: w, height: h, pixels: depthPx },
+      confidence: { width: w, height: h, pixels: confPx },
+    },
+    [sun],
+    opts,
+  );
+  assert.ok(res16.shadowLayer.pixels16, "shadowLayer must preserve 16-bit buffer");
+  assert.ok(res16.lightLayer.pixels16, "lightLayer must preserve 16-bit buffer");
+  assert.equal(res16.shadowLayer.pixels16[3], 32768, "16-bit alpha must be preserved");
+  assert.equal(res16.lightLayer.pixels16[3], 32768, "16-bit alpha must be preserved");
+
+  // Confidence-weighted bokeh smoothing softens the seam jump on low-confidence rows (y=6) vs high-confidence rows (y=24)
+  const lowConfLeft = res16.lightLayer.pixels16[(6 * w + (w / 2 - 2)) * 4];
+  const lowConfRight = res16.lightLayer.pixels16[(6 * w + (w / 2 + 1)) * 4];
+  const highConfLeft = res16.lightLayer.pixels16[(24 * w + (w / 2 - 2)) * 4];
+  const highConfRight = res16.lightLayer.pixels16[(24 * w + (w / 2 + 1)) * 4];
+  assert.ok(
+    Math.abs(lowConfRight - lowConfLeft) < Math.abs(highConfRight - highConfLeft),
+    `low-confidence bokeh region should have gentler seam transition: low=${Math.abs(lowConfRight - lowConfLeft)}, high=${Math.abs(highConfRight - highConfLeft)}`,
+  );
+
+  // Dark left hair pixel stays protected against specular gray wash compared to bright right skin
+  const darkIdx = (24 * w + 6) * 4;
+  const brightIdx = (24 * w + 26) * 4;
+  assert.ok(res16.lightLayer.pixels16[darkIdx] < res16.lightLayer.pixels16[brightIdx] * 0.5);
+
+  // Portrait catchlight boosts inside the eye marker on full-res light layer
+  const eyeCenter = (Math.round(0.72 * (h - 1)) * w + Math.round(0.72 * (w - 1))) * 4;
+  const noEye16 = renderRelightLayerPair(
+    { width: w, height: h, pixels: px8, pixels16: px16 },
+    {
+      normals: { width: w, height: h, pixels: normPx },
+      depth: { width: w, height: h, pixels: depthPx },
+      confidence: { width: w, height: h, pixels: confPx },
+    },
+    [sun],
+    { ...opts, eyes: [] },
+  );
+  let maxEyeDelta = 0;
+  for (let dy = -3; dy <= 3; dy++) {
+    for (let dx = -3; dx <= 3; dx++) {
+      const idx = eyeCenter + (dy * w + dx) * 4;
+      maxEyeDelta = Math.max(
+        maxEyeDelta,
+        res16.lightLayer.pixels16[idx] - noEye16.lightLayer.pixels16![idx],
+      );
+    }
+  }
+  assert.ok(maxEyeDelta > 5000, `expected strong 16-bit portrait catchlight boost, got ${maxEyeDelta}`);
+
+  // 2. 8-bit without confidence returns 8-bit layers matching Multiply + Screen reconstruction
+  const res8 = renderRelightLayerPair(
+    { width: w, height: h, pixels: px8 },
+    {
+      normals: { width: w, height: h, pixels: normPx },
+      depth: { width: w, height: h, pixels: depthPx },
+    },
+    [sun],
+    { ...opts, eyes: [] },
+  );
+  assert.equal(res8.shadowLayer.pixels16, undefined);
+  assert.equal(res8.lightLayer.pixels16, undefined);
+  assert.equal(res8.shadowLayer.pixels[3], Math.round((32768 * 255) / 65535));
+  assert.ok(res8.lightLayer.pixels[brightIdx] > 0);
+  assert.ok(res8.shadowLayer.pixels[darkIdx] < 255);
+});
+
+test("a strong side light stays on the near surface without a bright background fringe", () => {
+  const width = 96, height = 32;
+  const image = (color: [number, number, number, number]) => ({
+    width, height, pixels: new Uint8Array(makeImageData(width, height, color).data),
+  });
+  const base = image([100, 100, 100, 255]);
+  const normals = image(encodeNormal(0, 0, 1));
+  const depth = image([20, 20, 20, 255]);
+  const confidence = image([255, 255, 255, 255]);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 4;
+      if (x < 48) {
+        normals.pixels.set(encodeNormal(0.93, 0, 0.36), i);
+        depth.pixels.set([185, 185, 185, 255], i);
+        if (x >= 43) base.pixels.set([240, 240, 240, 255], i);
+      }
+      if (x >= 45 && x <= 50) confidence.pixels.set([64, 64, 64, 255], i);
+    }
+  }
+  const lamp = baseLight({type: "directional", azimuth: 90, elevation: 0,
+    intensity: 4, specular: 0.8});
+  const passes = { normals, depth, confidence };
+  const options = { ambient: 0.45, normalStrength: 1, shadowStrength: 0 };
+  const {lightLayer, shadowLayer} = renderRelightLayerPair(base, passes, [lamp], options);
+  const pixel = (x: number) => {
+    const i = (width * 16 + x) * 4;
+    const dark = base.pixels[i] * shadowLayer.pixels[i] / 255;
+    return dark + (255 - dark) * lightLayer.pixels[i] / 255;
+  };
+  assert.ok(Math.abs(pixel(48) - pixel(82)) < 2, "background must not borrow light");
+  assert.ok(pixel(47) < 240 && pixel(47) > 180, "bright rim rolls off gradually");
+  assert.ok(pixel(10) > 150, "interior lighting remains strong");
+  const neutral = renderRelightLayerPair(base, passes, [], {...options, ambient: 1});
+  assert.ok(neutral.lightLayer.pixels.every((v,i) => i%4 === 3 || v === 0));
+  assert.ok(neutral.shadowLayer.pixels.every(v => v === 255));
+  normals.pixels.set(image(encodeNormal(0, 0, 1)).pixels);
+  const front = renderRelightLayerPair(base, passes, [{...lamp, azimuth: 0, specular: 0}], options);
+  assert.equal(front.lightLayer.pixels[48*4], front.lightLayer.pixels[82*4],
+    "no dark outline on a front-facing backdrop");
+});
+
+
+
+test("environment lighting reaches the unlit side and preserves legacy parallel lights", () => {
+  const rgb = makeImageData(4, 2, [130, 130, 130, 255]);
+  const normals = makeImageData(4, 2, encodeNormal(-1, 0, 0));
+  normals.data.set(encodeNormal(1, 0, 0), 4);
+  const depth = makeImageData(4, 2, [100,100,100,255]);
+  const e = createRelightEngine(rgb, normals, depth);
+  const sun = baseLight({ type: "directional", intensity: 1, azimuth: 90, elevation: 0 });
+  const options = { ambient: 0, normalStrength: 1, shadowStrength: 0 };
+  assert.equal(e.render([sun], options).data[0], 0);
+  const sky = { ...sun, skyMix: 0.7 };
+  const frame = e.render([sky], options);
+  assert.ok(frame.data[0] >= 14 && frame.data[0] <= 16);
+  assert.ok(frame.data[4] > frame.data[0]);
+  assert.equal(JSON.parse(relightConfig([sky], options)).lights[0].skyMix, 0.7);
+  assert.equal(JSON.parse(relightConfig([sun], options)).lights[0].skyMix, undefined);
+});
+

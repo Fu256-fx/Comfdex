@@ -3,6 +3,11 @@ import type {
   GeneratedAsset,
   HostInfo,
   ImageInputRef,
+  NativeWindowCapture,
+  NativeWindowOpenRequest,
+  NativeWindowSession,
+  NativeWindowStatusEvent,
+  NativeWindowTheme,
   PhotoshopBridge,
   StoredState,
 } from "../types";
@@ -15,6 +20,7 @@ declare global {
     uxpHost?: { postMessage(message: unknown): void };
     comfdexDesktop?: true;
     comfdexDesktopWindow?: {
+      setFullscreen(enabled:boolean):Promise<void>;
       alwaysOnTop(enabled?: boolean): Promise<boolean>;
       syncTitleBar?(palette: {
         color: string;
@@ -35,6 +41,11 @@ export type HostOperation =
   | "update.status"
   | "comfy.ping"
   | "comfy.nodes"
+  | "nativeWindow.open"
+  | "nativeWindow.status"
+  | "nativeWindow.syncPs"
+  | "nativeWindow.focus"
+  | "nativeWindow.close"
   | "comfy.workflows"
   | "comfy.workflow.read"
   | "comfy.runtime.open"
@@ -42,6 +53,8 @@ export type HostOperation =
   | "comfy.runtime.authorize"
   | "bridge.ping"
   | "comfy.open"
+  | "comfy.scanLocal"
+  | "comfy.startLocal"
   | "ps.inspect"
   | "sdppp.inspect"
   | "sdppp.call"
@@ -49,7 +62,18 @@ export type HostOperation =
   | "reference.capture"
   | "reference.pick"
   | "comfy.image.preview"
+  | "workflow.preview"
+  | "workflow.capture"
+  | "atmosphere.prepare"
+  | "atmosphere.aux"
+  | "studio.fullscreen"
+  | "studio.fullscreen.init"
+  | "studio.fullscreen.sync"
+  | "studio.fullscreen.finish"
+  | "preview.chunk"
+  | "preview.release"
   | "relight.prepare"
+  | "relight.apply"
   | "relight.fullscreen"
   | "relight.fullscreen.init"
   | "relight.fullscreen.sync"
@@ -72,6 +96,10 @@ export type HostOperation =
   | "api.key.remove"
   | "api.models"
   | "api.chat"
+  | "cli.detect"
+  | "cli.install"
+  | "cli.login"
+  | "network.test"
   | "agent.run"
   | "agent.rollback"
   | "workspace.cache.status"
@@ -122,7 +150,10 @@ window.addEventListener("message", (event) => {
   if (!call) return;
   if (data.direction === "progress") {
     const progress = data.progress;
-    if (progress?.phase === "thinking")
+    if (progress?.phase === "reconnect" && Number.isInteger(progress.attempt) &&
+        progress.attempt >= 1 && progress.attempt <= 5 && progress.max === 5)
+      call.onProgress?.({phase:"reconnect", attempt:progress.attempt, max:5});
+    else if (progress?.phase === "thinking")
       call.onProgress?.({ phase: "thinking" });
     else if (
       progress?.phase === "answer" &&
@@ -166,7 +197,7 @@ export function isPhotoshopHost(): boolean {
 export async function requestHost<T>(
   op: HostOperation,
   payload?: unknown,
-  timeoutMs = op === "job.start" ? 120000 : 5000,
+  timeoutMs = ["job.start", "nativeWindow.open", "nativeWindow.syncPs"].includes(op) ? 120000 : 5000,
   onProgress?: (progress: ChatProgress) => void,
   signal?: AbortSignal,
 ): Promise<T> {
@@ -184,7 +215,7 @@ export async function requestHost<T>(
       signal?.removeEventListener("abort", stop);
     };
     const cancelHost = () => {
-      if (op !== "api.chat" && op !== "agent.run") return;
+      if (!["api.chat", "api.models", "agent.run", "cli.install", "cli.detect", "workflow.preview"].includes(op)) return;
       try {
         window.uxpHost?.postMessage({ channel, direction: "cancel", id });
       } catch {
@@ -196,7 +227,7 @@ export async function requestHost<T>(
       cancelHost();
       reject(new AppError("CHAT_STOPPED", "已停止回复。"));
     };
-    const timer = setTimeout(() => {
+    const expire = () => {
       dispose();
       cancelHost();
       reject(
@@ -208,8 +239,15 @@ export async function requestHost<T>(
           true,
         ),
       );
-    }, timeoutMs);
-    pending.set(id, { resolve, reject, dispose, onProgress });
+    };
+    let timer = setTimeout(expire, timeoutMs);
+    pending.set(id, { resolve, reject, dispose, onProgress(event) {
+      if (event.phase === "reconnect" && (op === "api.chat" || op === "agent.run")) {
+        clearTimeout(timer);
+        timer = setTimeout(expire, timeoutMs);
+      }
+      onProgress?.(event);
+    } });
     signal?.addEventListener("abort", stop, { once: true });
     try {
       window.uxpHost!.postMessage({
@@ -231,6 +269,23 @@ export async function requestHost<T>(
     }
   });
 }
+export const nativeWindow = {
+  open: (request: NativeWindowOpenRequest) => requestHost<NativeWindowSession>("nativeWindow.open", request),
+  status: () => requestHost<NativeWindowSession>("nativeWindow.status"),
+  syncPs: () => requestHost<NativeWindowCapture>("nativeWindow.syncPs"),
+  focus: (theme?: NativeWindowTheme) => requestHost<NativeWindowSession>("nativeWindow.focus", { theme }),
+  close: () => requestHost<NativeWindowSession>("nativeWindow.close"),
+  onStatus(listener: (session: NativeWindowSession) => void) {
+    const receive = (event: MessageEvent<NativeWindowStatusEvent>) => {
+      if (window.comfdexDesktop && event.source) return;
+      if (event.data?.channel === "comfdex:native-window:status" && event.data.session)
+        listener(event.data.session);
+    };
+    window.addEventListener("message", receive);
+    return () => window.removeEventListener("message", receive);
+  },
+};
+
 export const stateStore = {
   async load(): Promise<StoredState> {
     if (isPhotoshopHost()) return restoreState(await requestHost("state.load"));

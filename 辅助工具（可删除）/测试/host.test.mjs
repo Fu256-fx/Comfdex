@@ -16,6 +16,7 @@ test("host bridge isolates configuration, keeps credentials out of JSON/response
   let setup,
     networkCalls = 0;
   let notifyStoppingRequestStarted;
+  let reconnectCalls = 0;
   const skillZip = zipSync({
     "custom/SKILL.md": strToU8("---\nname: Custom skill\n---\nPreserve the subject."),
     "custom/notes.txt": strToU8("Ignore this supporting file."),
@@ -159,6 +160,8 @@ test("host bridge isolates configuration, keeps credentials out of JSON/response
         assert.equal(init.headers.Authorization, "Bearer fake-test-credential");
         const body = JSON.parse(init.body);
         assert.equal(body.model, "test-chat");
+        if (body.messages[0].content === "reconnect" && ++reconnectCalls === 1)
+          return new Response("unavailable",{status:503});
         if (body.messages[0].content === "stop-sandbox") {
           notifyStoppingRequestStarted();
           return new Promise(() => {});
@@ -361,6 +364,14 @@ test("host bridge isolates configuration, keeps credentials out of JSON/response
   assert.equal(update.progress.phase, "answer");
   assert.equal(update.progress.delta, "通过");
   assert.ok(responses.indexOf(update) < responses.indexOf(streamed));
+  const recovered = await send("api.chat", {
+    id: mini.id, modelId: "test-chat", stream: true, autoReconnect: true,
+    messages: [{role:"user",text:"reconnect"}],
+  });
+  assert.equal(recovered.result.text,"通过");
+  assert.equal(reconnectCalls,2);
+  const phases = responses.filter(r => r.id === recovered.id && r.direction === "progress").map(r=>r.progress.phase);
+  assert.deepEqual(phases,["reconnect","answer"]);
   const startedStoppingRequest = new Promise((resolve) => { notifyStoppingRequestStarted = resolve; });
   const stoppedReply = send("api.chat", {
     id: mini.id, modelId: "test-chat", stream: true, messages: [{ role: "user", text: "stop-sandbox" }],

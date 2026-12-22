@@ -1,96 +1,50 @@
+import {configureTileFilter,pixelOrigin,uploadPhoto,type PhotoTile} from "./image-tiles";
 import { unzlibSync } from "fflate";
 import { decodeBase64 } from "../core/base64";
-import { AppError } from "../core/errors";
-import {
-  bindCapturedInput,
-  selectWorkflowProfile,
-} from "../core/workflow-document";
-import type { ApiWorkflow, CapturedInput, WorkflowDocument } from "../types";
 import type { GlowPreviewPasses } from "../host/glow-preview";
+import {
+  DEFAULT_GLOW_CONFIG,
+  GLOW_PARAMETERS,
+  GLOW_PRESETS,
+  GLOW_VIEW_LABELS,
+  GLOW_VIEW_MODES,
+  LENS_MODELS,
+  applyGlowConfigToGraph,
+  buildGlowSubmitGraph,
+  clampGlowConfig,
+  glowConfigFromNode,
+  initialGlowState,
+  readGlowGraph,
+  type GlowConfig,
+  type GlowGraphInfo,
+  type GlowNumericKey,
+  type GlowPresetId,
+  type GlowStudioState,
+  type GlowViewMode,
+  type LensModel,
+} from "../core/glow-config";
 
-export type GlowPresetId =
-  | "cinematic"
-  | "subtle_pro_mist"
-  | "optical_bloom"
-  | "film_halation";
-
-export type GlowViewMode =
-  | "final"
-  | "glow_only"
-  | "occlusion"
-  | "normal_response"
-  | "depth"
-  | "matte";
-
-export type GlowNumericKey =
-  | "threshold"
-  | "knee"
-  | "highlight_gain"
-  | "chroma_preserve"
-  | "temperature_shift"
-  | "radius"
-  | "falloff_exponent"
-  | "strength"
-  | "occlusion_strength"
-  | "occlusion_feather"
-  | "depth_focus"
-  | "depth_range"
-  | "halation_strength"
-  | "halation_radius"
-  | "halation_warmth"
-  | "normal_influence"
-  | "micro_normal_strength"
-  | "rim_strength"
-  | "rim_power"
-  | "light_wrap_strength"
-  | "light_wrap_radius"
-  | "pro_mist_strength"
-  | "highlight_rolloff";
-
-export interface GlowConfig {
-  version: 1;
-  threshold: number;
-  knee: number;
-  highlight_gain: number;
-  chroma_preserve: number;
-  temperature_shift: number;
-  radius: number;
-  falloff_exponent: number;
-  strength: number;
-  occlusion_strength: number;
-  occlusion_feather: number;
-  depth_focus: number;
-  depth_range: number;
-  halation_strength: number;
-  halation_radius: number;
-  halation_warmth: number;
-  normal_influence: number;
-  micro_normal_strength: number;
-  rim_strength: number;
-  rim_power: number;
-  light_wrap_strength: number;
-  light_wrap_radius: number;
-  pro_mist_strength: number;
-  highlight_rolloff: number;
-  glow_tint: string;
-}
-
-export interface GlowStudioState {
-  preset: GlowPresetId;
-  config: GlowConfig;
-  sam3Matte: boolean;
-}
-
-export interface GlowGraphInfo {
-  graph: ApiWorkflow;
-  input: string;
-  prepare: string;
-  glow: string;
-  output: string;
-  aiSwitch?: string;
-  panelSwitch?: string;
-  sam3Switch?: string;
-}
+export {
+  DEFAULT_GLOW_CONFIG,
+  GLOW_PARAMETERS,
+  GLOW_PRESETS,
+  GLOW_VIEW_LABELS,
+  GLOW_VIEW_MODES,
+  LENS_MODELS,
+  applyGlowConfigToGraph,
+  buildGlowSubmitGraph,
+  clampGlowConfig,
+  glowConfigFromNode,
+  initialGlowState,
+  readGlowGraph,
+  type GlowConfig,
+  type GlowGraphInfo,
+  type GlowNumericKey,
+  type GlowPresetId,
+  type GlowStudioState,
+  type GlowViewMode,
+  type LensModel,
+};
 
 export interface DecodedPass {
   width: number;
@@ -101,139 +55,15 @@ export interface DecodedPass {
 }
 
 export interface DecodedGlowPasses {
+  original?:HTMLImageElement;
   rgb: DecodedPass;
   depth: DecodedPass;
   normal: DecodedPass;
-  matte: DecodedPass;
-  matteActive: boolean;
   sourceWidth: number;
   sourceHeight: number;
   warnings: string[];
-}
-
-export const GLOW_PARAMETERS: Record<
-  GlowNumericKey,
-  readonly [number, number, number]
-> = {
-  threshold: [0.52, 0.0, 8.0],
-  knee: [0.3, 0.001, 2.0],
-  highlight_gain: [1.35, 0.0, 8.0],
-  chroma_preserve: [0.85, 0.0, 1.0],
-  temperature_shift: [0.12, -1.0, 1.0],
-  radius: [180.0, 1.0, 4096.0],
-  falloff_exponent: [2.0, 1.0, 3.5],
-  strength: [0.85, 0.0, 4.0],
-  occlusion_strength: [1.0, 0.0, 1.0],
-  occlusion_feather: [0.06, 0.001, 0.5],
-  depth_focus: [0.35, 0.0, 1.0],
-  depth_range: [1.0, 0.01, 2.0],
-  halation_strength: [0.12, 0.0, 2.0],
-  halation_radius: [35.0, 1.0, 1024.0],
-  halation_warmth: [0.8, 0.0, 1.0],
-  normal_influence: [0.45, 0.0, 1.0],
-  micro_normal_strength: [0.3, 0.0, 2.0],
-  rim_strength: [0.32, 0.0, 2.0],
-  rim_power: [3.0, 1.0, 12.0],
-  light_wrap_strength: [0.28, 0.0, 2.0],
-  light_wrap_radius: [12.0, 1.0, 128.0],
-  pro_mist_strength: [0.055, 0.0, 0.5],
-  highlight_rolloff: [0.8, 0.0, 1.0],
-};
-
-export const DEFAULT_GLOW_CONFIG: Readonly<GlowConfig> = Object.freeze({
-  version: 1,
-  threshold: 0.52,
-  knee: 0.3,
-  highlight_gain: 1.35,
-  chroma_preserve: 0.85,
-  temperature_shift: 0.12,
-  radius: 180.0,
-  falloff_exponent: 2.0,
-  strength: 0.85,
-  occlusion_strength: 1.0,
-  occlusion_feather: 0.06,
-  depth_focus: 0.35,
-  depth_range: 1.0,
-  halation_strength: 0.12,
-  halation_radius: 35.0,
-  halation_warmth: 0.8,
-  normal_influence: 0.45,
-  micro_normal_strength: 0.3,
-  rim_strength: 0.32,
-  rim_power: 3.0,
-  light_wrap_strength: 0.28,
-  light_wrap_radius: 12.0,
-  pro_mist_strength: 0.055,
-  highlight_rolloff: 0.8,
-  glow_tint: "#fff2de",
-});
-
-export const GLOW_PRESETS: Record<GlowPresetId, Partial<GlowConfig>> = {
-  cinematic: {},
-  subtle_pro_mist: {
-    strength: 0.3,
-    halation_strength: 0.04,
-    pro_mist_strength: 0.025,
-  },
-  optical_bloom: {
-    radius: 260.0,
-    strength: 0.9,
-    halation_strength: 0.0,
-  },
-  film_halation: {
-    strength: 0.3,
-    halation_strength: 0.45,
-    halation_warmth: 1.0,
-  },
-};
-
-export const GLOW_VIEW_MODES: readonly GlowViewMode[] = [
-  "final",
-  "glow_only",
-  "occlusion",
-  "normal_response",
-  "depth",
-  "matte",
-];
-
-export const GLOW_VIEW_LABELS: Record<GlowViewMode, string> = {
-  final: "最终成片",
-  glow_only: "只看光晕层",
-  occlusion: "检查前景遮挡",
-  normal_response: "检查立体受光",
-  depth: "查看景深层次",
-  matte: "查看发丝遮罩",
-};
-
-export function clampGlowConfig(
-  input: Partial<GlowConfig>,
-  preset: GlowPresetId = "cinematic",
-): GlowConfig {
-  const merged: GlowConfig = {
-    ...DEFAULT_GLOW_CONFIG,
-    ...GLOW_PRESETS[preset],
-    ...input,
-    version: 1,
-  };
-  if (!/^#[0-9a-fA-F]{6}$/.test(merged.glow_tint)) {
-    merged.glow_tint = DEFAULT_GLOW_CONFIG.glow_tint;
-  }
-  for (const key of Object.keys(GLOW_PARAMETERS) as GlowNumericKey[]) {
-    const [def, lo, hi] = GLOW_PARAMETERS[key];
-    const value = Number(merged[key]);
-    merged[key] = Number.isFinite(value)
-      ? Math.max(lo, Math.min(hi, value))
-      : def;
-  }
-  return merged;
-}
-
-export function initialGlowState(): GlowStudioState {
-  return {
-    preset: "cinematic",
-    config: { ...DEFAULT_GLOW_CONFIG },
-    sam3Matte: false,
-  };
+  lights?: number[][];
+  focal?: number[];
 }
 
 export function decodePng16Bytes(bytes: Uint8Array): DecodedPass {
@@ -338,185 +168,417 @@ export function decodeGlowPasses(passes: GlowPreviewPasses): DecodedGlowPasses {
     rgb: decodePng16DataUrl(passes.rgb),
     depth: decodePng16DataUrl(passes.depth),
     normal: decodePng16DataUrl(passes.normal),
-    matte: decodePng16DataUrl(passes.matte),
-    matteActive: Boolean(passes.matteActive),
     sourceWidth: passes.width || 0,
     sourceHeight: passes.height || 0,
+    lights: passes.lights,
+    focal: passes.focal,
     warnings: passes.warnings ?? [],
   };
 }
 
-export function readGlowGraph(document: WorkflowDocument): GlowGraphInfo {
-  const profile = document.descriptor.profiles?.[0];
-  const graph = selectWorkflowProfile(document.workflow, profile);
-  const entries = Object.entries(graph);
-  const input = entries.find(([, node]) =>
-    ["ComfdexLoadImage16", "LoadImage"].includes(node.class_type),
-  )?.[0];
-  const prepare = entries.find(
-    ([, node]) => node.class_type === "ComfdexGlowPrepare",
-  )?.[0];
-  const glow = entries.find(
-    ([, node]) => node.class_type === "ComfdexCinematicGlow",
-  )?.[0];
-  const output = entries.find(([, node]) =>
-    ["ComfdexSaveImage16", "SaveImage"].includes(node.class_type),
-  )?.[0];
-  if (!input || !prepare || !glow || !output)
-    throw new AppError(
-      "GLOW_WORKFLOW",
-      "当前工作流缺少影视辉光节点（ComfdexGlowPrepare / ComfdexCinematicGlow），请重新选择 Comfdex_影视辉光。",
-    );
-  const glowInputs = graph[glow].inputs;
-  const prepInputs = graph[prepare].inputs;
-  const panelSwitch = Array.isArray(glowInputs.use_panel_sliders)
-    ? String(glowInputs.use_panel_sliders[0])
-    : undefined;
-  const sam3Switch = Array.isArray(prepInputs.enable_sam3_matte)
-    ? String(prepInputs.enable_sam3_matte[0])
-    : undefined;
-  return {
-    graph,
-    input,
-    prepare,
-    glow,
-    output,
-    panelSwitch,
-    sam3Switch,
-  };
+export function thresholdPosition(v: number) {
+  return v <= 0.05
+    ? Math.sqrt(v / 0.05) * 500
+    : 500 + (500 * (v - 0.05)) / 1.95;
+}
+export function thresholdAt(t: number) {
+  const v = t <= 500 ? 0.05 * (t / 500) ** 2 : 0.05 + (1.95 * (t - 500)) / 500;
+  return Math.round(v * 1e6) / 1e6;
 }
 
-export function buildGlowSubmitGraph(
-  info: GlowGraphInfo,
-  capture: CapturedInput,
-  state: GlowStudioState,
-): ApiWorkflow {
-  const bound = bindCapturedInput(info.graph, info.input, "image", capture);
-  if (info.panelSwitch && bound[info.panelSwitch]?.class_type === "PrimitiveBoolean") {
-    bound[info.panelSwitch] = {
-      ...bound[info.panelSwitch],
-      inputs: { ...bound[info.panelSwitch].inputs, value: false },
-    };
-  }
-  if (info.sam3Switch && bound[info.sam3Switch]?.class_type === "PrimitiveBoolean") {
-    bound[info.sam3Switch] = {
-      ...bound[info.sam3Switch],
-      inputs: { ...bound[info.sam3Switch].inputs, value: state.sam3Matte },
-    };
-  }
-  const prep = bound[info.prepare];
-  bound[info.prepare] = {
-    ...prep,
-    inputs: {
-      ...prep.inputs,
-      matte_mode: state.sam3Matte ? "sam3_foreground" : "auto_none",
-      pymatting_refine: true,
-    },
-  };
-  const cfg = clampGlowConfig(state.config, state.preset);
-  const glowNode = bound[info.glow];
-  bound[info.glow] = {
-    ...glowNode,
-    inputs: {
-      ...glowNode.inputs,
-      config_source: "interactive_json",
-      preset: state.preset,
-      glow_config: JSON.stringify(cfg),
-      threshold: cfg.threshold,
-      radius: cfg.radius,
-      strength: cfg.strength,
-      occlusion_strength: cfg.occlusion_strength,
-      normal_influence: cfg.normal_influence,
-      rim_strength: cfg.rim_strength,
-      light_wrap_strength: cfg.light_wrap_strength,
-      pro_mist_strength: cfg.pro_mist_strength,
-      highlight_rolloff: cfg.highlight_rolloff,
-      glow_tint: cfg.glow_tint,
-    },
-  };
-  const outNode = bound[info.output];
-  if (outNode.class_type === "ComfdexSaveImage16") {
-    bound[info.output] = {
-      ...outNode,
-      inputs: {
-        ...outNode.inputs,
-        output_format: "png16",
-        direct_output_path: "",
-      },
-    };
-  }
-  return bound;
+export function resolveGlowLights(
+  d: DecodedGlowPasses,
+  c: GlowConfig,
+): number[][] {
+  const { width: w, height: h } = d.depth;
+  if (c.source_mode === "highlights") return [];
+  const manual = c.pins
+    .filter((p) => p[2] > 0)
+    .map(([u, v]) => {
+      const i =
+        Math.min(h - 1, Math.floor(v * h)) * w +
+        Math.min(w - 1, Math.floor(u * w));
+      const l = [0, 1, 2]
+        .map((k) => d.rgb.data[i * d.rgb.channels + k])
+        .map((x) => (x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4));
+      const peak = Math.max(...l);
+      return [
+        u,
+        v,
+        d.depth.data[i * d.depth.channels],
+        1,
+        ...l.map((x) => (peak > 0.01 ? 0.12 + (0.88 * x) / peak : 1)),
+        3,
+      ];
+    });
+  return (manual.length ? manual : (d.lights ?? []))
+    .filter(
+      ([u, v]) =>
+        !c.pins.some(
+          ([x, y, s]) =>
+            s < 0 &&
+            Math.hypot((x - u) * w, (y - v) * h) < 0.05 * Math.max(w, h),
+        ),
+    )
+    .map(([u, v, z, p, r, g, b, y]) => {
+      const t = Math.min(1, Math.max(0, (y - c.threshold + 0.17) / 0.21));
+      return [u, v, z, p * t * t * (3 - 2 * t), r, g, b];
+    })
+    .filter((row) => row[3] > 0)
+    .slice(0, 8);
 }
 
 const VERT = `#version 300 es
 out vec2 uv;
 void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);uv=p;gl_Position=vec4(p*2.-1.,0,1);}`;
-
 const COMMON = `precision highp float;
+precision highp sampler2D;
 precision highp sampler2DArray;
 in vec2 uv;out vec4 outColor;
-uniform sampler2D rgb,depth,normal,matte;
-${Object.keys(GLOW_PARAMETERS)
-  .map((k) => `uniform float ${k};`)
-  .join("\n")}
-uniform vec3 tint;uniform vec2 size;uniform float matteActive;
+uniform sampler2D rgb,depth,normal;
+uniform float exposure,threshold,radius,falloff,spatial_depth,halation;
+uniform vec3 tint;uniform vec2 size;
 const vec3 LUMA=vec3(.2126,.7152,.0722);
-float ss(float x){x=clamp(x,0.,1.);return x*x*(3.-2.*x);}
-vec3 linearize(vec3 x){return mix(pow(max((x+.055)/1.055,vec3(0)),vec3(2.4)),x/12.92,lessThanEqual(x,vec3(.04045)));}
+vec3 linearize(vec3 x){return mix(pow((x+.055)/1.055,vec3(2.4)),x/12.92,lessThanEqual(x,vec3(.04045)));}
 vec3 encode(vec3 x){return mix(1.055*pow(max(x,vec3(0)),vec3(1./2.4))-.055,x*12.92,lessThanEqual(x,vec3(.0031308)));}
-vec3 emission(vec2 p){vec3 c=linearize(texture(rgb,p).rgb);float l=dot(c,LUMA),e=l-threshold;float s=pow(clamp(e+knee,0.,2.*knee),2.)/(4.*knee);return max(max(e,s),0.)*highlight_gain*mix(vec3(1),c/max(l,1e-6),chroma_preserve)*linearize(tint);}
-float basis(float d,float center){float sum=0.;for(int i=0;i<5;i++)sum+=.5+.5*cos(3.141592653589793*min(1.,abs(d-float(i)*.25)*4.));return (.5+.5*cos(3.141592653589793*min(1.,abs(d-center)*4.)))/max(sum,1e-8);}
-vec2 scharr(sampler2D t,vec2 p,int kind){vec2 g=vec2(0);for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){vec4 v=texture(t,p+vec2(x,y)/size);float a=kind==1?dot(v.rgb,LUMA):v.r;g.x+=a*float(x)*(y==0?10.:3.);g.y+=a*float(y)*(x==0?10.:3.);}return g/32.;}
+float basis(float u,float k){return .5+.5*cos(3.14159265*clamp(5.*u-k,-1.,1.));}
+vec4 emitLight(vec3 c){
+ float y=dot(c,LUMA), e=y-threshold, knee=clamp(e+.08,0.,.16);
+ float power=max(e,knee*knee/.32), start=max(.65,threshold);
+ return vec4(c*power/max(y,1.e-6),power*smoothstep(start,start+.3,y));
+}
+float blockerLoss(float gap){
+ float start=.045-.035*spatial_depth;
+ return spatial_depth*(2.-spatial_depth)*smoothstep(start,start+.21-.155*spatial_depth,gap);
+}
+vec2 gradient(sampler2D field,vec2 p){
+ vec2 d=1./size;
+ return .5*vec2(dot(texture(field,p+vec2(d.x,0)).rgb-texture(field,p-vec2(d.x,0)).rgb,LUMA),
+                 dot(texture(field,p-vec2(0,d.y)).rgb-texture(field,p+vec2(0,d.y)).rgb,LUMA));
+}
 `;
-
 const SHADERS: Record<string, string> = {
-  extract: `uniform float center,hot;
-void main(){float d=texture(depth,uv).r,w=basis(d,center),support=1.-ss((d-center-occlusion_feather)/occlusion_feather);vec3 e=emission(uv)*w;if(hot>.5)e*=ss((dot(linearize(texture(rgb,uv).rgb),LUMA)-threshold*1.15)/max(.1,knee));else e*=support;outColor=vec4(e,hot>.5?1.:support);}`,
-  copy: `uniform sampler2D source;void main(){outColor=texture(source,uv);}`,
-  downsample: `uniform sampler2D source;uniform vec2 targetSize;
-void main(){vec2 d=.25/targetSize;outColor=(texture(source,uv+vec2(-d.x,-d.y))+texture(source,uv+vec2(d.x,-d.y))+texture(source,uv+vec2(-d.x,d.y))+texture(source,uv+d))*.25;}`,
+  v2Extract: `uniform float highOnly;uniform vec3 pins[8]; uniform vec4 lamps[8];
+void main(){
+ vec3 base=linearize(texture(rgb,uv).rgb);
+ float y=dot(base,LUMA),k=max(.00001,min(.08,.32*threshold)),x=y-threshold;
+ float v=clamp(x+k,0.,2.*k),power=max(x,v*v/(4.*k));
+ vec4 e=vec4(base*(min(power,y)/max(y,1.e-8)),0.);
+ if(highOnly>.5){outColor=e;return;}
+ float boost=0.;
+ for(int i=0;i<8;i++){
+   vec2 d=(uv-lamps[i].xy)*size/max(size.x,size.y);
+   boost=max(boost,lamps[i].w*exp(-dot(d,d)/.0008));
+ }
+ e*=.68+3.6*boost;
+ for(int i=0;i<8;i++)if(pins[i].z<0.)
+   e*=smoothstep(.024,.05,length((uv-pins[i].xy)*size)/max(size.x,size.y));
+ outColor=e;
+}`,
+  v2Moment: `uniform sampler2D source;uniform float layer,dispersion;uniform vec3 axialOffsets;
+void main(){
+ vec3 e=texture(source,uv).rgb;
+ float z=texture(depth,uv).r;
+ float defocus=clamp(exp2((z-.5)*3.)-1.,-.68,.68);
+ vec3 d=vec3(defocus)+axialOffsets;
+ vec3 soft=e*clamp(d*d,0.,1.)*dispersion;
+ e=layer<.5?e:(layer<1.5?soft:e-soft);
+ outColor=vec4(e,dot(e,LUMA)*z);
+}`,
+  v2AxialBlur: `uniform sampler2D source;uniform vec2 axis;uniform float sigma;
+void main(){
+ vec4 sum=vec4(0);float norm=0.;
+ for(int i=-10;i<=10;i++){float w=exp(-.5*float(i*i)/(sigma*sigma));sum+=texture(source,uv+axis*float(i))*w;norm+=w;}
+ outColor=sum/norm;
+}`,
+  v2Add: `uniform sampler2D sharp,soft;
+void main(){outColor=texture(sharp,uv)+texture(soft,uv);}`,
+  v2Highlights: `uniform sampler2D broad;uniform vec2 sceneSize;uniform float volumePass;
+void main(){
+ vec4 e=texture(broad,uv);
+ float y=dot(e.rgb,LUMA),z=texture(depth,uv).r;
+ vec3 n=texture(normal,uv).rgb*2.-1.;n/=max(length(n),1.e-6);
+ float dz=(e.a-y*z)/(y+1.e-7),sigma=max(sceneSize.x,sceneSize.y)*96./2048.;
+ vec2 dp=1./sceneSize;
+ vec2 g=.5*vec2(dot(texture(broad,uv+vec2(dp.x,0)).rgb-texture(broad,uv-vec2(dp.x,0)).rgb,LUMA),
+   dot(texture(broad,uv-vec2(0,dp.y)).rgb-texture(broad,uv+vec2(0,dp.y)).rgb,LUMA));
+ vec2 xy=g*sigma/(y+1.e-6);
+ vec3 d=vec3(xy,dz+.08);
+ float incidence=clamp(dot(n,d)/max(length(d),1.e-5)+.18,0.,1.);
+ vec2 travel=xy/max(1.,length(xy)/2.5)*vec2(1.,-1.)*sigma/sceneSize;
+ // Nine radiance-weighted paths over the emitter's apparent extent.
+ vec2 center=uv+travel;
+ float iz=exp2(3.*z),tau=1.45*(1.45-1.1*z);
+ float total=0.,lost=0.,air=0.;
+ for(int i=0;i<9;i++){
+   vec2 off=vec2(i%3-1,i/3-1);
+   vec2 pos=clamp(center+.72*sigma*off/sceneSize,0.,1.);
+   vec4 emitter=textureLod(broad,pos,0.);
+   float energy=dot(emitter.rgb,LUMA);
+   float weight=energy*(2.-abs(off.x))*(2.-abs(off.y));
+   float li=exp2(3.*clamp(emitter.a/(energy+1.e-7),0.,1.)),horizon=0.;
+   if(spatial_depth>0.){
+     for(int k=1;k<=10;k++){
+       float t=float(k)/11.;
+       float sampleZ=exp2(3.*textureLod(depth,mix(uv,pos,t),0.).r);
+       horizon=max(horizon,(.93*sampleZ-li*t)/(1.-t));
+     }
+   }
+   float visible=min(1.,iz/max(horizon,1.e-6));
+   total+=weight;
+   lost+=weight*blockerLoss((horizon/iz-1.)*.65);
+   air+=weight*(1.-exp(-tau*mix(1.,visible,spatial_depth)));
+ }
+ float occ=lost/max(total,1.e-8);
+ float fog=air/max(total,1.e-8)*4.15;
+ outColor=vec4(e.rgb*(volumePass<.5?(1.-occ)*incidence*4.:fog),volumePass<.5?occ:z);
+}`,
+  v2Scene: `uniform vec4 lamps[8];uniform vec3 colors[8];uniform vec2 focal;
+uniform float volumePass;
+vec3 ray(vec2 p){return vec3((p-.5)/vec2(focal.x,-focal.y),-1.);}
+float visibility(float horizons[5],float iz){
+ float loss=0.;
+ for(int j=0;j<5;j++)loss+=blockerLoss((horizons[j]/iz-1.)*.65);
+ return 1.-.2*loss;
+}
+void main(){
+ vec3 view=ray(uv),n=texture(normal,uv).rgb*2.-1.;
+ n/=max(length(n),1.e-6);
+ float iz=exp2(3.*texture(depth,uv).r);
+ vec3 sum=vec3(0);float blocked=0.,mass=0.;
+ for(int i=0;i<8;i++){
+  vec4 l=lamps[i];if(l.w<=0.)continue;
+  float li=exp2(3.*l.z),horizon[5];
+  vec3 src=ray(l.xy),color=colors[i]*l.w;
+  for(int m=0;m<5;m++){
+   vec2 off=m==0?vec2(0):m==1?vec2(1,0):m==2?vec2(-1,0):m==3?vec2(0,1):vec2(0,-1);
+   vec2 target=l.xy+off*.014*max(size.x,size.y)/size;
+   horizon[m]=0.;
+   for(int k=1;k<=16;k++){
+    float t=float(k)/17.;
+    float z=exp2(3.*textureLod(depth,mix(uv,target,t),0.).r);
+    horizon[m]=max(horizon[m],(z*.93-li*t)/(1.-t));
+   }
+  }
+  vec3 d=src-view*(li/iz);
+  float vis=visibility(horizon,iz),d2=dot(d,d),weight=l.w/(1.+d2*12.);
+  mass+=weight;blocked+=weight*(1.-vis);
+  if(volumePass<.5){
+   float incidence=clamp((dot(n,d)/max(1.e-8,length(d))+.22)/1.22,0.,1.);
+   sum+=color*vis*incidence/pow(1.+d2*16.,1.4);
+  }else{
+   float reach=min(li/iz,1.75),stepSize=(atan((reach-1.)/.16)+atan(6.25))/8.;
+   for(int j=0;j<8;j++){
+    float q=tan(stepSize*(float(j)+.5)-atan(6.25));
+    float s=1.+.16*q,ds=.16*(1.+q*q)*stepSize;
+    d=src-view*s;d2=dot(d,d);
+    float mu=clamp(dot(d,normalize(view))/max(length(d),1.e-8),-1.,1.);
+    float phase=.84/pow(1.16-.8*mu,1.5);
+    sum+=color*visibility(horizon,li/max(s,1.e-6))*ds*exp(-.48*(s+sqrt(d2)))*phase/pow(1.+d2*72.,1.65);
+   }
+  }
+ }
+ outColor=vec4(sum,volumePass<.5?blocked/max(mass,1.e-6):texture(depth,uv).r);
+}`,
+  v2Final: `uniform sampler2D lens,fringe,surfaceMap,fogMap;
+uniform vec2 tileOrigin,tileExtent;
+uniform vec3 magnification;uniform float cubic,horizontal;
+uniform int mode;uniform float original,wipe,split,surface,volume,dispersion;
+uniform vec2 viewport,pan;uniform float zoom;
+void main(){
+ vec2 screen=vec2(uv.x,1.-uv.y),p=(screen*viewport-viewport*.5-pan)/(size*zoom)+.5;
+ if(any(lessThan(p,vec2(0)))||any(greaterThan(p,vec2(1)))){outColor=vec4(vec3(.045),1);return;}
+ vec3 base=texture(rgb,(p-tileOrigin)/tileExtent).rgb,light=linearize(base),t=linearize(tint);
+ vec2 xy=p-.5;
+ float r2=4.*dot(xy*size,xy*size)/dot(size,size);
+ xy=horizontal>.5?vec2(.39+.17*xy.x,.065*xy.y):xy+vec2(.135,.055);
+ vec2 shift=xy*(1.+cubic*r2)*dispersion;
+ vec4 lit=texture(surfaceMap,p),air=texture(fogMap,p),moment=texture(lens,p);
+ // Use the local light depth, never the projected surface shadow, for
+ // the broad veil. Retain a small independent in-camera scatter term.
+ float power=dot(moment.rgb,LUMA);
+ float gap=(power*air.a-moment.a)/(power+1.e-6);
+ float separation=1.-exp(-5.*max(0.,gap));
+ float dark=.14/(.14+dot(light,LUMA));
+ float transmission=exp(-spatial_depth*(2.-spatial_depth)*dark*dark*(2.1+2.3*separation));
+ float veil=.035+.965*transmission;
+ vec3 optics=moment.rgb;
+ if(dispersion>0.){
+   vec2 red=shift*magnification.x,blue=shift*magnification.z;
+   vec3 bands=vec3(texture(lens,p+red).r,moment.g,texture(lens,p+blue).b);
+   vec3 core=texture(fringe,p).rgb;
+   float amber=texture(fringe,p+.26*red).g,cyan=texture(fringe,p+.26*blue).g;
+   float green=magnification.x>0.?.19*amber+.10*cyan:.26*amber+.34*cyan;
+   vec3 spectrum=vec3(texture(fringe,p+.52*red).r,green,texture(fringe,p+.52*blue).b);
+   optics=mix(optics,bands,.88*sqrt(dispersion))+.74*sqrt(dispersion)*max(spectrum-core,vec3(0));
+ }
+ optics*=t;
+ vec3 bounce=lit.rgb*(light+.035)*(.85*surface),mist=air.rgb*(.105*volume*transmission);
+ optics*=veil;
+ vec3 delta=(optics+(bounce+mist)*t)*exposure,room=max(vec3(1.e-6),1.-light);
+ vec3 col=encode(light+room*(1.-exp(-delta/room)));
+ if(mode==1){
+  vec3 baseRoom=max(vec3(1.e-4),1.-base);
+  vec3 exact=clamp((col-base)/baseRoom,0.,1.);
+  vec3 asym=encode(clamp(1.-exp(-max(delta,vec3(0.))),0.,1.));
+  vec3 sBlend=smoothstep(vec3(0.),vec3(.004),1.-base);
+  col=mix(asym,exact,sBlend)*step(vec3(1.e-7),delta);
+ }
+ if(mode==2)col=vec3((1.-lit.a)*veil);
+ if(mode==3)col=encode(bounce*t*exposure);
+ if(mode==4)col=encode(mist*t*exposure);
+ if(original>.5||(split>.5&&uv.x<wipe))col=base;
+ if(split>.5&&abs(uv.x-wipe)<1.2/viewport.x)col=vec3(.95,.72,.35);
+ outColor=vec4(col,1);
+}`,
+  linear: `void main(){outColor=vec4(linearize(texture(rgb,uv).rgb),texture(depth,uv).r);}`,
+  moments: `uniform sampler2D source;
+void main(){vec4 v=texture(source,uv);outColor=vec4(v.rgb*v.a,dot(v.rgb,v.rgb));}`,
+  box: `uniform sampler2D source;uniform vec2 axis;uniform float reach;
+void main(){vec4 sum=vec4(0);for(int i=-12;i<=12;i++){if(abs(float(i))<=reach)sum+=texture(source,uv+axis*float(i));}outColor=sum/(2.*reach+1.);}`,
+  fit: `uniform sampler2D meanField,crossField;
+void main(){
+ vec4 m=texture(meanField,uv), v=texture(crossField,uv);
+ vec3 a=(v.rgb-m.rgb*m.a)/(max(0.,v.a-dot(m.rgb,m.rgb))+.0005);
+ outColor=vec4(a,m.a-dot(a,m.rgb));
+}`,
+  extrema: `uniform sampler2D source;uniform vec2 axis;
+void main(){
+ vec2 b=vec2(0,1);
+ for(int i=-12;i<=12;i++){
+   vec4 s=texture(source,uv+axis*float(i));
+   vec2 t=axis.x>0.?s.aa:s.rg;
+   b=vec2(max(b.x,t.x),min(b.y,t.y));
+ }
+ outColor=vec4(b,0,1);
+}`,
+  stable: `uniform sampler2D source,limits;uniform float side;
+void main(){
+ vec4 v=texture(source,uv);vec2 z=texture(limits,uv).rg;
+ float d=side>0.?z.x-v.a:v.a-z.y;
+ float w=1.-smoothstep(0.,.012+.15*(z.x-z.y),d);
+ outColor=vec4(v.rgb,1.)*w*w;
+}`,
+  unmix: `uniform sampler2D source,coeff,limits,nearAvg,farAvg;
+void main(){
+ vec3 c=texture(source,uv).rgb;
+ vec4 a=texture(coeff,uv), n=texture(nearAvg,uv), f=texture(farAvg,uv);
+ float guided=clamp(dot(a,vec4(c,1)),0.,1.);
+ vec2 z=texture(limits,uv).rg;
+ float spread=z.x-z.y;
+ float band=smoothstep(.035,.11,spread)*smoothstep(0.,.055,min(n.a,f.a));
+ vec3 ln=n.rgb/max(n.a,1.e-7), diff=f.rgb/max(f.a,1.e-7)-ln;
+ float energy=dot(diff,diff);
+ float rad=clamp(dot(c-ln,diff)/(energy+1.e-8),0.,1.);
+ float t=clamp((z.x-guided)/max(spread,1.e-5),0.,1.);
+ outColor=vec4(mix(vec2(guided),z,band),mix(t,rad,energy/(energy+.0004)),band);
+}`,
+  endpoint: `uniform sampler2D source,avgField,geometry;
+void main(){
+ vec4 v=texture(avgField,uv);
+ outColor=vec4(mix(texture(source,uv).rgb,v.rgb/max(v.a,1.e-7),texture(geometry,uv).a),1.);
+}`,
+  extract: `uniform sampler2D source,nearLight,farLight,geometry;uniform float layer,film;
+void main(){
+ vec4 g=texture(geometry,uv);
+ vec4 obs=emitLight(texture(source,uv).rgb);
+ vec4 front=mix(obs,emitLight(texture(nearLight,uv).rgb),spatial_depth);
+ vec4 back=mix(obs,emitLight(texture(farLight,uv).rgb),spatial_depth);
+ if(film<.5){front.a=dot(front.rgb,LUMA)*g.r;back.a=dot(back.rgb,LUMA)*g.g;}
+ outColor=(1.-g.b)*basis(g.r,layer)*front+g.b*basis(g.g,layer)*back;
+}`,
+  ahead: `uniform sampler2D geometry,field;uniform float layer;
+vec2 blocker(float u){
+ vec4 v=texture(field,uv);
+ float center=(v.a+1.e-6*layer*.2)/(dot(v.rgb,LUMA)+1.e-6);
+ float j=1.-exp2(-3.*max(0.,u-center));
+ return smoothstep(.075,.225,j)*vec2(1.-j*j,j*j);
+}
+void main(){vec3 v=texture(geometry,uv).rgb;outColor=vec4(mix(blocker(v.r),blocker(v.g),v.b),0,1);}`,
+  aperture: `uniform sampler2D source;uniform vec2 axis;uniform float sigma;
+void main(){
+ vec2 sum=vec2(0),norm=vec2(0);
+ for(int i=-10;i<=10;i++){
+   if(abs(float(i))>ceil(3.*sigma))continue;
+   vec2 w=exp(-.5*float(i*i)/vec2(.3025,sigma*sigma));
+   if(abs(i)>2)w.x=0.;
+   sum+=texture(source,uv+axis*float(i)).rg*w;norm+=w;
+ }
+ vec2 v=sum/norm;
+ outColor=vec4(v,0,1);
+}`,
+  down: `uniform sampler2D source;
+void main(){
+ ivec2 p=2*ivec2(gl_FragCoord.xy),dims=textureSize(source,0);
+ vec4 sum=vec4(0);float count=0.;
+ for(int j=0;j<2;j++)for(int i=0;i<2;i++){
+   ivec2 q=p+ivec2(i,j);
+   if(all(lessThan(q,dims))){sum+=texelFetch(source,q,0);count++;}
+ }
+ outColor=sum/count;
+}`,
   blur: `uniform sampler2D source;uniform vec2 axis;uniform float sigma;
-void main(){vec4 s=vec4(0);float w=0.;for(int i=-10;i<=10;i++){float k=exp(-float(i*i)/(2.*sigma*sigma));s+=texture(source,uv+axis*float(i))*k;w+=k;}outColor=s/w;}`,
-  accumulate: `uniform sampler2D source,previous;uniform float weight,focus,hot;
-void main(){vec4 b=texture(source,uv);vec3 v=hot>.5?b.rgb*vec3(1,1.-.65*halation_warmth,1.-.9*halation_warmth):b.rgb/max(b.a,.08)*ss(b.a/.08)*focus;outColor=vec4(texture(previous,uv).rgb+v*weight,1);}`,
-  sum: `uniform sampler2DArray layers;void main(){vec3 s=vec3(0);for(int i=0;i<5;i++)s+=texture(layers,vec3(uv,i)).rgb;outColor=vec4(s,1);}`,
-  direction: `uniform sampler2D source;void main(){vec2 g=scharr(source,uv,1),d=scharr(depth,uv,0);outColor=vec4(normalize(vec3(g.x+.05*d.x,-g.y-.05*d.y,max(length(g)*.35,.001)))*.5+.5,1);}`,
-  edge: `void main(){float d=texture(depth,uv).r,a=texture(matte,uv).r;vec2 g=matteActive>.5?scharr(matte,uv,0):scharr(depth,uv,0);outColor=vec4(min(1.,length(g)*4.),d,a,1);}`,
-  final: `uniform sampler2DArray layers,halos;uniform sampler2D direction,edges,wrapped,veil,micro;
+void main(){
+ vec4 sum=vec4(0);float norm=0.;
+ for(int i=-6;i<=6;i++){float w=exp(-.5*float(i*i)/(sigma*sigma));sum+=texture(source,uv+axis*float(i))*w;norm+=w;}
+ outColor=sum/norm;
+}`,
+  combine: `uniform sampler2D b0,b1,b2,b3,b4,b5,b6;uniform vec4 w0;uniform vec3 w1;
+void main(){
+ vec4 core=texture(b3,uv);
+ vec4 sum=texture(b0,uv)*w0.x+texture(b1,uv)*w0.y+texture(b2,uv)*w0.z+
+ core*w0.w+texture(b4,uv)*w1.x+texture(b5,uv)*w1.y+texture(b6,uv)*w1.z;
+ outColor=sum;
+}`,
+  visibility: `uniform sampler2D field,geometry,coc; uniform float layer;
+void main(){
+ vec4 v=texture(field,uv);vec3 surface=texture(geometry,uv).rgb;
+ float power=dot(v.rgb,LUMA);
+ float dz=(v.a+1.e-6*layer*.2)/(power+1.e-6)-mix(surface.r,surface.g,surface.b);
+ outColor=vec4(texture(coc,uv).rg,power*sign(dz)*(1.-exp2(-3.*abs(dz))),1.);
+}`,
+  spectral: `uniform sampler2D field,peak;
+void main(){outColor=vec4(texture(field,uv).rgb,texture(peak,uv).a);}`,
+  integrate: `uniform sampler2DArray layers,blockers;uniform float blocked;
+void main(){
+ vec4 sum=vec4(0);
+ for(int i=5;i>=0;i--){
+   vec3 q=vec3(uv,i);vec3 b=texture(blockers,q).rgb;
+   if(blocked>1.5){sum.r+=b.b;continue;}
+   sum+=texture(layers,q)*mix(1.,min(1.,b.x+b.y),blocked);
+ }
+ outColor=sum;
+}`,
+  final: `uniform sampler2D source,meanField,total,hidden,axial;uniform vec2 tileOrigin,tileExtent;
 uniform int mode;uniform float original,wipe,split;uniform vec2 viewport,pan;uniform float zoom;
-void main(){vec2 screen=vec2(uv.x,1.-uv.y);vec2 p=(screen*viewport-viewport*.5-pan)/(size*zoom)+.5;
-if(any(lessThan(p,vec2(0)))||any(greaterThan(p,vec2(1)))){outColor=vec4(vec3(.045),1);return;}
-vec3 base=texture(rgb,p).rgb;float d=texture(depth,p).r,a=texture(matte,p).r;
-vec3 n=normalize(texture(normal,p).rgb*2.-1.);vec2 g=scharr(rgb,p,1)-scharr(micro,p,1);
-vec3 detail=normalize(vec3(-tanh(g.x*micro_normal_strength),tanh(g.y*micro_normal_strength),1));
-vec3 t=n+vec3(0,0,1),u=detail*vec3(-1,-1,1);n=normalize(t*dot(t,u)/max(t.z,1e-5)-u);
-vec3 glow=vec3(0),blocked=vec3(0);float total=0.,hidden=0.;
-for(int i=0;i<5;i++){vec3 l=texture(layers,vec3(p,i)).rgb*strength+texture(halos,vec3(p,i)).rgb*halation_strength;float near=ss((d-float(i)*.25-occlusion_feather*.5)/occlusion_feather),tr=1.-occlusion_strength*near;glow+=l*tr;blocked+=l*(1.-tr);float e=dot(l,LUMA);total+=e;hidden+=e*(1.-tr);}
-glow*=vec3(1.+.25*temperature_shift,1,1.-.35*temperature_shift);
-float edge=texture(edges,p).r,fresnel=pow(1.-clamp(n.z,0.,1.),rim_power);
-float rim=edge*(.25+.75*fresnel)*rim_strength;
-float wrapField=texture(wrapped,p).r;
-float wrap=wrapField*ss((wrapField-.001)/.009)*(matteActive>.5?a:d)*light_wrap_strength;
-vec3 light=normalize(texture(direction,p).rgb*2.-1.);float response=(1.-normal_influence)+normal_influence*(.2+.8*max(dot(n,light),0.));glow*=response;
-glow+=blocked*(rim+wrap)+texture(veil,vec2(.5)).rgb*pro_mist_strength;
-vec3 result=linearize(base)+glow;
-if(highlight_rolloff>0.){float k=1.-.65*highlight_rolloff,s=1.-k;result=mix(k+s*(1.-exp(-max(result-k,vec3(0))/s)),result,lessThanEqual(result,vec3(k)));}
-vec3 c=encode(result);
-if(mode==1)c=encode(glow);if(mode==2)c=vec3(hidden/max(total,1e-8));if(mode==3)c=vec3(response);
-if(mode==4)c=mix(vec3(d),vec3(.15,.85,1.),.6*(1.-smoothstep(depth_range*.06,depth_range*.06+.015,abs(d-depth_focus))));
-if(mode==5)c=vec3(a);
-if(original>.5||(split>.5&&uv.x<wipe))c=base;
-if(split>.5&&abs(uv.x-wipe)<1.2/viewport.x)c=vec3(.95,.72,.35);
-outColor=vec4(c,1);}`,
+vec3 flux(vec4 s){return s.rgb*linearize(tint)+s.a*halation*vec3(1,.24,.055);}
+void main(){
+ vec2 screen=vec2(uv.x,1.-uv.y),p=(screen*viewport-viewport*.5-pan)/(size*zoom)+.5;
+ if(any(lessThan(p,vec2(0)))||any(greaterThan(p,vec2(1)))){outColor=vec4(vec3(.045),1);return;}
+ vec3 base=texture(rgb,(p-tileOrigin)/tileExtent).rgb, light=linearize(base);
+ vec2 g=gradient(total,p),detail=gradient(source,p)-gradient(meanField,p);
+ vec3 n=texture(normal,p).rgb*2.-1.-vec3(.65*detail,0);
+ n/=max(length(n),1.e-8);
+ vec3 d=vec3(g*radius*max(size.x,size.y)/2048.,texture(axial,p).r);d/=max(length(d),1.e-5);
+ float rim=max(dot(n,d),0.)*pow(1.-clamp(n.z,0.,1.),3.);
+ vec3 allFlux=flux(texture(total,p)),occluded=flux(texture(hidden,p));
+ vec3 delta=exposure*max(vec3(0),allFlux-spatial_depth*(.94-.52*rim)*occluded);
+ vec3 room=max(vec3(1.e-6),1.-light);
+ vec3 col=encode(light+room*(1.-exp(-delta/room)));
+ if(mode==1)col=encode(delta);
+ if(mode==2)col=vec3(1.-spatial_depth*dot(occluded,LUMA)/max(dot(allFlux,LUMA),1.e-8));
+ if(original>.5||(split>.5&&uv.x<wipe))col=base;
+ if(split>.5&&abs(uv.x-wipe)<1.2/viewport.x)col=vec3(.95,.72,.35);
+ outColor=vec4(col,1);
+}`,
 };
-
-function octavePlan(radius: number, exponent: number, longEdge: number) {
+function octavePlan(radius: number, falloff: number, longEdge: number) {
   const entries = Array.from({ length: 7 }, (_, i) => ({
-    sigma: Math.max(0.45, ((radius * longEdge) / 2048) * 2 ** (i - 6)),
-    weight: 2 ** (-(exponent - 1.15) * i * 0.18),
+    sigma: Math.max(0.55, ((radius * longEdge) / 2048) * 2 ** (i - 6)),
+    weight: 2 ** ((1 - 1 / falloff) * i * 0.65),
   }));
-  const sum = entries.reduce((acc, item) => acc + item.weight, 0);
-  return entries.map((item) => ({ ...item, weight: item.weight / sum }));
+  const sum = entries.reduce((s, e) => s + e.weight, 0);
+  return entries.map((e) => ({ ...e, weight: e.weight / sum }));
 }
 
 interface TextureHandle {
@@ -537,18 +599,11 @@ export interface ViewportRenderState {
 
 const GLOBAL_REBUILD_FIELDS: readonly (keyof GlowConfig)[] = [
   "threshold",
-  "knee",
-  "highlight_gain",
-  "chroma_preserve",
-  "glow_tint",
   "radius",
-  "falloff_exponent",
-  "occlusion_feather",
-  "depth_focus",
-  "depth_range",
-  "halation_radius",
-  "halation_warmth",
-  "light_wrap_radius",
+  "falloff",
+  "spatial_depth",
+  "lens_model",
+  "dispersion",
 ];
 
 export class GlowWebGLRenderer {
@@ -557,6 +612,7 @@ export class GlowWebGLRenderer {
   floatColor: boolean;
   readonly floatLinear: boolean;
   private programs: Record<string, WebGLProgram> = {};
+  private locations = new Map<WebGLProgram, Map<string, WebGLUniformLocation | null>>();
   private textures = new Set<WebGLTexture>();
   private targets: TextureHandle[] = [];
   private inputs: Record<string, TextureHandle> = {};
@@ -564,18 +620,16 @@ export class GlowWebGLRenderer {
   private fbo: WebGLFramebuffer;
   private vao: WebGLVertexArrayObject;
   private config: GlowConfig = { ...DEFAULT_GLOW_CONFIG };
-  private matteActive = false;
   private dirty = true;
   w = 0;
   h = 0;
-  private depthData: Float32Array | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
     const gl = canvas.getContext("webgl2", {
       alpha: false,
       antialias: false,
-      preserveDrawingBuffer: true,
+      preserveDrawingBuffer: false,
     });
     if (!gl) throw new Error("当前预览窗口不支持 WebGL2。");
     this.gl = gl;
@@ -596,7 +650,7 @@ export class GlowWebGLRenderer {
     }
     const probe = this.createTarget(2, 2);
     if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
-      this.floatColor = false;
+      throw new Error("WebGL2 浮点帧缓冲不可用");
     }
     gl.deleteTexture(probe.texture);
     this.textures.delete(probe.texture);
@@ -642,20 +696,15 @@ export class GlowWebGLRenderer {
     const kind = array ? g.TEXTURE_2D_ARRAY : g.TEXTURE_2D;
     this.textures.add(texture);
     g.bindTexture(kind, texture);
-    const internal = this.floatColor
-      ? input && this.floatLinear
+    if (!this.floatColor) throw new Error("此设备不支持浮点 WebGL2 预览");
+    const internal =
+      !array && this.floatLinear && (input || (this.config.version !== 2 && !this.fields.geometry))
         ? g.RGBA32F
-        : g.RGBA16F
-      : g.RGBA8;
-    const format = this.floatColor ? g.FLOAT : g.UNSIGNED_BYTE;
-    const upload =
-      data && !this.floatColor
-        ? Uint8Array.from(data, (x) =>
-            Math.round(Math.min(1, Math.max(0, x)) * 255),
-          )
-        : data;
+        : g.RGBA16F;
+    const format = g.FLOAT,
+      upload = data;
     if (array) {
-      g.texImage3D(kind, 0, internal, w, h, 5, 0, g.RGBA, format, null);
+      g.texImage3D(kind, 0, internal, w, h, 6, 0, g.RGBA, format, null);
     } else {
       g.texImage2D(kind, 0, internal, w, h, 0, g.RGBA, format, upload);
     }
@@ -677,20 +726,6 @@ export class GlowWebGLRenderer {
       0,
     );
     return t;
-  }
-
-  private clear(target: TextureHandle) {
-    const g = this.gl;
-    g.bindFramebuffer(g.FRAMEBUFFER, this.fbo);
-    g.framebufferTexture2D(
-      g.FRAMEBUFFER,
-      g.COLOR_ATTACHMENT0,
-      g.TEXTURE_2D,
-      target.texture,
-      0,
-    );
-    g.clearColor(0, 0, 0, 0);
-    g.clear(g.COLOR_BUFFER_BIT);
   }
 
   private work(w = this.w, h = this.h): TextureHandle {
@@ -715,6 +750,18 @@ export class GlowWebGLRenderer {
     this.fields = {};
   }
 
+  private getLoc(p: WebGLProgram, key: string): WebGLUniformLocation | null {
+    let map = this.locations.get(p);
+    if (!map) {
+      map = new Map();
+      this.locations.set(p, map);
+    }
+    if (map.has(key)) return map.get(key)!;
+    const loc = this.gl.getUniformLocation(p, key);
+    map.set(key, loc);
+    return loc;
+  }
+
   private draw(
     name: string,
     target: TextureHandle | null,
@@ -735,24 +782,35 @@ export class GlowWebGLRenderer {
         0,
       );
     }
-    g.viewport(0, 0, target?.w ?? this.canvas.width, target?.h ?? this.canvas.height);
+    g.viewport(
+      0,
+      0,
+      target?.w ?? this.canvas.width,
+      target?.h ?? this.canvas.height,
+    );
     const tint = [1, 3, 5].map(
       (i) => parseInt(this.config.glow_tint.slice(i, i + 2), 16) / 255,
     );
-    const uniforms: Record<string, number | number[] | string> = {
+    const model = LENS_MODELS[this.config.lens_model] ?? LENS_MODELS.photo;
+    const uniforms: Record<string, number | number[] | string | number[][]> = {
       ...this.config,
+      axialOffsets: model[1],
+      magnification: model[2],
+      cubic: model[3],
+      horizontal:this.config.lens_model==="cine"?1:0,
       size: [this.w, this.h],
       tint,
-      matteActive: this.matteActive ? 1 : 0,
       ...values,
     };
     for (const [key, value] of Object.entries(uniforms)) {
-      const loc = g.getUniformLocation(p, key);
+      const loc = this.getLoc(p, key);
       if (loc === null) continue;
       if (Array.isArray(value)) {
-        if (value.length === 2) g.uniform2fv(loc, value);
-        else if (value.length === 3) g.uniform3fv(loc, value);
-        else if (value.length === 4) g.uniform4fv(loc, value);
+        if (key === "pins") continue;
+        const vec = value as number[];
+        if (value.length === 2) g.uniform2fv(loc, vec);
+        else if (value.length === 3) g.uniform3fv(loc, vec);
+        else if (value.length === 4) g.uniform4fv(loc, vec);
       } else if (key === "mode" && typeof value === "number") {
         g.uniform1i(loc, value);
       } else if (typeof value === "number") {
@@ -760,8 +818,11 @@ export class GlowWebGLRenderer {
       }
     }
     let unit = 0;
-    for (const [key, handle] of Object.entries({ ...this.inputs, ...textures })) {
-      const loc = g.getUniformLocation(p, key);
+    for (const [key, handle] of Object.entries({
+      ...this.inputs,
+      ...textures,
+    })) {
+      const loc = this.getLoc(p, key);
       if (loc === null || !handle) continue;
       g.activeTexture(g.TEXTURE0 + unit);
       g.bindTexture(
@@ -773,40 +834,12 @@ export class GlowWebGLRenderer {
     g.drawArrays(g.TRIANGLES, 0, 3);
   }
 
-  private blur(source: TextureHandle, sigma: number): TextureHandle {
-    const factor = Math.max(1, sigma / 2);
-    const w = Math.max(1, Math.round(source.w / factor));
-    const h = Math.max(1, Math.round(source.h / factor));
-    const a = this.work(w, h);
-    const b = this.work(w, h);
-    const s = Math.max(
-      0.3,
-      (sigma * Math.max(w, h)) / Math.max(source.w, source.h),
-    );
-    let reduced = source;
-    while (reduced.w > w * 2 || reduced.h > h * 2) {
-      const next = this.work(
-        Math.max(w, Math.ceil(reduced.w / 2)),
-        Math.max(h, Math.ceil(reduced.h / 2)),
-      );
-      this.draw("downsample", next, { source: reduced }, { targetSize: [next.w, next.h] });
-      if (reduced !== source) this.discard(reduced);
-      reduced = next;
-    }
-    this.draw(
-      reduced.w === w && reduced.h === h ? "copy" : "downsample",
-      a,
-      { source: reduced },
-      { targetSize: [w, h] },
-    );
-    if (reduced !== source) this.discard(reduced);
-    this.draw("blur", b, { source: a }, { axis: [1 / w, 0], sigma: s });
-    this.draw("blur", a, { source: b }, { axis: [0, 1 / h], sigma: s });
-    this.discard(b);
-    return a;
-  }
-
+  private originals: PhotoTile[]=[];
   load(decoded: DecodedGlowPasses) {
+    for(const t of this.originals)this.gl.deleteTexture(t.texture);
+    this.originals=decoded.original?uploadPhoto(this.gl,decoded.original):[];
+    this.decoded = decoded;
+    this.sceneKey = this.lensKey = this.extractKey = "";
     this.releaseTargets();
     for (const handle of Object.values(this.inputs)) {
       this.gl.deleteTexture(handle.texture);
@@ -815,13 +848,10 @@ export class GlowWebGLRenderer {
     this.inputs = {};
     this.w = decoded.rgb.width;
     this.h = decoded.rgb.height;
-    this.matteActive = decoded.matteActive;
-    this.depthData = decoded.depth.data;
     const map: Record<string, DecodedPass> = {
       rgb: decoded.rgb,
       depth: decoded.depth,
       normal: decoded.normal,
-      matte: decoded.matte,
     };
     for (const [key, pass] of Object.entries(map)) {
       const rgba = new Float32Array(pass.width * pass.height * 4);
@@ -844,7 +874,15 @@ export class GlowWebGLRenderer {
   }
 
   configure(config: GlowConfig) {
+    if (this.config.version !== config.version) {
+      this.releaseTargets();
+      this.sceneKey = this.lensKey = this.extractKey = "";
+      this.dirty = true;
+    }
     if (
+      this.config.version !== config.version ||
+      this.config.source_mode !== config.source_mode ||
+      JSON.stringify(this.config.pins) !== JSON.stringify(config.pins) ||
       GLOBAL_REBUILD_FIELDS.some((key) => this.config[key] !== config[key])
     ) {
       this.dirty = true;
@@ -852,109 +890,421 @@ export class GlowWebGLRenderer {
     this.config = { ...config };
   }
 
-  sampleDepth(
-    canvasX: number,
-    canvasY: number,
-    zoom: number,
-    pan: [number, number],
-  ): number | null {
-    if (!this.depthData || !this.w || !this.h) return null;
-    const x = (canvasX - this.canvas.width / 2 - pan[0]) / zoom + this.w / 2;
-    const y = (canvasY - this.canvas.height / 2 - pan[1]) / zoom + this.h / 2;
-    if (x < 0 || x >= this.w || y < 0 || y >= this.h) return null;
-    return this.depthData[Math.floor(y) * this.w + Math.floor(x)];
+  private pass(
+    name: string,
+    textures: Record<string, TextureHandle>,
+    values: Record<string, number | number[]> = {},
+    w = this.w,
+    h = this.h,
+  ) {
+    const target = this.work(w, h);
+    this.draw(name, target, textures, values);
+    return target;
   }
 
-  private rebuild() {
-    this.releaseTargets();
-    const g = this.gl;
-    const c = this.config;
-    const layers = this.createTexture(this.w, this.h, null, true);
-    const halos = this.createTexture(this.w, this.h, null, true);
-    this.targets.push(layers, halos);
-    this.fields = { layers, halos };
-    const longEdge = Math.max(this.w, this.h);
-    for (let k = 0; k < 5; k++) {
-      for (let hot = 0; hot < 2; hot++) {
-        const src = this.work();
-        this.draw("extract", src, {}, { center: k * 0.25, hot });
-        let a = this.work();
-        let b = this.work();
-        this.clear(a);
-        const plan = hot
-          ? [{ sigma: (c.halation_radius * longEdge) / 2048, weight: 1 }]
-          : octavePlan(c.radius, c.falloff_exponent, longEdge);
-        const focus = Math.exp(-0.5 * ((k * 0.25 - c.depth_focus) / c.depth_range) ** 2);
-        for (const { sigma, weight } of plan) {
-          const blurred = this.blur(src, sigma);
-          this.draw(
-            "accumulate",
-            b,
-            { source: blurred, previous: a },
-            { weight, focus, hot },
-          );
-          [a, b] = [b, a];
-          this.discard(blurred);
-        }
-        g.bindFramebuffer(g.FRAMEBUFFER, this.fbo);
-        g.framebufferTexture2D(
-          g.FRAMEBUFFER,
-          g.COLOR_ATTACHMENT0,
-          g.TEXTURE_2D,
-          a.texture,
-          0,
-        );
-        g.bindTexture(g.TEXTURE_2D_ARRAY, (hot ? halos : layers).texture);
-        g.copyTexSubImage3D(g.TEXTURE_2D_ARRAY, 0, 0, 0, k, 0, 0, this.w, this.h);
-        this.discard(src);
-        this.discard(a);
-        this.discard(b);
-      }
-    }
-    const sum = this.work();
-    this.draw("sum", sum, { layers });
-    let avg = sum;
-    while (avg.w > 1 || avg.h > 1) {
-      const next = this.work(
-        Math.max(1, Math.floor(avg.w / 2)),
-        Math.max(1, Math.floor(avg.h / 2)),
-      );
-      this.draw("downsample", next, { source: avg }, { targetSize: [next.w, next.h] });
-      if (avg !== sum) this.discard(avg);
-      avg = next;
-    }
-    this.fields.veil = avg;
-    const mid = this.blur(sum, Math.max(0.5, (c.radius * longEdge) / 2048 / 8));
-    this.fields.direction = this.work();
-    this.draw("direction", this.fields.direction, { source: mid });
-    this.discard(mid);
-    if (sum !== avg) this.discard(sum);
-    this.fields.edges = this.work();
-    this.draw("edge", this.fields.edges);
-    this.fields.wrapped = this.blur(
-      this.fields.edges,
-      Math.min(30, Math.max(0.5, (c.light_wrap_radius * longEdge) / 2048)),
+  private separable(
+    name: string,
+    source: TextureHandle,
+    params: Record<string, number> = {},
+  ) {
+    const { w, h } = source;
+    const tmp = this.pass(
+      name,
+      { source },
+      { ...params, axis: [1 / w, 0] },
+      w,
+      h,
     );
-    this.fields.micro = this.blur(this.inputs.rgb, 2);
+    const result = this.pass(
+      name,
+      { source: tmp },
+      { ...params, axis: [0, 1 / h] },
+      w,
+      h,
+    );
+    this.discard(tmp);
+    return result;
+  }
+
+  private stack() {
+    const t = this.createTexture(this.w, this.h, null, true);
+    this.targets.push(t);
+    return t;
+  }
+
+  private storeLayer(stack: TextureHandle, slot: number, field: TextureHandle) {
+    const g = this.gl;
+    g.bindFramebuffer(g.FRAMEBUFFER, this.fbo);
+    g.framebufferTexture2D(
+      g.FRAMEBUFFER,
+      g.COLOR_ATTACHMENT0,
+      g.TEXTURE_2D,
+      field.texture,
+      0,
+    );
+    g.bindTexture(g.TEXTURE_2D_ARRAY, stack.texture);
+    g.copyTexSubImage3D(
+      g.TEXTURE_2D_ARRAY,
+      0,
+      0,
+      0,
+      slot,
+      0,
+      0,
+      this.w,
+      this.h,
+    );
+    this.discard(field);
+  }
+
+  // Cache all geometry-dependent work across slider edits.
+  private prepare() {
+    const source = this.pass("linear", {});
+    const meanField = this.separable("box", source, { reach: 2 });
+    const moments = this.pass("moments", { source });
+    const crossField = this.separable("box", moments, { reach: 2 });
+    this.discard(moments);
+    const fit = this.pass("fit", { meanField, crossField });
+    this.discard(crossField);
+    const coeff = this.separable("box", fit, { reach: 2 });
+    this.discard(fit);
+    const limits = this.separable("extrema", source);
+    const endpoint = (side: number) => {
+      const stable = this.pass("stable", { source, limits }, { side });
+      const avg = this.separable("box", stable, { reach: 12 });
+      this.discard(stable);
+      return avg;
+    };
+    const nearAvg = endpoint(1),
+      farAvg = endpoint(-1);
+    const geometry = this.pass("unmix", {
+      source,
+      coeff,
+      limits,
+      nearAvg,
+      farAvg,
+    });
+    this.discard(limits);
+    this.discard(coeff);
+    const nearLight = this.pass("endpoint", {
+      source,
+      geometry,
+      avgField: nearAvg,
+    });
+    const farLight = this.pass("endpoint", {
+      source,
+      geometry,
+      avgField: farAvg,
+    });
+    this.discard(nearAvg);
+    this.discard(farAvg);
+    this.fields = {
+      source,
+      meanField,
+      nearLight,
+      farLight,
+      geometry,
+    };
+  }
+
+  private decoded?: DecodedGlowPasses;
+  private sceneKey = "";
+  private lensKey = "";
+  private extractKey = "";
+  private blurSigma(source: TextureHandle, sigma: number): TextureHandle {
+    let cur = source;
+    let ownsCur = false;
+    let scale = 1;
+    while (sigma / scale > 2 && Math.max(cur.w, cur.h) > 1) {
+      const next = this.pass(
+        "down",
+        { source: cur },
+        {},
+        Math.ceil(cur.w / 2),
+        Math.ceil(cur.h / 2),
+      );
+      if (ownsCur) this.discard(cur);
+      cur = next;
+      ownsCur = true;
+      scale *= 2;
+    }
+    const out = this.separable("blur", cur, { sigma: sigma / scale });
+    if (ownsCur) this.discard(cur);
+    return out;
+  }
+  private rebuildScene() {
+    const { w, h, config: c } = this;
+    const high = c.source_mode === "highlights";
+    const pins = high ? [] : c.pins;
+    const extractKey = JSON.stringify([high, c.threshold, pins]);
+    const key = JSON.stringify([high, c.threshold, c.spatial_depth, pins]);
+    const lensKey = JSON.stringify([
+      high,
+      c.threshold,
+      c.radius,
+      c.falloff,
+      c.lens_model,
+      c.dispersion,
+      pins,
+    ]);
+    const values: Record<string, number | number[]> = {};
+    for (let i = 0; i < 8; i++)
+      values["pins[" + i + "]"] = pins[i] ?? [0, 0, 0];
+    const d = this.decoded!;
+    const lights = resolveGlowLights(d, c);
+    values.focal = d.focal ?? [Math.max(w, h) / w, Math.max(w, h) / h];
+    for (let i = 0; i < 8; i++) {
+      values["lamps[" + i + "]"] = lights[i]?.slice(0, 4) ?? [0, 0, 0, 0];
+      values["colors[" + i + "]"] = lights[i]?.slice(4, 7) ?? [0, 0, 0];
+    }
+    if (this.extractKey !== extractKey) {
+      for (const name of ["extracted", "broad"])
+        if (this.fields[name]) this.discard(this.fields[name]);
+      const extracted = this.pass(
+        "v2Extract",
+        {},
+        { ...values, highOnly: high ? 1 : 0 },
+      );
+      this.fields.extracted = extracted;
+      if (high) {
+        const m = this.pass("v2Moment", { source: extracted }, { layer: 0 });
+        this.fields.broad = this.blurSigma(m, (96 * Math.max(w, h)) / 2048);
+        this.discard(m);
+      } else delete this.fields.broad;
+      this.extractKey = extractKey;
+    }
+    const lensChanged = this.lensKey !== lensKey;
+    if (lensChanged) {
+      for (const name of ["lens", "fringe"])
+        if (this.fields[name]) this.discard(this.fields[name]);
+      const extracted = this.fields.extracted;
+      const plan = octavePlan(c.radius, c.falloff, Math.max(w, h));
+      let level: TextureHandle;
+      if (c.dispersion > 0) {
+        const spread = this.pass(
+          "v2Moment",
+          { source: extracted },
+          { layer: 1 },
+        );
+        const soft = this.blurSigma(
+          spread,
+          Math.max(0.65, (3.6 * Math.max(w, h)) / 2048),
+        );
+        this.discard(spread);
+        const sharp = this.pass(
+          "v2Moment",
+          { source: extracted },
+          { layer: 2 },
+        );
+        level = this.pass("v2Add", { sharp, soft });
+        this.discard(soft);
+        this.discard(sharp);
+      } else level = this.pass("v2Moment", { source: extracted }, { layer: 0 });
+      if (c.dispersion > 0)
+        this.fields.fringe = this.blurSigma(
+          level,
+          Math.max(0.75, (6 * Math.max(w, h)) / 2048),
+        );
+      else delete this.fields.fringe;
+      const blurred: Record<string, TextureHandle> = {};
+      let scale = 1;
+      for (const [i, { sigma }] of plan.entries()) {
+        while (sigma / scale > 2 && Math.max(level.w, level.h) > 1) {
+          const next = this.pass(
+            "down",
+            { source: level },
+            {},
+            Math.ceil(level.w / 2),
+            Math.ceil(level.h / 2),
+          );
+          this.discard(level);
+          level = next;
+          scale *= 2;
+        }
+        blurred["b" + i] = this.separable("blur", level, {
+          sigma: sigma / scale,
+        });
+      }
+      this.discard(level);
+      const weights = plan.map((v) => v.weight);
+      this.fields.lens = this.pass("combine", blurred, {
+        w0: weights.slice(0, 4),
+        w1: weights.slice(4),
+      });
+      for (const b of Object.values(blurred)) this.discard(b);
+      this.lensKey = lensKey;
+    }
+    if (this.sceneKey !== key) {
+      const scale = Math.min(
+        1,
+        768 / Math.max(w, h),
+        Math.sqrt(42e4 / (w * h)),
+      );
+      for (const [i, name] of ["surfaceMap", "fogMap"].entries()) {
+        if (this.fields[name]) this.discard(this.fields[name]);
+        const map = this.pass(
+          high ? "v2Highlights" : "v2Scene",
+          high ? { broad: this.fields.broad } : {},
+          {
+            ...values,
+            volumePass: i,
+            sceneSize: [
+              Math.max(1, Math.round(w * scale)),
+              Math.max(1, Math.round(h * scale)),
+            ],
+          },
+          Math.max(1, Math.round(w * scale)),
+          Math.max(1, Math.round(h * scale)),
+        );
+        this.fields[name] = this.separable("blur", map, { sigma: 1.25 });
+        this.discard(map);
+      }
+      this.sceneKey = key;
+    }
+    this.dirty = false;
+  }
+  private rebuild() {
+    if (this.config.version === 2) {
+      this.rebuildScene();
+      return;
+    }
+    if (!this.fields.geometry) this.prepare();
+    const { source, nearLight, farLight, geometry } = this.fields;
+    const blockers = this.stack();
+    const layers = this.stack();
+    const plan = octavePlan(
+      this.config.radius,
+      this.config.falloff,
+      Math.max(this.w, this.h),
+    );
+    const weights = plan.map((v) => v.weight);
+    for (let layer = 0; layer < 6; layer++) {
+      let level = this.pass(
+        "extract",
+        { source, nearLight, farLight, geometry },
+        { layer, film: 0 },
+      );
+      const blurred: Record<string, TextureHandle> = {};
+      let scale = 1;
+      for (const [i, { sigma }] of plan.entries()) {
+        while (sigma / scale > 2 && Math.max(level.w, level.h) > 1) {
+          const next = this.pass(
+            "down",
+            { source: level },
+            {},
+            Math.ceil(level.w / 2),
+            Math.ceil(level.h / 2),
+          );
+          this.discard(level);
+          level = next;
+          scale *= 2;
+        }
+        blurred["b" + i] = this.separable("blur", level, {
+          sigma: sigma / scale,
+        });
+      }
+      this.discard(level);
+      const field = this.pass("combine", blurred, {
+        w0: weights.slice(0, 4),
+        w1: weights.slice(4),
+      });
+      const ahead = this.pass("ahead", { geometry, field }, { layer });
+      const coc = Math.hypot(
+        0.55,
+        Math.max(1.25, Math.max(this.w, this.h) * 0.0016),
+      );
+      const aperture = this.separable("aperture", ahead, { sigma: coc });
+      this.storeLayer(
+        blockers,
+        layer,
+        this.pass("visibility", { field, geometry, coc: aperture }, { layer }),
+      );
+      this.discard(aperture);
+      this.discard(ahead);
+      let film = this.pass(
+        "extract",
+        { source, nearLight, farLight, geometry },
+        { layer, film: 1 },
+      );
+      let sigma = plan[3].sigma;
+      while (sigma > 2 && Math.max(film.w, film.h) > 1) {
+        const next = this.pass(
+          "down",
+          { source: film },
+          {},
+          Math.ceil(film.w / 2),
+          Math.ceil(film.h / 2),
+        );
+        this.discard(film);
+        film = next;
+        sigma /= 2;
+      }
+      const peak = this.separable("blur", film, { sigma });
+      this.discard(film);
+      this.storeLayer(layers, layer, this.pass("spectral", { field, peak }));
+      this.discard(field);
+      this.discard(peak);
+      for (const b of Object.values(blurred)) this.discard(b);
+    }
+    for (const [blocked, key] of ["total", "hidden", "axial"].entries()) {
+      if (this.fields[key]) this.discard(this.fields[key]);
+      this.fields[key] = this.pass(
+        "integrate",
+        { layers, blockers },
+        { blocked },
+      );
+    }
+    this.discard(layers);
+    this.discard(blockers);
     this.dirty = false;
   }
 
   render(view: ViewportRenderState) {
     if (!this.w || !this.h) return;
     if (this.dirty) this.rebuild();
-    this.draw("final", null, this.fields, {
-      mode: GLOW_VIEW_MODES.indexOf(view.mode),
-      original: view.original ? 1 : 0,
-      wipe: view.wipe,
-      split: view.split ? 1 : 0,
-      viewport: [this.canvas.width, this.canvas.height],
-      pan: view.pan,
-      zoom: view.zoom,
+    const photo=this.decoded?.original;
+    const width=photo?.naturalWidth??this.w,height=photo?.naturalHeight??this.h;
+    const pan=view.pan.map((v,i)=>{
+      const delta=((i?this.canvas.height:this.canvas.width)-(i?height:width)*view.zoom)/2;
+      return pixelOrigin(delta+v,view.zoom)-delta;
     });
+    const draw=(tile?:PhotoTile)=>this.draw(
+      this.config.version === 2 ? "v2Final" : "final",
+      null,
+      tile?{...this.fields,rgb:{texture:tile.texture,w:tile.w,h:tile.h,array:false}}:this.fields,
+      {
+        tileOrigin:tile?.origin??[0,0],tileExtent:tile?.extent??[1,1],
+        size:[width,height],
+        mode: GLOW_VIEW_MODES.indexOf(view.mode),
+        original: view.original ? 1 : 0,
+        wipe: view.wipe,
+        split: view.split ? 1 : 0,
+        viewport: [this.canvas.width, this.canvas.height],
+        pan,
+        zoom: view.zoom,
+      },
+    );
+    if(!photo)return draw();
+    const g=this.gl,W=this.canvas.width,H=this.canvas.height;
+    g.bindFramebuffer(g.FRAMEBUFFER,null);
+    g.clearColor(.045,.045,.045,1);
+    g.clear(g.COLOR_BUFFER_BIT);
+    configureTileFilter(g,this.originals,view.zoom);
+    g.enable(g.SCISSOR_TEST);
+    const x=(v:number)=>Math.round(W/2+pan[0]+(v-width/2)*view.zoom);
+    const y=(v:number)=>Math.round(H/2+pan[1]+(v-height/2)*view.zoom);
+    for(const tile of this.originals){
+      const left=x(tile.x),right=x(tile.x+tile.w),top=y(tile.y),bottom=y(tile.y+tile.h);
+      if(right<=0||bottom<=0||left>=W||top>=H)continue;
+      g.scissor(left,H-bottom,right-left,bottom-top);
+      draw(tile);
+    }
+    g.disable(g.SCISSOR_TEST);
   }
 
   dispose() {
     this.releaseTargets();
+    for(const t of this.originals)this.gl.deleteTexture(t.texture);
     for (const texture of this.textures) this.gl.deleteTexture(texture);
     this.textures.clear();
     for (const program of Object.values(this.programs))

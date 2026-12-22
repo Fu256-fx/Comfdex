@@ -1,14 +1,20 @@
 import { encodeBase64 } from "../core/base64";
 import { AppError } from "../core/errors";
-import { captureBounds, defaultImageInput, encodePng } from "../core/image-input";
+import { captureBounds, defaultImageInput, encodePng, placePixels } from "../core/image-input";
 import { normalizeNaturalColorSettings, referenceFromPixels } from "../core/natural-color";
-import { planNaturalColor } from "../desktop/natural-color";
+import { planCrossDocumentColor, planNaturalColor } from "../desktop/natural-color";
+import { filterAndFormatFonts } from "../core/fonts";
 import type { Bounds } from "../types";
 import type { CurvePoint } from "../vendor/natural-color/algorithm.js";
 import { documentCommand, posterActions, shapeCommand, validateImagePath, validateTool } from "./agent-tools";
 import { planTurnGroup, type TurnLayer } from "./turn-layers";
-import { inspectDocument } from "./images";
+import { inspectDocument, readPixelRegion } from "./images";
+import { putDocumentPixels } from "./document-pixels";
+import { brushBounds, sampleClusters, strokeCoverage, sampleColors, retouchBounds, renderRetouch, type Brush, type Retouch } from "../core/retouch";
+import { perspectiveBounds, projectPatch, type Perspective } from "../core/perspective";
+import { directActions, frequencyCommand, transformCommand } from "./agent-tools";
 import { curveDescriptor, readScaledPixels } from "./natural-color";
+import { applyDeepColor, readDeepSample } from "./deep-color";
 
 // AgentRunner validates tool arguments against agent-tools before dispatch.
 type Args = Record<string, any>;
@@ -216,6 +222,12 @@ async function inspectScene(ps: any, doc: any) {
     if (kind === "group") info.children ??= [];
     if (kind === "text") info.text = textInfo(ps, doc, layer);
   });
+  const openDocuments = Array.isArray(ps.app?.documents) || ps.app?.documents?.length
+    ? Array.from(ps.app.documents as any[], (d) => ({
+        ...documentInfo(d),
+        active: d.id === doc.id,
+      }))
+    : undefined;
   return {
     ...scene,
     name: doc.title ?? doc.name,
@@ -223,6 +235,7 @@ async function inspectScene(ps: any, doc: any) {
     activeLayerBounds: read(() => bounds(doc.activeLayers[0].bounds)),
     depth: Number(String(doc.bitsPerChannel).replace(/^bitDepth/, "")) || 8,
     rgb: enumKey(ps.constants?.DocumentMode, doc.mode) === "rgb",
+    ...(openDocuments?.length ? { openDocuments } : {}),
     ...(truncated ? { truncated: true } : {}),
   };
 }
@@ -231,13 +244,15 @@ async function preview(ps: any, doc: any, a: Args) {
   const snapshot = inspectDocument(doc, "");
   if (a.selection && !snapshot.selection) throw new AppError("PS_SELECTION", "请先框选预览区域。");
   if (a.layerId) getLayer(doc, a.layerId);
-  const area = captureBounds(snapshot, {
+  const area = captureBounds(a.region ? { ...snapshot, selection: a.region } : snapshot, {
     ...defaultImageInput(),
-    range: a.selection ? "selection" : "document",
+    range: a.selection || a.region ? "selection" : "document",
   });
-  const { width, height, pixels } = await readScaledPixels(ps, doc.id, area, 1024, a.layerId);
+  const maxSide = a.maxSide ?? 2048;
+  const { width, height, pixels } = await readScaledPixels(ps, doc.id, area, maxSide, a.layerId);
   const dataUrl = "data:image/png;base64," + encodeBase64(encodePng(pixels, width, height, 4));
-  return { documentId: doc.id, width, height, dataUrl };
+  return { documentId: doc.id, width, height, dataUrl, area, maxSide,
+    canvasWidth: snapshot.width, canvasHeight: snapshot.height };
 }
 
 const channels: Record<string, string> = {
@@ -456,6 +471,21 @@ const HSL_CHANNELS: Array<[string, string]> = [
 
 async function cameraRaw(ps: any, doc: any, a: Args) {
   const { layer, smart } = await prepareFilterTarget(ps, doc, a, "Comfdex · Camera Raw");
+  let replacedSmartFilter = false;
+  if (smart && a.replaceSmartFilter && !a.stampVisible) {
+    try {
+      await play(ps, {
+        _obj: "delete",
+        _target: [
+          { _ref: "filterFX", _enum: "ordinal", _value: "allEnum" },
+          { _ref: "layer", _enum: "ordinal", _value: "targetEnum" },
+        ],
+      });
+      replacedSmartFilter = true;
+    } catch {
+      // Layer has no existing smart filters yet; proceed to apply the new ACR filter.
+    }
+  }
   const desc: Args = {
     _obj: "Adobe Camera Raw Filter",
     $CMod: "Filter",
@@ -492,7 +522,13 @@ async function cameraRaw(ps: any, doc: any, a: Args) {
   if (!applied.length) throw new AppError("PS_ACR", "请至少指定一项 Camera Raw 调整参数。");
   await play(ps, desc);
   await appearance(ps, layer, a);
-  return { layerId: layer.id, name: layer.name, smartFilter: smart, applied };
+  return {
+    layerId: layer.id,
+    name: layer.name,
+    smartFilter: smart,
+    ...(replacedSmartFilter ? { replacedSmartFilter: true } : {}),
+    applied,
+  };
 }
 
 async function applyFilter(ps: any, doc: any, a: Args) {
@@ -638,18 +674,21 @@ async function selectionMask(ps: any, doc: any, a: Args) {
       });
       break;
     case "rectSelection":
-      await play(ps, {
-        _obj: "set",
-        _target: [{ _ref: "channel", _property: "selection" }],
-        to: {
-          _obj: "rectangle",
-          top: { _unit: "pixelsUnit", _value: a.y },
-          left: { _unit: "pixelsUnit", _value: a.x },
-          bottom: { _unit: "pixelsUnit", _value: a.y + a.height },
-          right: { _unit: "pixelsUnit", _value: a.x + a.width },
-        },
-      });
-      break;
+    case "ellipseSelection":
+    case "polygonSelection": {
+      const modes: Record<string,string> = {
+        replace: "REPLACE", add: "EXTEND", subtract: "DIMINISH", intersect: "INTERSECT",
+      };
+      const mode = ps.constants.SelectionType[modes[a.combine ?? "replace"]];
+      if (a.action === "polygonSelection") {
+        await doc.selection.selectPolygon(a.points, mode, 0, true);
+      } else {
+        const rect = {top: a.y, left: a.x, bottom: a.y + a.height, right: a.x + a.width};
+        if (a.action === "ellipseSelection") await doc.selection.selectEllipse(rect, mode, 0, true);
+        else await doc.selection.selectRectangle(rect, mode);
+      }
+      return {action: a.action, layerId: doc.activeLayers?.[0]?.id, selection: inspectDocument(doc, "").selection};
+    }
     case "addMask": {
       const layer = await ensureUnlockedLayer(ps, doc, doc.activeLayers[0]);
       const info = await play(ps, { _obj: "get", _target: [{ _ref: "layer", _id: layer.id }] });
@@ -825,6 +864,63 @@ async function layerStyle(ps: any, doc: any, a: Args) {
 
 async function matchColor(ps: any, doc: any, a: Args) {
   const source = inspectDocument(doc, "");
+  const crossDoc = a.referenceDocumentId !== undefined && a.referenceDocumentId !== doc.id;
+  if (crossDoc) {
+    const refDoc = Array.from((ps.app.documents ?? []) as any[]).find(
+      (d) => d.id === a.referenceDocumentId,
+    );
+    if (!refDoc) throw new AppError("PS_DOCUMENT", "找不到指定的参考文档，请核对 referenceDocumentId。");
+    const refSource = inspectDocument(refDoc, "");
+    if (a.referenceLayerId) getLayer(refDoc, a.referenceLayerId);
+    const clip = a.targetLayerId !== undefined;
+    const targetLayerId = a.targetLayerId ?? source.layerIds[0];
+    if (clip) getLayer(doc, targetLayerId);
+    const area = { x: 0, y: 0, width: source.width, height: source.height };
+    const refArea = { x: 0, y: 0, width: refSource.width, height: refSource.height };
+    const target = await readScaledPixels(ps, doc.id, area, 1024, clip ? targetLayerId : undefined);
+    const reference = await readScaledPixels(ps, refDoc.id, refArea, 1024, a.referenceLayerId);
+    const planned = planCrossDocumentColor(target, reference, a);
+    if (!planned.adjustments.length) {
+      return {
+        targetLayerId,
+        referenceDocumentId: refDoc.id,
+        referenceDocumentName: refDoc.title ?? refDoc.name,
+        mode: planned.mode,
+        layerIds: [],
+        reason: planned.reason,
+        ...(planned.note ? { note: planned.note } : {}),
+        ...(planned.diagnostics ? { diagnostics: planned.diagnostics } : {}),
+      };
+    }
+    const layerIds: number[] = [];
+    const topLayerId = doc.layers?.[0]?.id ?? targetLayerId;
+    for (const plan of planned.adjustments) {
+      const params =
+        plan.kind === "balance"
+          ? { kind: "colorBalance", shadows: plan.shadows, midtones: plan.levels, highlights: plan.highlights }
+          : plan.kind === "brightness"
+            ? { kind: "brightnessContrast", brightness: plan.brightness, contrast: plan.contrast }
+            : { kind: "curves", curves: plan.adjustments };
+      const { layerId } = await addAdjustment(ps, doc, {
+        ...params,
+        name: "Comfdex · 追色 · " + plan.name,
+        targetLayerId: layerIds[layerIds.length - 1] ?? (clip ? targetLayerId : topLayerId),
+        clipToLayer: clip,
+        opacity: plan.opacity,
+        blendMode: plan.blend === "color" ? "color" : "luminosity",
+      });
+      layerIds.push(layerId);
+    }
+    return {
+      targetLayerId,
+      referenceDocumentId: refDoc.id,
+      referenceDocumentName: refDoc.title ?? refDoc.name,
+      mode: planned.mode,
+      layerIds,
+      ...(planned.note ? { note: planned.note } : {}),
+      ...(planned.diagnostics ? { diagnostics: planned.diagnostics } : {}),
+    };
+  }
   const targetLayerId = a.targetLayerId ?? source.layerIds[0];
   if (!targetLayerId) throw new AppError("PS_LAYER", "请先选择追色目标图层。");
   if (targetLayerId === a.referenceLayerId)
@@ -832,6 +928,29 @@ async function matchColor(ps: any, doc: any, a: Args) {
   const layer = getLayer(doc, targetLayerId);
   if (a.referenceLayerId) getLayer(doc, a.referenceLayerId);
   const area = { x: 0, y: 0, width: source.width, height: source.height };
+  const settings = normalizeNaturalColorSettings(a);
+  if (settings.mode === "deepMatch") {
+    const hide = !a.referenceLayerId && layer.visible;
+    let reference;
+    try {
+      if (hide) layer.visible = false;
+      reference = await readDeepSample(ps, doc, area, a.referenceLayerId);
+    } finally {
+      if (hide) layer.visible = true;
+    }
+    await select(ps, targetLayerId);
+    const result = await applyDeepColor(
+      ps,
+      doc,
+      targetLayerId,
+      area,
+      reference,
+      settings.selectAdjustment,
+    );
+    if (result.status !== "applied")
+      return { targetLayerId, layerIds: [], mode: "deepMatch", reason: result.reason };
+    return { targetLayerId, layerIds: result.layerIds ?? [], mode: "deepMatch" };
+  }
   const target = await readScaledPixels(ps, doc.id, area, 1024, targetLayerId);
   const hide = !a.referenceLayerId && layer.visible;
   let reference;
@@ -844,7 +963,7 @@ async function matchColor(ps: any, doc: any, a: Args) {
   const { adjustments, reason } = planNaturalColor(
     {
       naturalColor: true,
-      naturalColorSettings: normalizeNaturalColorSettings(a),
+      naturalColorSettings: settings,
     },
     target,
     referenceFromPixels(reference),
@@ -856,7 +975,7 @@ async function matchColor(ps: any, doc: any, a: Args) {
   for (const plan of adjustments) {
     const params =
       plan.kind === "balance"
-        ? { kind: "colorBalance", midtones: plan.levels }
+        ? { kind: "colorBalance", shadows: plan.shadows, midtones: plan.levels, highlights: plan.highlights }
         : plan.kind === "brightness"
           ? { kind: "brightnessContrast", brightness: plan.brightness, contrast: plan.contrast }
           : { kind: "curves", curves: plan.adjustments };
@@ -1036,17 +1155,17 @@ async function batchLayers(ps: any, doc: any, a: Args) {
 function listFonts(ps: any, a: Args) {
   const all = ps.app.fonts;
   if (!all) throw new AppError("PS_FONTS", "此版本 Photoshop 未提供字体列表，请更新 Photoshop。");
-  const query = (a.query ?? "").toLowerCase();
-  const fonts = [];
-  let matched = 0;
+  const entries = [];
   for (let i = 0; i < all.length; i++) {
     const f = all[i];
-    const font = { name: f.name, postScriptName: f.postScriptName, family: f.family, style: f.style };
-    if (![font.name, font.family, font.postScriptName].some(v => (v ?? "").toLowerCase().includes(query))) continue;
-    matched++;
-    if (fonts.length < (a.limit ?? 80)) fonts.push(font);
+    entries.push({ name: f.name, postScriptName: f.postScriptName, family: f.family, style: f.style });
   }
-  return { total: all.length, matched, fonts };
+  return filterAndFormatFonts(entries, {
+    query: a.query,
+    queries: a.queries,
+    limit: a.limit,
+    groupByFamily: a.groupByFamily === true,
+  });
 }
 
 function documentInfo(doc: any) {
@@ -1218,6 +1337,142 @@ async function batchPlay(ps: any, _doc: any, a: Args) {
   return { results: await playCommands(ps, commands) };
 }
 
+async function localBrush(ps:any,doc:any,a:Args) {
+  const snapshot=inspectDocument(doc,"");
+  const sampling=!a.mode;
+  if (sampling) {
+    const radius = a.radius ?? 0;
+    const clusters = sampleClusters(snapshot, a.points, radius);
+    const colors = new Array(a.points.length);
+    for (const cluster of clusters) {
+      const capture = await readPixelRegion(ps, doc, snapshot, {
+        kind: "document", range: "document", mask: "none",
+      }, cluster.area, true);
+      const input = {
+        width: cluster.area.width,
+        height: cluster.area.height,
+        pixels: capture.image,
+        pixels16: capture.image16,
+      };
+      const sampled = sampleColors(input, cluster.area, cluster.items.map(it => it.point), radius);
+      for (let i = 0; i < cluster.items.length; i++) {
+        colors[cluster.items[i].index] = sampled[i];
+      }
+    }
+    return { documentId: doc.id, colors };
+  }
+  const area = retouchBounds(snapshot, a as Retouch);
+  if (enumKey(ps.constants?.DocumentMode, doc.mode) !== "rgb" ||
+      ![8, 16, "bitDepth8", "bitDepth16"].includes(doc.bitsPerChannel))
+    throw new AppError("PS_DEPTH", "局部精修需要 RGB 8 位或 16 位文档。");
+  const capture=await readPixelRegion(ps,doc,snapshot,{
+    kind:"document",range:"document",mask:"selection",
+  },area,true);
+  const input={width:area.width,height:area.height,pixels:capture.image,pixels16:capture.image16};
+  const patch=renderRetouch(input,area,a as Retouch,capture.mask);
+  const top=doc.layers[0];
+  const layer=await doc.createLayer({name:patch.name});
+  if(top && doc.layers[0].id!==layer.id)await layer.move(top,ps.constants.ElementPlacement.PLACEBEFORE);
+  await putDocumentPixels(ps,doc,layer.id,patch.image,area);
+  return {layerId:layer.id,name:patch.name,painted:patch.painted,area,selectionLimited:!!snapshot.selection};
+}
+
+async function maskBrush(ps:any,doc:any,a:Args) {
+  const layer=getLayer(doc,a.layerId);
+  const snapshot=inspectDocument(doc,"");
+  const area=brushBounds(snapshot,a as Brush);
+  const ids={documentID:doc.id,layerID:layer.id,kind:"user"};
+  const sourceBounds={left:area.x,top:area.y,right:area.x+area.width,bottom:area.y+area.height};
+  const desc=await play(ps,{_obj:"get",_target:[{_ref:"layer",_id:layer.id}]});
+  if(!desc.hasUserMask)throw new AppError("PS_MASK","请先创建或选择有像素蒙版的图层。");
+  const read=await ps.imaging.getLayerMask({...ids,sourceBounds});
+  const image=read.imageData;
+  let data:Uint8Array|Uint16Array;
+  try {
+    if(!image || image.width!==area.width || image.height!==area.height || image.components!==1 ||
+       (read.sourceBounds && (read.sourceBounds.left!==area.x || read.sourceBounds.top!==area.y)))
+      throw new AppError("PS_MASK","未能完整读取目标蒙版区域。");
+    const raw=await image.getData({chunky:true,fullRange:true});
+    if(!(raw instanceof Uint8Array || raw instanceof Uint16Array) || raw.length!==area.width*area.height)
+      throw new AppError("PS_MASK","当前蒙版精度不支持画笔。");
+    data=raw.slice();
+  } finally {image?.dispose();}
+  let selection:Uint8Array|undefined;
+  if(snapshot.selection){
+    const result=await ps.imaging.getSelection({documentID:doc.id,sourceBounds});
+    const mask=result.imageData;
+    try {
+      if(!mask)throw new AppError("PS_SELECTION","未读取到选区。");
+      selection=placePixels(await mask.getData({chunky:true,fullRange:true}),mask.width,mask.height,mask.components,
+        result.sourceBounds?bounds(result.sourceBounds):area,area,true);
+    } finally {mask?.dispose();}
+  }
+  const alpha=strokeCoverage(a as Brush,area,selection);
+  const target=a.value*(data instanceof Uint16Array?257:1);
+  let edited=0;
+  for(let i=0;i<data.length;i++){
+    const next=Math.round(data[i]+(target-data[i])*alpha[i]);
+    if(next!==data[i]){edited++;data[i]=next;}
+  }
+  if(edited){
+    const patch=await ps.imaging.createImageDataFromBuffer(data,{width:area.width,height:area.height,components:1,
+      colorSpace:"Grayscale",colorProfile:"Gray Gamma 2.2",chunky:false,fullRange:true});
+    try {await ps.imaging.putLayerMask({...ids,imageData:patch,replace:false,targetBounds:{left:area.x,top:area.y}});}
+    finally {patch.dispose();}
+  }
+  return {layerId:layer.id,area,edited};
+}
+
+async function transform(ps:any,doc:any,a:Args) {
+  if(doc.selection.bounds)throw new AppError("PS_SELECTION","图层变换前请先取消选区。");
+  let layer=getLayer(doc,a.layerId);
+  if(a.duplicate!==false)layer=await layer.duplicate();
+  else layer=await ensureUnlockedLayer(ps,doc,layer);
+  await select(ps,layer.id);
+  if(a.name)layer.name=a.name;
+  await play(ps,transformCommand(a));
+  return {layerId:layer.id,bounds:bounds(layer.bounds),duplicated:a.duplicate!==false};
+}
+
+async function perspective(ps:any,doc:any,a:Args) {
+  const snapshot=inspectDocument(doc,"");
+  const area=perspectiveBounds(snapshot,a as Perspective);
+  if(enumKey(ps.constants?.DocumentMode,doc.mode)!=="rgb" ||
+      ![8,16,"bitDepth8","bitDepth16"].includes(doc.bitsPerChannel))
+    throw new AppError("PS_DEPTH","局部透视变形需要 RGB 8 位或 16 位文档。");
+  let readSnapshot=snapshot;
+  if(a.layerId!==undefined){
+    const target=getLayer(doc,a.layerId);
+    readSnapshot={...snapshot,layerIds:[target.id]};
+  }
+  const capture=await readPixelRegion(ps,doc,readSnapshot,{
+    kind:a.layerId!==undefined?"layer":"document",range:"document",mask:"none",
+  },a.source,true);
+  const input={width:a.source.width,height:a.source.height,pixels:capture.image,pixels16:capture.image16};
+  const projected=projectPatch(input,a as Perspective,area);
+  const name=a.name||"Work · 透视变形";
+  const top=doc.layers[0];
+  const layer=await doc.createLayer({name});
+  if(top && doc.layers[0].id!==layer.id)await layer.move(top,ps.constants.ElementPlacement.PLACEBEFORE);
+  await putDocumentPixels(ps,doc,layer.id,projected,area);
+  return {layerId:layer.id,name,source:a.source,area};
+}
+
+async function separateFrequencies(ps:any,doc:any,a:Args) {
+  if(doc.selection.bounds)throw new AppError("PS_SELECTION","分频前请先取消选区。");
+  if(enumKey(ps.constants?.DocumentMode,doc.mode)!=="rgb" || ![8,16,"bitDepth8","bitDepth16"].includes(doc.bitsPerChannel))
+    throw new AppError("PS_DEPTH","分频需要 RGB 8 位或 16 位文档。");
+  const low=await stampVisibleLayer(ps,doc,"Work · 低频色调");
+  const high=await low.duplicate();
+  high.name="Work · 高频纹理";
+  await select(ps,low.id);
+  await play(ps,{_obj:"gaussianBlur",radius:{_unit:"pixelsUnit",_value:a.radius}});
+  await select(ps,high.id);
+  await play(ps,frequencyCommand(low.id,[16,"bitDepth16"].includes(doc.bitsPerChannel)));
+  high.blendMode=ps.constants.BlendMode.LINEARLIGHT;
+  return {layerIds:[high.id,low.id],highId:high.id,lowId:low.id,radius:a.radius};
+}
+
 // Snapshot descendants too: promoting an existing child to the root is not creation.
 function layerIds(layers: any[], ids: number[] = []) {
   for (const layer of layers) {
@@ -1276,78 +1531,101 @@ export async function uxpAgentAction(
   expectedDocId?: number,
   localFileSystem?: any,
 ) {
-  if (posterActions.has(action)) validateTool("ps_" + action, args);
-  return photoshop.core.executeAsModal(async (context: any) => {
-    const run = async () => {
-      // History commands operate on the current history state itself. Suspending
-      // history around snapshot selection would invalidate the state being restored.
-      if (action === "snapshot_restore") {
-        if (expectedDocId !== undefined && args.documentId !== expectedDocId) throw changed();
-        return restoreSnapshot(photoshop, args);
-      }
-      if (action === "list_actions") return listActions(photoshop);
-      const app = photoshop.app;
-      if (action === "list_fonts") return listFonts(photoshop, args);
-      const doc = app.documents.length ? app.activeDocument : null;
-      if (action === "document" && ["create", "listDocuments", "switchDocument"].includes(String(args.action)))
-        return documentAction(photoshop, doc, args);
-      if (expectedDocId !== undefined && doc?.id !== expectedDocId) throw changed();
-      if (action === "batch_play" && args.readOnly) return batchPlay(photoshop, doc, args);
-      if (!doc) {
-        if (action === "snapshot_create") return null;
-        throw new AppError("PS_DOCUMENT", "请先打开 Photoshop 文档。");
-      }
-      if (action === "snapshot_create") {
-        const { snapshotName } = args;
-        await play(photoshop, {
-          _obj: "make",
-          _target: [{ _ref: "snapshotClass" }],
-          from: { _ref: "historyState", _property: "currentHistoryState" },
-          name: snapshotName,
-        });
-        return { documentId: doc.id, documentName: doc.title ?? doc.name, snapshotName, layerIds: layerIds(doc.layers) };
-      }
-      if (action === "scene_inspect") return inspectScene(photoshop, doc);
-      if (action === "capture_preview") return preview(photoshop, doc, args);
-      if (action === "export_document") return exportDocument(photoshop, doc, args, localFileSystem);
-      const operations: Record<string, (ps: any, doc: any, a: Args) => Promise<any>> = {
-        group_turn: groupTurn,
-        add_adjustment_layer: addAdjustment, edit_adjustment_layer: editAdjustment,
-        camera_raw: cameraRaw, apply_filter: applyFilter, play_action: playAction,
-        selection_mask: selectionMask, layer_style: layerStyle, match_color: matchColor,
-        edit_text_layer: editText, manage_layer: manageLayer, batch_layers: batchLayers,
-        document: documentAction, create_shape: createShape, batch_play: batchPlay,
-        place_image: (ps, doc, a) => placeImage(ps, doc, a, localFileSystem),
-      };
-      const mutate = Object.prototype.hasOwnProperty.call(operations, action) && operations[action];
-      if (!mutate) throw new AppError("PS_BRIDGE", "未知的 Agent 操作。");
-      const { hostControl } = context;
-      const history = await hostControl.suspendHistory({ documentID: doc.id, name: historyName });
+  if (directActions.has(action) || posterActions.has(action) || action === "capture_preview" || action === "selection_mask")
+    validateTool("ps_" + action, args);
+  let failure: unknown;
+  try {
+    return await photoshop.core.executeAsModal(async (context: any) => {
       try {
-        const result = await mutate(photoshop, doc, args);
-        if (action === "batch_play" && app.activeDocument?.id !== doc.id) throw changed();
-        if (context.isCancelled) throw new AppError("PS_CANCELLED", "Photoshop 操作已取消。");
-        await hostControl.resumeHistory(history, true);
-        return result;
-      } catch (error) {
+        const run = async () => {
+          // History commands operate on the current history state itself. Suspending
+          // history around snapshot selection would invalidate the state being restored.
+          if (action === "snapshot_restore") {
+            if (expectedDocId !== undefined && args.documentId !== expectedDocId) throw changed();
+            if (args.activeOnly && photoshop.app.activeDocument?.id !== args.documentId) throw changed();
+            return restoreSnapshot(photoshop, args);
+          }
+          if (action === "list_actions") return listActions(photoshop);
+          const app = photoshop.app;
+          if (action === "list_fonts") return listFonts(photoshop, args);
+          const doc = app.documents.length ? app.activeDocument : null;
+          if (action === "document" && ["create", "listDocuments", "switchDocument"].includes(String(args.action)))
+            return documentAction(photoshop, doc, args);
+          if (expectedDocId !== undefined && doc?.id !== expectedDocId) throw changed();
+          if (action === "batch_play" && args.readOnly) return batchPlay(photoshop, doc, args);
+          if (!doc) {
+            if (action === "snapshot_create") return null;
+            throw new AppError("PS_DOCUMENT", "请先打开 Photoshop 文档。");
+          }
+          if (action === "snapshot_create") {
+            const { snapshotName } = args;
+            await play(photoshop, {
+              _obj: "make",
+              _target: [{ _ref: "snapshotClass" }],
+              from: { _ref: "historyState", _property: "currentHistoryState" },
+              name: snapshotName,
+            });
+            return { documentId: doc.id, documentName: doc.title ?? doc.name, snapshotName, layerIds: layerIds(doc.layers) };
+          }
+          if (action === "scene_inspect") return inspectScene(photoshop, doc);
+          if (action === "capture_preview") return preview(photoshop, doc, args);
+          if (action === "sample_colors") return localBrush(photoshop,doc,args);
+          if (action === "export_document") return exportDocument(photoshop, doc, args, localFileSystem);
+          const operations: Record<string, (ps: any, doc: any, a: Args) => Promise<any>> = {
+            group_turn: groupTurn,
+            retouch:localBrush, mask_brush:maskBrush, transform, perspective, frequency_separation:separateFrequencies,
+            add_adjustment_layer: addAdjustment, edit_adjustment_layer: editAdjustment,
+            camera_raw: cameraRaw, apply_filter: applyFilter, play_action: playAction,
+            selection_mask: selectionMask, layer_style: layerStyle, match_color: matchColor,
+            edit_text_layer: editText, manage_layer: manageLayer, batch_layers: batchLayers,
+            document: documentAction, create_shape: createShape, batch_play: batchPlay,
+            place_image: (ps, doc, a) => placeImage(ps, doc, a, localFileSystem),
+          };
+          const mutate = Object.prototype.hasOwnProperty.call(operations, action) && operations[action];
+          if (!mutate) throw new AppError("PS_BRIDGE", "未知的 Agent 操作。");
+          const { hostControl } = context;
+          const history = await hostControl.suspendHistory({ documentID: doc.id, name: historyName });
+          try {
+            const result = await mutate(photoshop, doc, args);
+            if (action === "batch_play" && app.activeDocument?.id !== doc.id) {
+              try {
+                const origin = Array.from((app.documents ?? []) as any[]).find((d) => d.id === doc.id);
+                if (origin) app.activeDocument = origin;
+              } catch { /* fallback to error below */ }
+              throw new AppError(
+                "PS_AGENT",
+                "ps_batch_play 不能切换活动文档，请先用 ps_document(switchDocument) 切换，或改用支持跨文档的专用工具。",
+              );
+            }
+            if (context.isCancelled) throw new AppError("PS_CANCELLED", "Photoshop 操作已取消。");
+            await hostControl.resumeHistory(history, true);
+            return result;
+          } catch (error) {
+            try {
+              await hostControl.resumeHistory(history, false);
+            } catch {
+              throw new AppError("PS_ROLLBACK", "本次操作未能撤销，请检查图层或回退到本轮基线。");
+            }
+            throw error;
+          }
+        };
+        const app = photoshop.app;
+        if (action !== "group_turn" || app.activeDocument?.id === expectedDocId) return await run();
+        const previous = app.activeDocument;
+        const target = Array.from(app.documents as any[]).find(doc => doc.id === expectedDocId);
+        if (!target) throw changed();
         try {
-          await hostControl.resumeHistory(history, false);
-        } catch {
-          throw new AppError("PS_ROLLBACK", "本次操作未能撤销，请检查图层或回退到本轮基线。");
+          app.activeDocument = target;
+          return await run();
+        } finally {
+          if (previous) app.activeDocument = previous;
         }
+      } catch (error) {
+        failure = error;
         throw error;
       }
-    };
-    const app = photoshop.app;
-    if (action !== "group_turn" || app.activeDocument?.id === expectedDocId) return run();
-    const previous = app.activeDocument;
-    const target = Array.from(app.documents as any[]).find(doc => doc.id === expectedDocId);
-    if (!target) throw changed();
-    try {
-      app.activeDocument = target;
-      return await run();
-    } finally {
-      if (previous) app.activeDocument = previous;
-    }
-  }, { commandName: historyName });
+    }, { commandName: historyName });
+  } catch (error) {
+    throw failure ?? error;
+  }
 }

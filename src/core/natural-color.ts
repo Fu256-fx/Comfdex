@@ -1,9 +1,9 @@
 import type { ColorSample } from "../vendor/natural-color/algorithm.js";
-import type { Bounds } from "../types";
+import type { Bounds, PsBlendMode } from "../types";
 import type { RgbaImage } from "./image-result";
 
 export interface NaturalColorSettings {
-  mode: "precisionCurves" | "actionLayers";
+  mode: "precisionCurves" | "actionLayers" | "deepMatch";
   colorStrength: number;
   toneStrength: number;
   atmosphere: number;
@@ -28,7 +28,10 @@ export function normalizeNaturalColorSettings(
       ? Math.round(Math.max(0, Math.min(100, raw[key]!)))
       : DEFAULT_NATURAL_COLOR_SETTINGS[key];
   return {
-    mode: raw.mode === "actionLayers" ? "actionLayers" : "precisionCurves",
+    mode:
+      raw.mode === "actionLayers" || raw.mode === "deepMatch"
+        ? raw.mode
+        : "precisionCurves",
     colorStrength: percent("colorStrength"),
     toneStrength: percent("toneStrength"),
     atmosphere: percent("atmosphere"),
@@ -37,6 +40,7 @@ export function normalizeNaturalColorSettings(
 }
 export interface NaturalColorReference {
   sample?: ColorSample;
+  sourceBounds?: Bounds;
   reason?: string;
 }
 export function colorSample(image: RgbaImage, mask?: Uint8Array): ColorSample {
@@ -52,19 +56,50 @@ export function colorSample(image: RgbaImage, mask?: Uint8Array): ColorSample {
       const from = pixel * 4;
       const to = (y * width + x) * 4;
       const opacity = (image.pixels[from + 3] * (mask?.[pixel] ?? 255)) / 255;
-      data[to + 3] = Math.round(opacity);
-      if (opacity >= 220) data.set(image.pixels.subarray(from, from + 3), to);
+      // A frozen cloud sample may also be used for deep matching. Never
+      // expose discarded RGB as a valid semi-transparent black pixel.
+      if (opacity >= 220) {
+        data[to + 3] = Math.round(opacity);
+        data.set(image.pixels.subarray(from, from + 3), to);
+      }
     }
   }
   return { data, width, height, components: 4 };
 }
 
+export function hasReferenceColorVariation(
+  sample: ColorSample,
+  minAlpha = 220,
+): boolean {
+  let first: number | undefined;
+  for (
+    let offset = 0;
+    offset < sample.data.length;
+    offset += sample.components
+  ) {
+    const r = sample.data[offset],
+      g = sample.data[offset + 1],
+      b = sample.data[offset + 2];
+    if (
+      (sample.components > 3 && sample.data[offset + 3] < minAlpha) ||
+      Math.min(r, g, b) < 10 ||
+      Math.max(r, g, b) > 245
+    )
+      continue;
+    const color = (r << 16) | (g << 8) | b;
+    if (first === undefined) first = color;
+    else if (color !== first) return true;
+  }
+  return false;
+}
+
 export function referenceFromPixels(
   image: RgbaImage,
   mask?: Uint8Array,
+  sourceBounds?: Bounds,
 ): NaturalColorReference {
   return image.width >= 32 && image.height >= 32
-    ? { sample: colorSample(image, mask) }
+    ? { sample: colorSample(image, mask), sourceBounds }
     : { reason: "回传区域宽高小于 32 像素" };
 }
 export interface NaturalColorResult {
@@ -74,7 +109,15 @@ export interface NaturalColorResult {
   mode?: NaturalColorSettings["mode"];
   curveAdjustment?: { color: number; tone: number };
 }
+export interface ResultLayerInput {
+  image: RgbaImage;
+  name: string;
+  blendMode?: PsBlendMode;
+  opacity?: number;
+}
 export interface ResultWriteOptions {
+  blendMode?: PsBlendMode;
+  opacity?: number;
   naturalColor?: boolean;
   naturalColorSettings?: NaturalColorSettings;
   colorReference?: NaturalColorReference;

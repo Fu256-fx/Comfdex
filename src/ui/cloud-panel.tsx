@@ -36,7 +36,7 @@ export function CloudPanel({
   writing: string[];
   writeCloud: (job: CloudJob) => Promise<CloudWriteReceipt>;
   onJob: (value: CloudJob) => void;
-  openSettings: (serviceId?: string) => void;
+  openSettings: (serviceId?: string, tab?: "network") => void;
   saveSelection: (key: string) => Promise<void>;
 }) {
   const models = new ApiCenter(state.apiServices).modelsFor("image-generate");
@@ -275,9 +275,10 @@ export function CloudPanel({
             </span>
             <button
               className="text-button"
-              onClick={() => openSettings(selected?.service.id)}
+              onClick={() => state.config.localOnly && selected && configured
+                ? openSettings(undefined, "network") : openSettings(selected?.service.id)}
             >
-              {!selected ? "添加连接" : "配置"}
+              {!selected ? "添加连接" : state.config.localOnly && configured ? "网络设置" : "配置"}
               <Icon name="arrow" size={12} />
             </button>
           </div>

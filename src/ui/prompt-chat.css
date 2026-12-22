@@ -102,6 +102,7 @@
 }
 .agent-continue-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 6px 8px;
@@ -111,6 +112,11 @@
   background: rgba(var(--cd-accent-rgb), .08);
   font-size: var(--cd-text-xs);
   color: var(--cd-text-secondary);
+}
+.agent-continue-bar > span {
+  flex: 1 1 140px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .agent-continue-btn {
   margin-left: auto;
@@ -616,7 +622,15 @@
   color: var(--cd-yellow);
 }
 
+.chat-skill-chips {
+  display: flex;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
 .chat-skill-chip {
+  flex: none;
+  max-width: calc(100% - 6px);
+
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -629,6 +643,12 @@
   animation: reveal-down 180ms var(--cd-ease-snappy) backwards;
 }
 
+.chat-skill-chip span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-skill-chip .icon-button, .chat-skill-chip svg { flex: none; }
 .chat-skill-chip .icon-button {
   width: 20px;
   height: 20px;
@@ -776,6 +796,17 @@
   margin-left: auto;
 }
 
+.chat-skills-done { margin-left: auto; display: flex; gap: 6px; white-space: nowrap; }
+.chat-drawer-heading .chat-skills-done + .icon-button { margin-left: 0; }
+.skill-order {
+  display: inline-block;
+  padding: 1px 5px;
+  margin-right: 6px;
+  border-radius: var(--cd-radius-pill);
+  background: var(--cd-blue);
+  color: white;
+  font-size: var(--cd-text-xs);
+}
 .chat-drawer-scroll {
   flex: 1;
   min-height: 0;
@@ -945,6 +976,7 @@
 }
 
 .chat-skill-use strong {
+  overflow-wrap: anywhere;
   font-size: var(--cd-text-sm);
   font-weight: 600;
 }

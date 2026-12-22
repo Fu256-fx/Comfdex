@@ -39,6 +39,7 @@ assert.ok(files["Comfdex/updater/ComfdexUpdater.exe"]?.length > 1024);
 assert.ok(files["Comfdex/updater/ComfdexUpdater.exe.config"]?.length);
 assert.ok(files["Comfdex/runtime/ComfdexSdpppRuntime.exe"]?.length > 1024);
 assert.ok(files["Comfdex/runtime/runtime.js"]?.length);
+assert.ok(files["Comfdex/runtime/native-window.js"]?.length);
 assert.ok(files["Comfdex/cli/ComfdexCliBridge.exe"]?.length > 1024);
 
 const instructions = [
@@ -53,7 +54,13 @@ const instructions = [
   "",
   "支持 Photoshop 2025 / 26.0 及以上，宿主需支持本地 UXP WebView。",
   "首次使用：在 Comfdex 设置中填写正在运行的 ComfyUI 地址，连接后读取并选择对应工作流。",
-  "此包包含 Photoshop 插件运行文件；ComfyUI、模型和工作流沿用用户已有安装。",
+  "ComfyUI、模型和工作流沿用本机安装。",
+  "",
+  "通过 CLI 使用 Chat 和 Work",
+  "1. 在「设置 → 网络」选择独立代理，填写自己的 HTTP 或混合代理地址，测试后保存。",
+  "2. 在「本地 CLI」启用并选择已登录的 CLI，或使用「安装并启用」。",
+  "3. 选择自动获取的模型并保存。也可点击「获取模型」刷新，或手动填写模型 ID。",
+  "4. 在 Chat 或 Work 里选择模型和思考强度。CLI 代理不可用时会停止调用。",
   "",
   "已有旧版本",
   "请备份并移走旧的 Comfdex 插件目录，再放入本包的 Comfdex 文件夹，避免同时加载两个副本。",

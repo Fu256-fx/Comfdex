@@ -5,7 +5,7 @@ import { defaultImageInput, encodePng, to8BitPixels } from "../core/image-input"
 import { decodePng, prepareResult } from "../core/image-result";
 import {
   CHAT_CACHE_FILE,
-  CHAT_IMAGE_SIDE,
+  CHAT_IMAGE_SIDE, CHAT_IMAGE_BYTES, CHAT_IMAGE_PIXELS, chatImageSize,
   chatImageName,
   emptyChatCache,
   validateChatCache,
@@ -98,7 +98,7 @@ export class ChatCache {
     const bytes = new Uint8Array(
       await file.read({ format: this.storage.formats.binary }),
     );
-    if (bytes.length > 18 * 1024 * 1024)
+    if (bytes.length > CHAT_IMAGE_BYTES)
       throw new AppError("CHAT_IMAGE", "附图过大，请重新读取选区。");
     return `data:image/png;base64,${encodeBase64(bytes)}`;
   }
@@ -111,13 +111,8 @@ export class ChatCache {
         const { image, document, region } = await readInput(
           photoshop, sessionId, { ...defaultImageInput(), mask: "none" },
         );
-        const scale = Math.min(1, CHAT_IMAGE_SIDE / Math.max(region.width, region.height));
-        const size = {
-          x: 0, y: 0,
-          width: Math.max(1, Math.round(region.width * scale)),
-          height: Math.max(1, Math.round(region.height * scale)),
-        };
-        const pixels = scale === 1 ? image : prepareResult({
+        const size = { x: 0, y: 0, ...chatImageSize(region.width, region.height) };
+        const pixels = size.width === region.width && size.height === region.height ? image : prepareResult({
           width: region.width, height: region.height, pixels: image,
         }, size, size).pixels;
         return this.saveCapture(document, pixels, size.width, size.height);
@@ -137,10 +132,6 @@ export class ChatCache {
                 width: snapshot.width,
                 height: snapshot.height,
               };
-              const scale = Math.min(
-                1,
-                CHAT_IMAGE_SIDE / Math.max(region.width, region.height),
-              );
               const result = await photoshop.imaging.getPixels({
                 documentID: snapshot.id,
                 sourceBounds: {
@@ -149,10 +140,7 @@ export class ChatCache {
                   right: region.x + region.width,
                   bottom: region.y + region.height,
                 },
-                targetSize: {
-                  width: Math.max(1, Math.round(region.width * scale)),
-                  height: Math.max(1, Math.round(region.height * scale)),
-                },
+                targetSize: chatImageSize(region.width, region.height),
                 colorSpace: "RGB",
                 colorProfile: "sRGB IEC61966-2.1",
                 componentSize: -1,
@@ -191,6 +179,7 @@ export class ChatCache {
   }
   private async saveCapture(document: DocumentRef, pixels: Uint8Array, width: number, height: number) {
     const bytes = encodePng(pixels, width, height, 4);
+    if (bytes.length > CHAT_IMAGE_BYTES) throw new AppError("CHAT_IMAGE", "附图超过 18 MB，请缩小选区。");
     const name = `comfdex-chat-${createUuid()}.png`;
     await this.cache.write(bytes, name);
     return {
@@ -224,7 +213,7 @@ export class ChatCache {
       try {
         bytes = decodeBase64(
           value.dataUrl.slice(prefix.length),
-          12 * 1024 * 1024,
+          CHAT_IMAGE_BYTES,
         );
         if (bytes.length < 33) throw new Error();
         const header = new DataView(
@@ -234,7 +223,8 @@ export class ChatCache {
         );
         if (
           header.getUint32(16) > CHAT_IMAGE_SIDE ||
-          header.getUint32(20) > CHAT_IMAGE_SIDE
+          header.getUint32(20) > CHAT_IMAGE_SIDE ||
+          header.getUint32(16) * header.getUint32(20) > CHAT_IMAGE_PIXELS
         )
           throw new Error();
         ({ width, height } = decodePng(bytes));

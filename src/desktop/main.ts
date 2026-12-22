@@ -1,12 +1,14 @@
-import { app, BrowserWindow, ipcMain, net } from "electron";
+import { app, BrowserWindow, ipcMain, net, screen, session } from "electron";
+import { randomUUID } from "node:crypto";
 import type { IpcMainInvokeEvent } from "electron";
 import { mkdir, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { PLUGIN_VERSION } from "../core/updates";
-import { closeSdpppRuntimes, handleHostMessage } from "../host/index";
-import { waitForWorkflowRuntimes } from "./platform";
+import { closeNativeWindow, closeNetwork, closeSdpppRuntimes, handleHostMessage } from "../host/index";
+import { isNativeWindowUrl, isStudioPath, nativeWindowOrigin } from "../core/native-window-target";
+import { useDesktopNativeWindow, waitForWorkflowRuntimes } from "./platform";
 import { atomicWrite } from "./storage";
 
 app.setName("Comfdex Desktop");
@@ -26,6 +28,112 @@ const THEME_PALETTES: Record<string, { color: string; symbolColor: string; backg
   harness: { color: "#16171a", symbolColor: "#f1f3f6", background: "#111214" },
 };
 
+useDesktopNativeWindow(async ({ origin, studioPath, title, windowSize, theme }, receive, closed) => {
+  if (nativeWindowOrigin(origin) !== origin || (studioPath !== undefined && !isStudioPath(studioPath)))
+    throw new Error("ComfyUI 原生窗口地址无效。");
+  const target = origin + (studioPath ?? "/");
+  const runtime = path.join(app.isPackaged ? process.resourcesPath : __dirname, "runtime", "native-window.js");
+  const script = await readFile(runtime, "utf8");
+  const parent = main ?? undefined;
+  const { workArea } = parent ? screen.getDisplayMatching(parent.getBounds()) : screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  const width = Math.min(workArea.width, Math.max(880, windowSize?.width ?? 1280));
+  const height = Math.min(workArea.height, Math.max(580, windowSize?.height ?? 840));
+  const isolated = session.fromPartition(`comfdex-native-${randomUUID()}`, { cache: false });
+  const allowed = (url: string) => isNativeWindowUrl(url, origin);
+  isolated.webRequest.onBeforeRequest((details, callback) => {
+    const localAsset = /^(?:data:|blob:)/.test(details.url) && !["mainFrame", "subFrame"].includes(details.resourceType);
+    callback({ cancel: !localAsset && (!isNativeWindowUrl(details.url, origin, true) ||
+      !["GET", "HEAD", "POST", "PUT", "DELETE"].includes(details.method)) });
+  });
+  isolated.setPermissionCheckHandler(() => false);
+  isolated.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  isolated.setDevicePermissionHandler(() => false);
+  const denyDownload = (event: { preventDefault(): void }) => event.preventDefault();
+  isolated.on("will-download", denyDownload);
+  const child = new BrowserWindow({
+    parent, title, width, height, x: workArea.x + Math.round((workArea.width - width) / 2),
+    y: workArea.y + Math.round((workArea.height - height) / 2),
+    minWidth: Math.min(880, workArea.width), minHeight: Math.min(580, workArea.height),
+    show: false, autoHideMenuBar: true, backgroundColor: theme.background,
+    titleBarStyle: "hidden", titleBarOverlay: { color: theme.background, symbolColor: theme.foreground, height: 35 },
+    webPreferences: {
+      session: isolated, preload: path.join(__dirname, "native-window-preload.cjs"),
+      contextIsolation: true, sandbox: true, nodeIntegration: false, devTools: false,
+    },
+  });
+  const contents = child.webContents;
+  contents.on("before-input-event",(event,input)=>{
+    if(input.type!=="keyDown"||input.isAutoRepeat)return;
+    if(input.key==="F11" || (input.key==="Escape" && child.isFullScreen())){
+      event.preventDefault();
+      child.setFullScreen(!child.isFullScreen());
+    }
+  });
+  let failure: string | undefined;
+  contents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
+  contents.setWindowOpenHandler(() => ({ action: "deny" }));
+  contents.on("will-navigate", (event) => { if (!allowed(event.url)) event.preventDefault(); });
+  contents.on("will-redirect", (event) => { if (!allowed(event.url)) event.preventDefault(); });
+  contents.on("will-frame-navigate", (event) => {
+    if (!allowed(event.url) && (event.isMainFrame || event.url !== "about:blank")) event.preventDefault();
+  });
+  contents.on("will-attach-webview", (event) => event.preventDefault());
+  contents.on("ipc-message", (event, channel, value: unknown) => {
+    if(channel==="comfdex:native-window:fullscreen" && event.senderFrame===contents.mainFrame && allowed(contents.getURL())){
+      child.setFullScreen(!child.isFullScreen());
+      return;
+    }
+    if (channel !== "comfdex:native-window:request" || !event.senderFrame || event.senderFrame !== contents.mainFrame ||
+        !allowed(event.senderFrame.url) || !value || typeof value !== "object") return;
+    try { if (JSON.stringify(value).length <= 8 * 1024 * 1024) receive(value); }
+    catch { /* Ignore messages that cannot cross the JSON bridge. */ }
+  });
+  contents.on("dom-ready", () => {
+    if (!allowed(contents.getURL())) return;
+    void contents.executeJavaScript(script).catch((error: Error) => {
+      if (!allowed(contents.getURL()) || child.isDestroyed()) return;
+      failure = error.message;
+      child.destroy();
+    });
+  });
+  contents.on("render-process-gone", (_event, details) => {
+    failure = `ComfyUI 窗口已退出（${details.reason}）。`;
+    if (!child.isDestroyed()) child.destroy();
+  });
+  child.on("page-title-updated", (event) => event.preventDefault());
+  child.once("ready-to-show", () => child.show());
+  child.once("closed", () => {
+    isolated.removeListener("will-download", denyDownload);
+    // Block residual service-worker traffic in the partition between windows.
+    isolated.webRequest.onBeforeRequest((_details, callback) => callback({ cancel: true }));
+    closed(failure);
+  });
+  try {
+    await child.loadURL(target);
+  } catch (error) {
+    failure = error instanceof Error ? error.message : String(error);
+    if (!child.isDestroyed()) child.destroy();
+    throw error;
+  }
+  return {
+    send: (message: { type?: string; theme?: { background: string; foreground?: string } }) => {
+      if (child.isDestroyed() || !allowed(contents.getURL())) return;
+      if (message.type === "theme" && message.theme) {
+        child.setBackgroundColor(message.theme.background);
+        child.setTitleBarOverlay({ color: message.theme.background, symbolColor: message.theme.foreground, height: 35 });
+      }
+      contents.send("comfdex:native-window:message", message);
+    },
+    focus: () => {
+      if (child.isDestroyed()) return;
+      if (child.isMinimized()) child.restore();
+      child.show();
+      child.focus();
+    },
+    close: () => { if (!child.isDestroyed()) child.destroy(); },
+  };
+});
+
 function fromMainFrame(
   event: Pick<IpcMainInvokeEvent, "sender" | "senderFrame">,
   target: BrowserWindow | null,
@@ -44,6 +152,12 @@ ipcMain.on("comfdex:host", (event, message) => {
   });
 });
 
+ipcMain.handle("comfdex:fullscreen", (event, enabled:unknown)=>{
+  const target=main;
+  if (!fromMainFrame(event,target)||typeof enabled!=="boolean")throw Error("全屏请求无效。");
+  target.setFullScreen(enabled);
+});
+
 ipcMain.handle("comfdex:always-on-top", (event, value?: unknown) => {
   const target = main;
   if (!fromMainFrame(event, target))
@@ -54,7 +168,7 @@ ipcMain.handle("comfdex:always-on-top", (event, value?: unknown) => {
     const file = windowSettingsFile();
     await mkdir(path.dirname(file), { recursive: true });
     await atomicWrite(file, JSON.stringify({ alwaysOnTop: value }));
-    if (!target.isDestroyed()) target.setAlwaysOnTop(value);
+    if (!target.isDestroyed()) target.setAlwaysOnTop(value, "normal");
     return value;
   });
   windowWrites = update.then(() => {}, () => {});
@@ -154,6 +268,7 @@ async function openWindow() {
       sandbox: true,
     },
   });
+  if (alwaysOnTop) main.setAlwaysOnTop(true, "normal");
   const webContents = main.webContents;
   webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   webContents.on("will-navigate", (event) => event.preventDefault());
@@ -181,7 +296,7 @@ if (app.requestSingleInstanceLock()) {
     event.preventDefault();
     if (quitting) return;
     quitting = true;
-    void closeSdpppRuntimes().then(waitForWorkflowRuntimes).finally(() => {
+    void Promise.all([closeNetwork(), closeSdpppRuntimes(), closeNativeWindow()]).then(waitForWorkflowRuntimes).finally(() => {
       runtimesClosed = true;
       app.quit();
     });

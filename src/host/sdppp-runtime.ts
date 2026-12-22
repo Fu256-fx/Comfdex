@@ -18,6 +18,21 @@ type NativeCall = (
   payload: unknown,
 ) => Promise<unknown>;
 
+/** Stage both companion modes in the UXP-approved temporary launcher path. */
+export async function stageClientRuntime(storage: any, plugin: any, token: string, windowMode = false) {
+  const temp = await storage.localFileSystem.getTemporaryFolder();
+  const directory = await temp.createFolder(`comfdex-sdppp-${token}`);
+  const messages = await directory.createFolder("messages");
+  const binaries = { format: storage.formats.binary };
+  const names = windowMode ? [...assets.filter((name) => name !== "runtime.js"), "native-window.js"] : assets;
+  for (const name of names) {
+    const source = await plugin.getEntry(`runtime/${name}`);
+    const target = await directory.createFile(name);
+    await target.write(await source.read(binaries), binaries);
+  }
+  return { directory, messages, executable: await directory.getEntry(helper) };
+}
+
 class ClientSession {
   private readonly token = createUuid();
   private sequence = 0;
@@ -44,15 +59,9 @@ class ClientSession {
   ) {}
 
   async start(storage: any, shell: any, plugin: any): Promise<void> {
-    const temp = await storage.localFileSystem.getTemporaryFolder();
-    this.directory = await temp.createFolder(`comfdex-sdppp-${this.token}`);
-    this.messages = await this.directory.createFolder("messages");
-    const binaries = { format: storage.formats.binary };
-    for (const name of assets) {
-      const source = await plugin.getEntry(`runtime/${name}`);
-      const target = await this.directory.createFile(name);
-      await target.write(await source.read(binaries), binaries);
-    }
+    const staged = await stageClientRuntime(storage, plugin, this.token);
+    this.directory = staged.directory;
+    this.messages = staged.messages;
     const origin = new URL(this.url);
     origin.hostname = "127.0.0.1";
     const request = await this.directory.createFile("request.json");
@@ -62,8 +71,8 @@ class ClientSession {
     this.lease = await this.directory.createFile("lease");
     await this.renew();
     if (this.closed) throw new AppError("SDPPP_RUNTIME", "工作流环境已关闭。");
-    const executable = await this.directory.getEntry(helper);
-    const failure = await shell.openPath(
+    const executable = staged.executable;
+    const failure = shell.launchJob ? await shell.launchJob(this.directory, "启动本机工作流环境") : await shell.openPath(
       executable.nativePath,
       "启动 Comfdex 自带的 SDPPP 工作流环境，读取当前连接的本机 ComfyUI。",
     );

@@ -39,7 +39,7 @@ export function hasComfdexDeclaration(value: any): boolean {
   return (
     !!descriptor &&
     typeof descriptor === "object" &&
-    ("controls" in descriptor || "profiles" in descriptor)
+    ("controls" in descriptor || "profiles" in descriptor || "preview" in descriptor)
   );
 }
 

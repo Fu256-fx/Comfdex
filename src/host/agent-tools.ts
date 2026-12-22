@@ -166,7 +166,107 @@ const documentFields = {
   flatten: [],
 };
 
+const localToolArgs = object({
+  toolId: str,
+  presetId: str,
+  workflowPath: str,
+  profileId: str,
+  prompt: str,
+  params: str,
+  fullReference: bool,
+  layered: bool,
+  referenceImages: {
+    type: "object",
+    additionalProperties: true,
+    description:
+      "次级参考图映射：键为参数名或 nodeId.field（如 2.image、衣服参考图，或 default 指首个次级图片口），值为本地绝对图片路径、ComfyUI input 文件名，或 ps:document / ps:layer:<layerId>",
+  },
+});
+const pixelPoint = object({x:num(0,300000,"integer"), y:num(0,300000,"integer")}, "x", "y");
+const relightLight = object({
+  type: choose("point", "area", "directional", "spot"),
+  x: num(0, 1),
+  y: num(0, 1),
+  z: num(0.05, 3),
+  targetX: num(0, 1),
+  targetY: num(0, 1),
+  intensity: num(0, 3),
+  color: hex,
+  radius: num(0.1, 4),
+  spotAngle: num(5, 85),
+  spotBlend: num(0, 1),
+  areaSize: num(0.1, 2),
+  azimuth: num(-180, 180),
+  elevation: num(-60, 85),
+  skyMix: num(0, 1),
+  specular: num(0, 1),
+  roughness: num(0.05, 1),
+});
+const eyeMarker = object(
+  { x: num(0, 1), y: num(0, 1), radius: num(0.005, 0.15) },
+  "x",
+  "y",
+  "radius",
+);
+const catchlightField = object({
+  shape: choose("off", "auto", "round", "box"),
+  brightness: num(0, 2),
+  size: num(0.05, 1),
+  softness: num(0, 1),
+});
+const glowPin = array(num(-1, 1), 3, 3);
+const brushFields = {
+  points: array(pixelPoint,1,128), radius:num(1,600,"integer"),
+  hardness:percent, opacity:num(1,100), separate:bool,
+};
 const definitions: Record<string, [string, string, Field]> = {
+  ps_tool_catalog: [
+    "查找可用工具",
+    "按关键词查 Photoshop 与 Comfdex 全部工具名及用途。传 toolName 查询参数定义和示例，支持查询 ps_batch_play 的原生命令示例。",
+    object({query:str, toolName:str}),
+  ],
+  ps_checkpoint: [
+    "设置与还原修图检查点",
+    "create 在当前文档创建本轮检查点，restore 传返回的 checkpointId 回退到此处。仅在确认需要撤销自己本轮操作且文档未被用户修改时还原。不会撤回导出文件和外部任务。",
+    object({action:choose("create","restore"),checkpointId:id},"action"),
+  ],
+  ps_sample_colors: [
+    "多点取色",
+    "从可见合成图读取原画布像素坐标的 sRGB 色值和透明度，radius 为平均取样半径。支持一次传入最多 32 个跨全图任意位置的坐标（自动分块采样，无需拆成多次单点调用）。",
+    object({points:array(pixelPoint,1,32),radius:num(0,64,"integer")},"points"),
+  ],
+  ps_retouch: [
+    "局部精修画笔",
+    "采样可见合成图并输出独立修图层，已有选区限制笔触。points 用原画布整数像素坐标，连续绘制或 separate=true 分开点涂。radius 为像素半径，hardness 和 opacity 为百分比。paint 传 colorHex，clone 仿制、heal 纹理修复传首点对应的 source，spotHeal 单点自动找邻近纹理。dodge 减淡、burn 加深。push 只传起点终点，pinch 收缩、bloat 膨胀只传中心点。smooth 柔化、sharpen 锐化和收缩膨胀可传 strength。操作后检查局部。",
+    object({...brushFields,mode:choose("paint","dodge","burn","clone","heal","spotHeal","smooth","sharpen","push","pinch","bloat"),
+      colorHex:hex,source:pixelPoint,strength:num(1,100),name:str},"mode","points","radius"),
+  ],
+  ps_mask_brush: [
+    "蒙版画笔",
+    "仅在指定图层已有的像素蒙版局部绘制。value 0 隐藏、255 显示。原画布整数像素坐标，radius 单位为像素，hardness 与 opacity 为百分比。保留笔触外蒙版和选区。",
+    object({...brushFields,layerId:id,value:num(0,255,"integer")},"layerId","value","points","radius"),
+  ],
+  ps_transform: [
+    "图层自由变换",
+    "按图层中心变换。angle 为角度，percentX/Y 为百分比，dx/dy 为像素，flipX/Y 为翻转。默认在副本操作，duplicate=false 修改原层。有选区时请先确认并取消。",
+    object({layerId:id,duplicate:bool,name:str,angle:num(-360,360),percentX:num(.1,2000),
+      percentY:num(.1,2000),dx:coordinate,dy:coordinate,flipX:bool,flipY:bool},"layerId"),
+  ],
+  ps_perspective: [
+    "局部透视变形",
+    "将可见合成图或指定 layerId 的 source 矩形区域透视映射到 corners 四个画布像素角点（左上、右上、右下、左下凸四边形），输出到新图层。操作后自动复查目标区域。",
+    object({
+      source: object({x: num(0, 300000, "integer"), y: num(0, 300000, "integer"), ...size}, "x", "y", "width", "height"),
+      corners: array(pixelPoint, 4, 4),
+      layerId: id,
+      name: str,
+    }, "source", "corners"),
+  ],
+  ps_frequency_separation: [
+    "高低频分离",
+    "在 RGB 8/16 位无选区文档上盖印可见图，生成低频色调和线性光高频纹理两层。radius 是高斯模糊像素半径，按原图皮肤纹理选取。",
+    object({radius:num(.1,150)},"radius"),
+  ],
   ps_document: [
     "文档操作",
     "创建 RGB 画布、调整画布或图像、裁剪、旋转、列出或切换文档、拼合。create/resizeCanvas/crop 传像素宽高，crop 另传 x/y。resizeImage 只传一边时等比。旋转传 angle 或 flip，切换传 documentId 或唯一名称。solidColor 使用 colorHex。",
@@ -187,8 +287,13 @@ const definitions: Record<string, [string, string, Field]> = {
   ],
   ps_list_fonts: [
     "列出字体",
-    "按字体名、字体家族或 PostScript 名称检索已安装字体，返回 postScriptName 供文字工具使用。",
-    object({ query: str, limit: { ...num(1, 200, "integer"), default: 80 } }),
+    "按字体名、字体家族、PostScript 名或设计风格词（如 宋体、黑体、衬线、无衬线、楷体、手写、等宽）检索本机已安装字体，返回 postScriptName 供文字工具使用。支持 queries 一次传多个 OR 关键词，或逗号分隔 query；默认按字族聚合返回以减少重复。",
+    object({
+      query: str,
+      queries: array(str, 1, 16),
+      limit: { ...num(1, 200, "integer"), default: 80 },
+      groupByFamily: bool,
+    }),
   ],
   ps_create_shape: [
     "创建矢量形状",
@@ -232,29 +337,40 @@ const definitions: Record<string, [string, string, Field]> = {
     object({}),
   ],
   ps_capture_preview: [
-    "读取预览",
-    "默认画布，指定 layerId 看单层，selection=true 看当前选区",
-    object({ layerId: id, selection: bool }),
+    "读取画面与局部细节",
+    "默认画布，layerId 看单层。selection=true 取选区外接框，或用 region 指定画布像素矩形，不改变选区。长边默认 2048，maxSide 最高 2048，不放大小图。返回实际范围、预览尺寸和本轮 previewId，可在修改后用于对比。",
+    object({
+      layerId: id, selection: bool,
+      region: object({x: num(0, 300000, "integer"), y: num(0, 300000, "integer"), ...size}, "x", "y", "width", "height"),
+      maxSide: num(128, 2048, "integer"),
+    }),
+  ],
+  ps_compare_preview: [
+    "对比修图前后",
+    "传修改前 ps_capture_preview 返回的 previewId，重新读取同文档、同图层或合成图的同一像素范围。按先前、当前顺序返回两张预览和变化数据，仅限本轮最近 4 次取图。不会切换历史状态。",
+    object({previewId: id}, "previewId"),
   ],
   ps_match_color: [
     "自动追色",
-    "将目标层匹配参考层或隐藏目标后的合成图，生成剪贴调整层",
+    "将目标层匹配参考层、另一已打开的 Photoshop 文档（传 referenceDocumentId，支持不同尺寸/构图的跨文档全局调色参考，无需导出或置入），或隐藏目标后的合成图，生成可编辑剪贴调整层。mode 支持 precisionCurves（精准曲线，默认）、actionLayers（色彩平衡+亮度对比度）、deepMatch（吻君深度匹配，同文档局部蒙版精修，仅 PS 插件版可用）。",
     object({
       targetLayerId: id,
       referenceLayerId: id,
+      referenceDocumentId: id,
       colorStrength: percent,
       toneStrength: percent,
       atmosphere: percent,
-      mode: choose("precisionCurves", "actionLayers"),
+      mode: choose("precisionCurves", "actionLayers", "deepMatch"),
     }),
   ],
   ps_camera_raw: [
     "Camera Raw 调色",
-    "对图层应用 Adobe Camera Raw 滤镜。默认转智能对象施加非破坏性智能滤镜；对整图调色建议设 stampVisible=true 先盖印可见图层再调色。一次可同时调基本影调、HSL 8 色、分离色调、锐化降噪、颗粒与暗角。",
+    "对图层应用 Adobe Camera Raw 滤镜。默认转智能对象施加非破坏性智能滤镜；整图首次调色建议设 stampVisible=true 先盖印可见图层再调色。二次微调同一智能对象层时，请传上次返回的 layerId 并设 replaceSmartFilter=true（不传 stampVisible）以替换原智能滤镜，避免连续盖印多层。一次可同时调基本影调、HSL 8 色、分离色调、锐化降噪、颗粒与暗角。",
     object({
       ...target,
       asSmartFilter: bool,
       stampVisible: bool,
+      replaceSmartFilter: bool,
       name: str,
       ...appearance,
       temperature: signed,
@@ -336,7 +452,7 @@ const definitions: Record<string, [string, string, Field]> = {
   ],
   ps_selection_mask: [
     "选区与蒙版",
-    "控制选区（选择主体/天空/全选/取消/反选/羽化/扩展/收缩/矩形选区）与图层蒙版（根据选区添加/隐藏蒙版、全白/全黑蒙版、反相蒙版、删除蒙版）。用于局部调色与主体精修。",
+    "控制选区与图层蒙版。rectSelection / ellipseSelection 用画布像素 x,y,width,height，polygonSelection 用 points 传 3 到 128 个轮廓点。形状选区可传 combine 替换、合并、减去或取交集。可继续羽化、扩展、收缩、添加蒙版。",
     object(
       {
         action: choose(
@@ -349,6 +465,8 @@ const definitions: Record<string, [string, string, Field]> = {
           "expand",
           "contract",
           "rectSelection",
+          "ellipseSelection",
+          "polygonSelection",
           "addMask",
           "invertMask",
           "deleteMask",
@@ -356,6 +474,8 @@ const definitions: Record<string, [string, string, Field]> = {
         ...target,
         radius: num(0.1, 500),
         pixels: num(1, 500, "integer"),
+        points: array(object(position, "x", "y"), 3, 128),
+        combine: choose("replace", "add", "subtract", "intersect"),
         mode: choose(
           "revealSelection",
           "hideSelection",
@@ -449,33 +569,74 @@ const definitions: Record<string, [string, string, Field]> = {
   ],
   comfdex_list_capabilities: [
     "读取 Comfdex 能力",
-    "列出本地工具、ComfyUI 工作流、预设、云端图片模型。可传 toolId 或 presetId 查询参数。",
-    object({ toolId: str, presetId: str }),
+    "列出全部本地工具（含二次打光、影视辉光、自然光雾、一键白棚、一键换衣等）、ComfyUI 服务器工作流、预设、云端图片模型。可传 toolId、presetId 或 workflowPath 查询详细参数、次级参考图口与分支。",
+    object({ toolId: str, presetId: str, workflowPath: str }),
   ],
   comfdex_run_local_tool: [
-    "本地修图",
-    "运行 toolId 或 presetId 并等候回贴。params 为声明参数的名称或 nodeId.field 到值的 JSON 对象字符串。",
+    "本地修图与工作流",
+    "运行内置工具（toolId）、已保存预设（presetId）或任意 ComfyUI 服务器工作流（workflowPath）并等候回贴。params 为参数名或 nodeId.field 到值的 JSON 对象字符串；referenceImages 可为一键换衣、多图编辑或自然光雾传入本地绝对图片路径、ComfyUI input 文件名或 ps:document / ps:layer:<id>；自然光雾等支持多输出的工作流可用 layered=true/false 切换分层或合成回贴。",
+    localToolArgs,
+  ],
+  comfdex_check_workflow: [
+    "运行前检查",
+    "参数同本地修图（支持 toolId 含 relight/glow、presetId 或 workflowPath）。检查服务、当前分支的节点、模型选项、连接与输出，读取当前显存。不会提交任务或读取 PS 图像，不能预测显存峰值。",
+    localToolArgs,
+  ],
+  comfdex_run_relight: [
+    "二次打光",
+    "对当前 Photoshop 文档运行 Comfdex 二次打光（MoGe-2 3D 几何估计 + 8/16 位无损客户端渲染），输出「Comfdex · 二次打光」图层组（正片叠底阴影层 + 滤色灯光层）。可设 1–6 盏灯（point/area/directional/spot）、环境光、法线/阴影强度、人像眼睛坐标与眼神光，reuseGeometry=true 可在同一文档复用上次几何分析。",
     object({
-      toolId: str,
-      presetId: str,
-      profileId: str,
-      prompt: str,
-      params: str,
-      fullReference: bool,
+      lights: array(relightLight, 1, 6),
+      ambient: num(0, 1.5),
+      normalStrength: num(0, 2),
+      depthEdge: num(0, 1),
+      shadowStrength: num(0, 1),
+      shadowSoftness: num(0, 1),
+      eyes: array(eyeMarker, 1, 4),
+      catchlight: catchlightField,
+      reuseGeometry: bool,
     }),
+  ],
+  comfdex_run_glow: [
+    "影视辉光",
+    "对当前 Photoshop 文档运行 Comfdex 影视辉光（MoGe-2 景深遮挡 + 16-bit 镜头色散与体积光）。默认以「滤色」光效层无损回贴（screenLayer=false 输出合成层）。支持预设（cinematic/pro_mist/film_halation/atmospheric）、原图高光或识别灯光（可传 pins [[u,v,1|-1]]）、photo/cine/vintage 镜头模型，及 glow-ai-film 分支。",
+    object({
+      preset: choose("cinematic", "pro_mist", "film_halation", "atmospheric"),
+      profileId: choose("glow-physical-16bit", "glow-ai-film"),
+      source_mode: choose("highlights", "lamps"),
+      lens_model: choose("photo", "cine", "vintage"),
+      exposure: num(0, 2.5),
+      threshold: num(0, 2),
+      radius: num(10, 800),
+      falloff: num(0.25, 2.5),
+      spatial_depth: num(0, 1),
+      surface: num(0, 1),
+      volume: num(0, 1),
+      dispersion: num(0, 1),
+      glow_tint: hex,
+      pins: array(glowPin, 1, 8),
+      screenLayer: bool,
+    }),
+  ],
+  comfdex_local_comfy: [
+    "本机 ComfyUI 管理",
+    "检查 ComfyUI 服务连接与显存（status）、扫描本机秋叶/ComfyUI 整合包（scan）、连接已运行的整合包（connect），或一键启动用户已保存的默认整合包（start）。无打开 PS 文档时也可调用；不会擅自启动用户未选定过的离线整合包。",
+    object({ action: choose("status", "scan", "connect", "start"), root: str }, "action"),
   ],
   comfdex_run_cloud_image: [
     "云端生图",
-    "调用已配置生图模型，useSelection=true 发送 PS 选区或整图，autoWrite=true 回贴新层。",
+    "调用已配置生图模型。useSelection=true 发送 PS 选区或整图；referenceImagePaths 可附带 1–5 张本地绝对图片路径作为多图参考；autoWrite=true 回贴新层（默认遵循自然校色设置，设 naturalColor=false 可关闭回贴追色）。",
     object(
       {
         prompt: str,
         useSelection: bool,
         autoWrite: bool,
+        naturalColor: bool,
         aspectRatio: str,
         imageSize: str,
         serviceId: str,
         modelId: str,
+        referenceImagePaths: array(str, 1, 5),
       },
       "prompt",
     ),
@@ -509,6 +670,27 @@ export function getAgentTools(webEnabled: boolean): ToolDefinition[] {
   return webEnabled
     ? agentTools
     : agentTools.filter((t) => !WEB_TOOL_NAMES.has(t.name));
+}
+
+export const directActions = new Set(["transform","perspective","sample_colors","retouch","mask_brush","frequency_separation"]);
+
+export function transformCommand(a:Record<string,any>) {
+  const percent = (_value:number) => ({_unit:"percentUnit",_value});
+  return {
+    _obj:"transform", _target:[{_ref:"layer",_enum:"ordinal",_value:"targetEnum"}],
+    freeTransformCenterState:{_enum:"quadCenterState",_value:"QCSAverage"},
+    angle:{_unit:"angleUnit",_value:a.angle??0},
+    width:percent((a.percentX??100)*(a.flipX?-1:1)),height:percent((a.percentY??100)*(a.flipY?-1:1)),
+    offset:{_obj:"offset",horizontal:pixels(a.dx??0),vertical:pixels(a.dy??0)},
+  };
+}
+
+export function frequencyCommand(layerId:number,sixteen:boolean) {
+  return {_obj:"applyImageEvent",with:{
+    _obj:"calculation",to:[{_ref:"channel",_enum:"channel",_value:"RGB"},{_ref:"layer",_id:layerId}],
+    calculation:{_enum:"calculationType",_value:sixteen?"add":"subtract"},
+    invert:sixteen,scale:2,offset:sixteen?0:128,
+  }};
 }
 
 export function toolLabel(name: string) {
@@ -642,6 +824,45 @@ export function documentCommand(a: Descriptor): Descriptor {
   }
 }
 
+export type ImageSourceKind =
+  | { kind: "ps-document" }
+  | { kind: "ps-layer"; layerId: number }
+  | { kind: "local-path"; path: string }
+  | { kind: "comfy-input"; name: string };
+
+export function classifyImageSource(raw: string): ImageSourceKind {
+  const value = raw.trim();
+  if (!value || value.length > 2000 || value.includes("\0"))
+    throw new AppError("AGENT_ARGS", "参考图来源无效。");
+  if (/^ps:document$/i.test(value)) return { kind: "ps-document" };
+  const layerMatch = /^ps:layer:([1-9]\d*)$/i.exec(value);
+  if (layerMatch) return { kind: "ps-layer", layerId: Number(layerMatch[1]) };
+  if (/^ps:/i.test(value))
+    throw new AppError("AGENT_ARGS", "Photoshop 参考图请使用 ps:document 或 ps:layer:<图层ID>。");
+  if (/^(?:[A-Za-z]:|[\\/])/.test(value)) {
+    validateImagePath(value);
+    return { kind: "local-path", path: value };
+  }
+  const normalized = value.replace(/\\/g, "/");
+  const segments = normalized.split("/");
+  if (
+    segments.some(
+      (s) =>
+        !s ||
+        s === "." ||
+        s === ".." ||
+        /[\x00-\x1f<>:"|?*]/.test(s),
+    ) ||
+    !/\.(png|jpe?g|webp|tiff?)$/i.test(segments[segments.length - 1])
+  ) {
+    throw new AppError(
+      "AGENT_ARGS",
+      "参考图请使用本地绝对图片路径、ComfyUI input 图片名或 ps:document / ps:layer:<ID>。",
+    );
+  }
+  return { kind: "comfy-input", name: normalized };
+}
+
 export function validateImagePath(path: string, format?: string) {
   const normalized = path.replace(/\\/g, "/");
   const parts = normalized.replace(/^(?:[A-Za-z]:)?\//, "").split("/");
@@ -764,8 +985,9 @@ export function validateTool(name: string, args: Record<string, unknown>) {
       invalid(key);
   }
   if (!Object.prototype.hasOwnProperty.call(definitions, name)) invalid(name);
+  const local = name === "comfdex_run_local_tool" || name === "comfdex_check_workflow";
   const objectParams =
-    name === "comfdex_run_local_tool" &&
+    local &&
     args.params &&
     typeof args.params === "object" &&
     !Array.isArray(args.params);
@@ -774,8 +996,59 @@ export function validateTool(name: string, args: Record<string, unknown>) {
     objectParams ? { ...args, params: JSON.stringify(args.params) } : args,
     name,
   );
-  if (name === "comfdex_run_local_tool" && !!args.toolId === !!args.presetId)
-    invalid("toolId 或 presetId");
+  if (
+    local &&
+    [args.toolId, args.presetId, args.workflowPath].filter(Boolean).length !== 1
+  )
+    invalid("toolId、presetId 或 workflowPath 必须且只能指定一个");
+  if (
+    name === "comfdex_list_capabilities" &&
+    [args.toolId, args.presetId, args.workflowPath].filter(Boolean).length > 1
+  )
+    invalid("toolId / presetId / workflowPath 最多指定一个");
+  if (local && args.referenceImages !== undefined) {
+    const refs = args.referenceImages as Record<string, unknown>;
+    const entries = Object.entries(refs);
+    if (entries.length > 8) invalid("referenceImages");
+    for (const [key, val] of entries) {
+      if (!key.trim() || key.length > 200 || typeof val !== "string")
+        invalid("referenceImages");
+      classifyImageSource(val as string);
+    }
+  }
+  if (name === "comfdex_run_glow" && args.pins !== undefined) {
+    for (const pin of args.pins as number[][]) {
+      const [u, v, sign] = pin;
+      if (u < 0 || u > 1 || v < 0 || v > 1 || (sign !== 1 && sign !== -1))
+        invalid("pins");
+    }
+  }
+  if (name === "comfdex_run_cloud_image" && args.referenceImagePaths !== undefined) {
+    for (const p of args.referenceImagePaths as string[]) validateImagePath(p);
+  }
+  if (name === "ps_capture_preview" && args.region && args.selection)
+    invalid("region 与 selection 只能选一个");
+  if (name === "ps_checkpoint" && (args.action==="restore") !== !!args.checkpointId)
+    invalid("checkpointId");
+  if (name === "ps_transform" && !args.angle && !args.dx && !args.dy && !args.flipX && !args.flipY &&
+      (args.percentX??100)===100 && (args.percentY??100)===100) invalid("请指定变换参数");
+  if (name === "ps_perspective") {
+    const corners = args.corners as { x: number; y: number }[];
+    for (let i = 0; i < 4; i++) {
+      const a = corners[i], b = corners[(i + 1) % 4], c = corners[(i + 2) % 4];
+      if ((b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x) <= 0) invalid("corners");
+    }
+  }
+  if(name==="ps_retouch"){
+    const mode=String(args.mode);
+    const pts=args.points as {x:number;y:number}[];
+    if((mode==="paint") !== !!args.colorHex) invalid("colorHex");
+    if(["clone","heal"].includes(mode) !== !!args.source) invalid("source");
+    if(["pinch","bloat","spotHeal"].includes(mode) && pts.length!==1) invalid("只传一个中心点");
+    if(mode==="push" && (pts.length!==2 || Math.hypot(pts[1].x-pts[0].x,pts[1].y-pts[0].y)>Number(args.radius)
+        || (pts[1].x===pts[0].x && pts[1].y===pts[0].y))) invalid("推移需两个不同点，距离不能超过半径");
+    if(args.strength!==undefined && !["pinch","bloat","smooth","sharpen"].includes(mode)) invalid("strength");
+  }
   checkHex(args.colorHex, "colorHex", invalid);
   if (name === "ps_document") {
     const action = args.action as keyof typeof documentFields;
@@ -829,11 +1102,19 @@ export function validateTool(name: string, args: Record<string, unknown>) {
     invalid("colorHex");
   if (name === "ps_selection_mask") {
     const a = String(args.action);
+    if (args.combine && !["rectSelection", "ellipseSelection", "polygonSelection"].includes(a))
+      invalid("combine");
+    if (a === "polygonSelection") {
+      const points = args.points as {x:number; y:number}[];
+      if (!points || !points.some(p => p.x !== points[0].x || p.y !== points[0].y)) invalid("points");
+      const first = points[0], next = points.find(p => p.x !== first.x || p.y !== first.y)!;
+      if (!points.some(p => (p.x-first.x)*(next.y-first.y) !== (p.y-first.y)*(next.x-first.x))) invalid("points");
+    } else if (args.points) invalid("points");
     if (a === "feather" && args.radius === undefined) invalid("radius");
     if ((a === "expand" || a === "contract") && args.pixels === undefined)
       invalid("pixels");
     if (
-      a === "rectSelection" &&
+      (a === "rectSelection" || a === "ellipseSelection") &&
       (args.x === undefined ||
         args.y === undefined ||
         args.width === undefined ||

@@ -6,19 +6,24 @@ import {
   bindCapturedInput,
   updateWorkflowInput,
   parseWorkflowDocument,
+  parseWorkflowDocumentForInvocation,
   declaredWorkflowControls,
   hasMissingOutfitReference,
   prepareBasicWorkflow,
 } from "../core/workflow-document";
+import { analyzeWorkflowInvocation } from "../core/native-invocation";
 import {
   isPhotoshopHost,
   readServerWorkflow,
   requestHost,
 } from "../services/bridge";
 import type {
+  CanvasWorkflowDocument,
   HostInfo,
+  NativeWindowSession,
   NodeCatalog,
   ServerWorkflow,
+  ThemeId,
   WorkflowDocument,
   BasicJob,
 } from "../types";
@@ -27,17 +32,23 @@ import type { Tool } from "./catalog";
 import { Icon } from "./icons";
 import { WorkflowControls } from "./workflow-controls";
 import { Field } from "./fields";
-import { readRelightGraph, RelightStudio } from "./relight-studio";
-import { readGlowGraph, GlowStudio } from "./glow-studio";
+import { readRelightGraph } from "./relight-studio";
+import { readGlowGraph } from "./glow-studio";
+import { NativeWindowCard } from "./native-invocation-bar";
 
-function parseToolWorkflow(text: string, toolId: string, catalog?: NodeCatalog) {
+import {WorkflowPreview} from "./workflow-preview";
+
+function parseToolWorkflow(text: string, toolId: string, catalog?: NodeCatalog): WorkflowDocument | CanvasWorkflowDocument {
+  const rawParsed = parseWorkflowDocumentForInvocation(text, catalog);
+  if ("parseFallbackReason" in rawParsed) return rawParsed;
   const document = prepareBasicWorkflow(
-    parseWorkflowDocument(text, catalog),
+    rawParsed,
     toolId,
     catalog,
   );
-  if (toolId === "relight") readRelightGraph(document);
-  if (toolId === "glow") readGlowGraph(document);
+  const module = document.descriptor.preview?.module ?? toolId;
+  if (module === "relight") readRelightGraph(document);
+  if (module === "glow") readGlowGraph(document);
   return document;
 }
 
@@ -56,6 +67,11 @@ export function BasicToolDetail({
   refreshWorkflows,
   repairGrid = true,
   returnOptions,
+  theme = "ps-blue",
+  naturalColor = true,
+  nativeSession,
+  onNativeSession,
+  notify,
 }: {
   tool: Tool;
   onBack: () => void;
@@ -71,8 +87,16 @@ export function BasicToolDetail({
   refreshWorkflows: () => Promise<void>;
   repairGrid?: boolean;
   returnOptions?: React.ReactNode;
+  theme?: ThemeId;
+  naturalColor?: boolean;
+  nativeSession?: NativeWindowSession;
+  onNativeSession?: (session: NativeWindowSession) => void;
+  notify?: (message: string) => void;
 }) {
   const [document, setDocument] = useState<WorkflowDocument>();
+  const [canvasFallback, setCanvasFallback] = useState<CanvasWorkflowDocument>();
+  const [rawWorkflowText, setRawWorkflowText] = useState("");
+  const [showNativeWindow, setShowNativeWindow] = useState<boolean | undefined>();
   const [profileId, setProfileId] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -87,9 +111,33 @@ export function BasicToolDetail({
   const loadedText = useRef("");
   const request = useRef(0);
   const file = binding ? undefined : resolveToolWorkflow(tool, serverWorkflows);
-  const relight = tool.id === "relight";
-  const glow = tool.id === "glow";
-  const studio = relight || glow;
+  const parsedForMatch = document ?? canvasFallback;
+  const invocationMatch = rawWorkflowText && parsedForMatch
+    ? analyzeWorkflowInvocation({
+        rawText: rawWorkflowText,
+        document: parsedForMatch,
+        catalog,
+      })
+    : undefined;
+  const workflowFormat: "canvas" | "api" = canvasFallback ? "canvas" : (() => {
+    try {
+      return Array.isArray(JSON.parse(rawWorkflowText)?.nodes) ? "canvas" : "api";
+    } catch {
+      return "api";
+    }
+  })();
+  const isNativePrimary = !!canvasFallback || (showNativeWindow ??
+    (invocationMatch?.mode === "native-window" && tool.id !== "relight" && tool.id !== "glow"));
+  const [layerMode,setLayerMode] = useState(false);
+  const layered = !!document?.descriptor.outputs?.length && !!document.descriptor.preview;
+  const studio = !isNativePrimary && !(layered && layerMode)
+    ? (document?.descriptor.preview?.module ??
+      (tool.id === "relight" || tool.id === "glow"
+        ? tool.id
+        : invocationMatch?.mode === "studio"
+          ? invocationMatch.studio
+          : undefined))
+    : undefined;
   const busy = !!job && !["completed", "failed", "cancelled"].includes(job.status);
   const needsReference =
     tool.id === "outfit" && !!document &&
@@ -97,6 +145,9 @@ export function BasicToolDetail({
   useEffect(() => {
     const current = ++request.current;
     setDocument(undefined);
+    setCanvasFallback(undefined);
+    setRawWorkflowText("");
+    setShowNativeWindow(undefined);
     setError("");
     if ((!file && !binding) || !serverUrl || !catalog) {
       setLoading(false);
@@ -112,12 +163,19 @@ export function BasicToolDetail({
         const parsed = parseToolWorkflow(text, tool.id, catalog);
         if (request.current !== current) return;
         loadedText.current = text;
-        setDocument(parsed);
-        setProfileId((previous) =>
-          parsed.descriptor.profiles?.some((profile) => profile.id === previous)
-            ? previous
-            : (parsed.descriptor.profiles?.[0]?.id ?? ""),
-        );
+        setRawWorkflowText(text);
+        if ("parseFallbackReason" in parsed) {
+          setCanvasFallback(parsed);
+          setDocument(undefined);
+        } else {
+          setCanvasFallback(undefined);
+          setDocument(parsed);
+          setProfileId((previous) =>
+            parsed.descriptor.profiles?.some((profile) => profile.id === previous)
+              ? previous
+              : (parsed.descriptor.profiles?.[0]?.id ?? ""),
+          );
+        }
       })
       .catch((failure) => {
         if (request.current === current) setError(readableError(failure));
@@ -179,8 +237,8 @@ export function BasicToolDetail({
           <Icon name={tool.icon} size={22} />
         </div>
         <h1>{tool.name}</h1>
-        <span className={`pending-badge ${document ? "is-matched" : ""}`}>
-          {document ? "已匹配" : loading ? "匹配中" : "待匹配"}
+        <span className={`pending-badge ${document || canvasFallback ? "is-matched" : ""}`}>
+          {document || canvasFallback ? "已匹配" : loading ? "匹配中" : "待匹配"}
         </span>
       </div>
       <p className="detail-description">{tool.description}</p>
@@ -193,6 +251,17 @@ export function BasicToolDetail({
               ? "连接后自动匹配对应工作流"
               : "超清工作流暂未指定")}
         </span>
+        {rawWorkflowText && serverUrl && nativeSession && onNativeSession && !canvasFallback && (
+          <button
+            type="button"
+            className="text-button"
+            title={isNativePrimary ? "在面板内调参并运行" : invocationMatch?.invocation.studioPath ? "打开工作流自带的编辑器" : "在 ComfyUI 中查看完整节点和连线"}
+            onClick={() => setShowNativeWindow(!isNativePrimary)}
+          >
+            <Icon name={isNativePrimary ? "nodes" : "window"} size={13} />
+            {isNativePrimary ? "直接运行" : invocationMatch?.invocation.studioPath ? "实时预览" : "节点画布"}
+          </button>
+        )}
         <button
           className="icon-button"
           disabled={bindingBusy}
@@ -308,7 +377,28 @@ export function BasicToolDetail({
           {error}
         </div>
       )}
-      {document && !studio && (
+      {isNativePrimary && rawWorkflowText && nativeSession && onNativeSession ? (
+        <div className="invocation-stage">
+          <NativeWindowCard
+            title={tool.name}
+            rawText={rawWorkflowText}
+            workflowFormat={workflowFormat}
+            serverUrl={serverUrl}
+            theme={theme}
+            naturalColor={naturalColor}
+            match={invocationMatch}
+            session={nativeSession}
+            onSession={onNativeSession}
+            notify={notify}
+          />
+        </div>
+      ) : (
+        <>
+          {layered && <button type="button" className="secondary-button full" aria-pressed={layerMode}
+            onClick={()=>setLayerMode(!layerMode)}>
+            {layerMode ? "返回合成预览" : "节点模式 · 分层回贴"}
+          </button>}
+          {document && !studio && (
         <div className="form-panel panel-reveal">
           {["remove", "outpaint"].includes(tool.id) ? (
             <label className="checkbox-row">
@@ -334,7 +424,7 @@ export function BasicToolDetail({
           {job?.toolId === tool.id && job.noSelection && (
             <p className="field-note" style={{ marginTop: 6 }}>
               {["remove", "outpaint"].includes(tool.id)
-                ? "当前无选区，请先圈选待处理区域。"
+                ? "请圈选待处理区域。"
                 : "当前无选区，本次使用整幅画布。"}
             </p>
           )}
@@ -382,24 +472,10 @@ export function BasicToolDetail({
                 ? "就绪"
                 : "待匹配工作流"}
         </div>
-        {relight ? (
-          <RelightStudio
-            key={serverUrl}
-            workflow={document}
-            serverUrl={serverUrl}
-            disabled={loading || bindingBusy}
-            busy={busy}
-            onJob={onJob}
-          />
-        ) : glow ? (
-          <GlowStudio
-            key={serverUrl}
-            workflow={document}
-            serverUrl={serverUrl}
-            disabled={loading || bindingBusy}
-            busy={busy}
-            onJob={onJob}
-          />
+        {studio ? (
+          <WorkflowPreview key={serverUrl+":"+revision+":"+studio} module={studio}
+            previewSpec={invocationMatch?.preview} workflow={document}
+            serverUrl={serverUrl} disabled={loading||bindingBusy} busy={busy} onJob={onJob} catalog={catalog}/>
         ) : (
           <button
             className="primary-button full"
@@ -450,6 +526,8 @@ export function BasicToolDetail({
           </button>
         )}
       </div>
+        </>
+      )}
     </>
   );
 }

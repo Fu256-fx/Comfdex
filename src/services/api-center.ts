@@ -38,6 +38,17 @@ export interface ToolStep {
   thinkingLevel?: ChatThinkingLevel;
 }
 
+function emptyReply(data: any) {
+  const choice = data?.choices?.[0];
+  const candidate = data?.candidates?.[0];
+  const finish = choice?.finish_reason ?? candidate?.finishReason;
+  if (!data?.promptFeedback?.blockReason && !choice?.message?.refusal &&
+      (!finish || String(finish).toLowerCase() === "stop") &&
+      (Array.isArray(data?.choices) || Array.isArray(data?.candidates)))
+    return new AppError("API_NO_RESPONSE", "模型未返回内容。", true);
+  return new AppError("API_CHAT_RESPONSE", "模型未返回可用的回复。");
+}
+
 // Keep provider-specific thought signatures within one adapter session only.
 type Replay = { parts?: unknown[]; reasoning?: string };
 function toolBody(step: ToolStep, google: boolean, replay: WeakMap<ToolCall[], Replay>) {
@@ -48,7 +59,7 @@ function toolBody(step: ToolStep, google: boolean, replay: WeakMap<ToolCall[], R
   const inline = (url: string) => ({
     inlineData: { mimeType: "image/png", data: url.split(",")[1] },
   });
-  const vision = (url: string) => ({ type: "image_url", image_url: { url } });
+  const vision = (url: string) => ({ type: "image_url", image_url: { url, detail: "high" } });
   for (const [i, m] of step.messages.entries()) {
     const original = m.toolCalls && replay.get(m.toolCalls);
     if (m.role === "tool") {
@@ -101,6 +112,7 @@ function toolBody(step: ToolStep, google: boolean, replay: WeakMap<ToolCall[], R
   };
 }
 export interface ApiModel {
+  agyLevels?: import("../core/agy").AgyLevel[];
   id: string;
   label: string;
   capabilities: ApiCapability[];
@@ -282,6 +294,7 @@ export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     let ended = false;
+    const inference = path === "/chat/completions" || /:(streamGenerateContent|generateContent)(\?|$)/.test(path);
     let reportedThinking = false;
     let resetIdle: (() => void) | undefined;
     let stop: (() => void) | undefined;
@@ -339,13 +352,15 @@ export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
             providerEvidence ?? body,
             response.status,
           );
-          if (onProgress && classified?.code === "API_TIMEOUT")
+          if (inference && classified?.code === "API_TIMEOUT")
             throw new AppError(
               "API_PROVIDER_TIMEOUT",
-              "模型服务或中转网关报告超时，请检查服务状态后重试。",
+              "模型服务或网关超时。",
               true,
             );
           if (classified) throw classified;
+          if (inference && [502, 503, 520, 521, 522, 523].includes(response.status))
+            throw new AppError("API_GATEWAY", `网关暂时不可用（HTTP ${response.status}）。`, true);
         }
         if (!response.ok)
           throw new AppError(
@@ -354,6 +369,7 @@ export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
               ? `${response.status === 401 ? "服务拒绝了鉴权" : "服务拒绝了访问"}（HTTP ${response.status}）。${miniMaxAuthHint(service.baseUrl) || "请核对服务地址、Key 和权限。"}`
               : `API 请求失败（HTTP ${response.status}）。请核对服务地址、模型及服务接口支持情况。`,
           );
+        if (inference && !body.trim()) throw new AppError("API_NO_RESPONSE", "模型服务未返回数据。", true);
         let data;
         try {
           data = JSON.parse(body);
@@ -435,7 +451,7 @@ export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
         );
       throw new AppError(
         "API_NETWORK",
-        "API 网络请求失败，请检查服务地址、网络和插件加载状态。",
+        "API 连接失败，请检查地址和网络。",
         true,
       );
     } finally {
@@ -589,8 +605,9 @@ export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
     const text = typeof parts === "string" ? parts : Array.isArray(parts) ?
       parts.filter(p => !p.thought && typeof p.text === "string").map(p => p.text).join("") : "";
     const raw = google ? (parts ?? []).filter((p: any) => p.functionCall) : message?.tool_calls ?? [];
+    if (Array.isArray(raw) && !raw.length && !text.trim()) throw emptyReply(data);
     const invalid = () => new AppError("API_CHAT_RESPONSE", "模型返回的文本或工具调用格式不正确。");
-    if (!Array.isArray(raw) || raw.length > 32 || (!raw.length && !text.trim()) || text.length > 20000)
+    if (!Array.isArray(raw) || raw.length > 32 || text.length > 20000)
       throw invalid();
     const ids = new Set<string>();
     const toolCalls = raw.map((entry, i): ToolCall => {
@@ -720,7 +737,7 @@ export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
               { type: "text", text: message.text },
               ...message.images.map((url) => ({
                 type: "image_url",
-                image_url: { url },
+                image_url: { url, detail: "high" },
               })),
             ]
           : message.text,
@@ -789,11 +806,7 @@ export class ApiDiscoveryAdapter implements UnifiedApiAdapter {
                   .map((part: any) => part.text)
                   .join("")
               : undefined;
-    if (typeof text !== "string" || !text.trim())
-      throw new AppError(
-        "API_CHAT_RESPONSE",
-        "服务没有返回文本。请核对模型或服务响应格式。",
-      );
+    if (typeof text !== "string" || !text.trim()) throw emptyReply(data);
     if (text.length > 20000)
       throw new AppError(
         "API_CHAT_SIZE",

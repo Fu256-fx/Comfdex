@@ -22,7 +22,7 @@ export function NaturalColorControl({
         aria-checked={enabled}
         disabled={busy}
         className="natural-color-switch"
-        title="自然校色 · 作者：吻君（可在设置 → 偏好中调整）"
+        title="自然校色 v1.8.3 · 作者：吻君（可在设置 → 偏好中调整）"
         onClick={() => onChange(!enabled)}
       >
         <span />

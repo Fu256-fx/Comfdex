@@ -55,7 +55,7 @@ export function NaturalColorPreferences({
       aria-label="自然校色偏好"
     >
       <div className="settings-card-heading">
-        <h3>自然校色</h3>
+        <h3>自然校色 v1.8.3</h3>
         <span className="settings-color-author">作者：吻君</span>
       </div>
       <label className="checkbox-row">
@@ -84,11 +84,23 @@ export function NaturalColorPreferences({
         >
           <option value="precisionCurves">精细曲线</option>
           <option value="actionLayers">亮度对比度与色彩平衡</option>
+          {!window.comfdexDesktop && (
+            <option value="deepMatch">深度匹配</option>
+          )}
         </select>
       </Field>
-      {percent("colorStrength", "色彩强度")}
-      {percent("toneStrength", "明暗强度")}
-      {percent("atmosphere", "保留生成氛围")}
+      {draft.mode === "deepMatch" ? (
+        <p className="settings-caption">
+          按回图与底图的实际重叠区域匹配色彩和明暗，自动生成剪贴调整层和局部蒙版。支持
+          8/16 位 RGB 文档，强度固定为 100%。扩图使用精细曲线。
+        </p>
+      ) : (
+        <>
+          {percent("colorStrength", "色彩强度")}
+          {percent("toneStrength", "明暗强度")}
+          {percent("atmosphere", "保留生成氛围")}
+        </>
+      )}
       <label className="checkbox-row">
         <input
           type="checkbox"

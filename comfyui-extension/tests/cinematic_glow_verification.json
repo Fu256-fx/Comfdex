@@ -1,0 +1,100 @@
+{
+  "color_roundtrip_max_error": 1.1920928955078125e-07,
+  "png16": {
+    "levels": 65536,
+    "max_lsb_error": 0,
+    "float_error": 0.0,
+    "bytes": 2515,
+    "preview_max_edge": 128
+  },
+  "tiff16": {
+    "levels": 65536,
+    "max_lsb_error": 0,
+    "float_error": 0.0,
+    "bytes": 321778,
+    "preview_max_edge": 128
+  },
+  "tiff_compression_bytes": {
+    "None": 131328,
+    "zlib": 119231,
+    "deflate": 119231
+  },
+  "occlusion": {
+    "off_mean_linear_glow": 0.05599066615104675,
+    "on_mean_linear_glow": 0.0,
+    "attenuation_percent": 100.0,
+    "tile_size_invariance_max": 2.384185791015625e-07,
+    "overlap_disagreement": 7.450580596923828e-09
+  },
+  "guided_edge": {
+    "analysis_pixels": 999750,
+    "output_pixels": 8294400,
+    "mae": 9.496601162734603e-07,
+    "edge_mae": 0.0004975550982635468,
+    "antialias_mae": 0.001240038151283645,
+    "max_error": 0.008112013339996338
+  },
+  "decontamination": {
+    "alpha_mae": 1.1296426691842498e-06,
+    "fg_edge_max_error": 0.0001093149185180664,
+    "spill_before": 0.6860846281051636,
+    "spill_after": 2.5126952095888555e-05,
+    "recomposite_max_error": 0.00013327598571777344,
+    "dark_core_max_glow": 0.0
+  },
+  "ai_transfer": {
+    "texture_correlation": 0.999801168051926,
+    "texture_gain": 1.1200368404388428,
+    "unexplained_hf_rms": 0.0002680629841051996,
+    "mean_linear_illumination_change": 0.018944522365927696
+  },
+  "cache": {
+    "model_calls_for_three_executions_including_disk_reload": 1,
+    "http_passes": 5
+  },
+  "js": {
+    "syntax": "pass",
+    "legacy_and_16bit_profile_pruning": "pass"
+  },
+  "mapped_auxiliary": {
+    "max_abs_error": 2.9802322387695312e-08,
+    "tensor_lifetime": "pass",
+    "cancel_cleanup": "pass"
+  },
+  "comfy_import": {
+    "real_PromptServer_import": "pass",
+    "node_schemas": 7,
+    "routes": [
+      "/comfdex/glow/passes/{cache_key}/{pass_name}"
+    ]
+  },
+  "api_contract": "pass",
+  "unit_tests": {
+    "passed": 12,
+    "failed": 0,
+    "errors": 0,
+    "wall_seconds": 11.587280899999314
+  },
+  "100mp": {
+    "shape": [
+      10000,
+      10000
+    ],
+    "wall_seconds": 8.852818299999853,
+    "cpu_rss_baseline_bytes": 2177261568,
+    "peak_cpu_rss_bytes": 4546826240,
+    "peak_cuda_allocated_bytes": 796391424,
+    "peak_cuda_reserved_bytes": 1310720000,
+    "gpu": "NVIDIA GeForce RTX 3090",
+    "tile_size": 1024,
+    "overlap": 128,
+    "tiles": 144,
+    "max_seam_error": 1.7881393432617188e-07,
+    "gpu_tiled_guided_filter": true,
+    "auxiliary_storage": "float32_file_backed",
+    "max_adjacent_difference_at_grid_including_scene_edges": 0.0008674860000610352,
+    "input_unchanged": true,
+    "all_finite": true,
+    "fullres_output_bytes": 2800000000
+  }
+}

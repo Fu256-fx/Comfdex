@@ -153,7 +153,7 @@ export function SdpppPanel({
         }
         if (Date.now() > deadline)
           throw new Error(
-            "ComfyUI 工作流环境未能初始化，请确认当前 ComfyUI 已加载 sd-ppp 节点，再重新读取。",
+            "初始化失败，请检查 ComfyUI 的 sd-ppp 节点。",
           );
         await new Promise((resolve) => setTimeout(resolve, 300));
       }

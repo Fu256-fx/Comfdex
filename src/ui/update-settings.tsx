@@ -183,17 +183,13 @@ export function UpdateSettings({
               </label>
               <p className="settings-caption">
                 {mirror
-                  ? "当前优先使用自定义镜像；镜像访问或校验失败时自动切换至 GitHub 官方。"
+                  ? "优先使用自定义镜像，失败时切换至 GitHub。"
                   : hasDefaultMirror
-                    ? "已内置国内多节点加速（自动逐节点切换，失败自动回退 GitHub 官方）；也可填写自定义镜像覆盖。"
-                    : "未配置镜像，当前使用 GitHub 官方。"}
+                    ? "自动选择镜像，失败时切换至 GitHub。"
+                    : "使用 GitHub。"}
               </p>
             </>
           )}
-          <p className="settings-caption">
-            安装前校验 SHA256。仅保留最近 1 个旧版本和每个备份目录中最新的 1
-            份备份，供回退使用。
-          </p>
           {(checking || release) && (
             <p className="update-status" role="status" aria-live="polite">
               {checking
@@ -261,8 +257,7 @@ export function UpdateSettings({
               </p>
               {release.updateAvailable && release.bundleDownloadUrl && (
                 <p className="settings-caption">
-                  自动更新将使用同一联合包同时更新本机已安装的 Photoshop
-                  插件与桌面版，并保留现有配置、凭据与快捷方式。
+                  同时更新已安装的 PS 插件和桌面版。
                 </p>
               )}
               {release.updateAvailable && !canInstall && (

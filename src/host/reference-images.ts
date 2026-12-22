@@ -93,6 +93,7 @@ export class ReferenceImages {
                 pixels: captured.image,
               },
               captured.document.selection ? captured.mask : undefined,
+              captured.sourceBounds,
             ),
           }
         : undefined,

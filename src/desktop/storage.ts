@@ -3,6 +3,7 @@ import {
   mkdir,
   readFile,
   readdir,
+  realpath,
   rename,
   rm,
   rmdir,
@@ -10,6 +11,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import { AppError } from "../core/errors";
 import { ImageCache } from "../host/image-cache";
@@ -157,6 +159,11 @@ export const storage = {
       if (!path.isAbsolute(directory) || !(await stat(directory)).isDirectory())
         throw new AppError("CACHE_FOLDER", "缓存文件夹无法访问。");
       return new DesktopFolder(directory);
+    },
+    async getEntryWithUrl(url: string) {
+      const target = await realpath(fileURLToPath(url));
+      const info = await stat(target);
+      return info.isDirectory() ? new DesktopFolder(target) : new DesktopFile(target);
     },
   },
   secureStorage: {

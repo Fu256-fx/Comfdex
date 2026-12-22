@@ -4,6 +4,8 @@ import { readFile, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { HostPlatform } from "../host/platform";
+import type { OpenNativeWindow } from "../host/native-window";
+import { createUxpCliBridge } from "../host/cli-bridge";
 import { desktopCliBridge } from "./cli-bridge";
 import { DesktopPhotoshop } from "./photoshop";
 import { atomicWrite, desktopRuntimeTemp, openFolder, storage, workspaceCacheRoot } from "./storage";
@@ -17,6 +19,11 @@ const updaterFolder = app.isPackaged
   : path.join(__dirname, "updater");
 const photoshop = new DesktopPhotoshop(nativeFolder, workspaceCacheRoot);
 const runtimeExits = new Set<Promise<void>>();
+let nativeWindowOpener: OpenNativeWindow | undefined;
+
+export function useDesktopNativeWindow(opener: OpenNativeWindow) {
+  nativeWindowOpener = opener;
+}
 
 function launchDetached(
   executablePath: string,
@@ -58,6 +65,14 @@ function launchDetached(
 async function launchWorkflowRuntime(executablePath: string): Promise<string> {
   const directory = await realpath(path.dirname(executablePath));
   const temp = await realpath(await desktopRuntimeTemp());
+  if (path.dirname(directory) === temp && /^comfdex-(network|cli)-[0-9a-f-]{36}$/.test(path.basename(directory)) &&
+      path.basename(executablePath) === "ComfdexCliBridge.exe") {
+    return new Promise(resolve => {
+      const helper = spawn(executablePath, [], {cwd:directory, windowsHide:true, stdio:"ignore"});
+      helper.once("error", () => resolve("无法启动 Comfdex 助手。"));
+      helper.once("spawn", () => { helper.unref(); resolve(""); });
+    });
+  }
   if (path.dirname(directory) !== temp ||
       !/^comfdex-sdppp-[0-9a-f-]{36}$/.test(path.basename(directory)))
     return "工作流环境目录无效。";
@@ -105,8 +120,15 @@ function isProcessRunning(pid: number): boolean {
   }
 }
 
+const nativeCli = createUxpCliBridge(storage, {openPath:launchWorkflowRuntime});
 export const platform: HostPlatform = {
-  cliBridge: desktopCliBridge,
+  openNativeWindow: (...args) => {
+    if (!nativeWindowOpener) throw new Error("Comfdex 桌面窗口尚未准备好。");
+    return nativeWindowOpener(...args);
+  },
+  cliBridge: {...nativeCli, ...desktopCliBridge,
+    run:(request,signal) => (request.work ? nativeCli : desktopCliBridge).run(request,signal),
+  },
   async workspaceArtifacts(clear) {
     if (clear) {
       await waitForWorkflowRuntimes();

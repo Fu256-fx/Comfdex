@@ -22,8 +22,8 @@ function bounds(value: any): Bounds | null {
   if (!value) return null;
   const left = Number(value.left),
     top = Number(value.top),
-    right = Number(value.right),
-    bottom = Number(value.bottom);
+    right = Number(value.right ?? left + Number(value.width)),
+    bottom = Number(value.bottom ?? top + Number(value.height));
   return [left, top, right, bottom].every(Number.isFinite) &&
     right > left &&
     bottom > top
@@ -47,6 +47,8 @@ export function inspectDocument(document: any, sessionId: string): DocumentRef {
 export interface PixelCapture {
   document: DocumentRef;
   region: Bounds;
+  // Actual unscaled document pixels before placePixels pads the capture.
+  sourceBounds?: Bounds;
   image: Uint8Array;
   image16?: Uint16Array;
   bitDepth?: 8 | 16 | 32;
@@ -56,12 +58,24 @@ export function readInput(...args: Parameters<typeof readInputUnlocked>) {
   return withPhotoshop(args[0], () => readInputUnlocked(...args));
 }
 
+function findLayerById(layers: any[], id: number): any {
+  for (const layer of layers ?? []) {
+    if (layer.id === id) return layer;
+    if (layer.layers?.length) {
+      const nested = findLayerById(layer.layers, id);
+      if (nested) return nested;
+    }
+  }
+  return undefined;
+}
+
 async function readInputUnlocked(
   photoshop: any,
   sessionId: string,
   options: ImageInputOptions,
   requireSelection = false,
   preserve16Bit = false,
+  layerId?: number,
 ): Promise<PixelCapture> {
   if (
     !["selection", "document", "layer"].includes(options?.kind) ||
@@ -70,17 +84,48 @@ async function readInputUnlocked(
   )
     throw new AppError("PS_INPUT", "请选择有效的图片来源、图像范围和遮罩。");
   if (photoshop.external)
-    return photoshop.external.capture(sessionId, options, requireSelection, preserve16Bit);
+    return photoshop.external.capture(sessionId, options, requireSelection, preserve16Bit, undefined, layerId);
   const capture = async (): Promise<PixelCapture> => {
     if (!photoshop.app.documents.length)
       throw new AppError("PS_DOCUMENT", "请先打开 Photoshop 文档。");
     const document = photoshop.app.activeDocument;
-    const snapshot = inspectDocument(document, sessionId);
+    let snapshot = inspectDocument(document, sessionId);
+    if (layerId !== undefined) {
+      const target = findLayerById(document.layers, layerId);
+      if (!target) throw new AppError("PS_LAYER", "找不到指定图层 #" + layerId + "。");
+      snapshot = {
+        ...snapshot,
+        layerIds: [target.id],
+        activeLayerBounds: bounds(target.boundsNoEffects ?? target.bounds) ?? snapshot.activeLayerBounds,
+      };
+    }
     if (requireSelection && !snapshot.selection)
       throw new AppError("PS_SELECTION", "请先在 Photoshop 框选要处理的区域。");
     if (options.kind === "layer" && !snapshot.layerIds.length)
       throw new AppError("PS_LAYER", "请先选择图层。");
-    const region = captureBounds(snapshot, options);
+    return readPixelRegion(photoshop, document, snapshot, options, captureBounds(snapshot, options), preserve16Bit);
+  };
+  let captureError: unknown;
+  try {
+    return await photoshop.core.executeAsModal(
+      async () => {
+        try {
+          return await capture();
+        } catch (error) {
+          captureError = error;
+          throw error;
+        }
+      },
+      { commandName: "Comfdex 读取图片与遮罩" },
+    );
+  } catch (error) {
+    throw captureError ?? error;
+  }
+}
+
+// Caller already owns executeAsModal. Do not nest a second modal to read a brush patch.
+export async function readPixelRegion(photoshop:any, document:any, snapshot:DocumentRef,
+    options:ImageInputOptions, region:Bounds, preserve16Bit:boolean):Promise<PixelCapture> {
     const sourceBounds = {
       left: region.x,
       top: region.y,
@@ -114,6 +159,7 @@ async function readInputUnlocked(
     }
     async function readMain(result: any): Promise<{
       image: Uint8Array;
+      sourceBounds: Bounds;
       image16?: Uint16Array;
       bitDepth: 8 | 16 | 32;
     }> {
@@ -132,6 +178,7 @@ async function readInputUnlocked(
         if (preserve16Bit && bitDepth > 8) {
           return {
             image: new Uint8Array(),
+            sourceBounds: srcBounds,
             image16: placePixels16(
               data,
               image.width,
@@ -144,6 +191,7 @@ async function readInputUnlocked(
           };
         }
         return {
+          sourceBounds: srcBounds,
           image: placePixels(
             data,
             image.width,
@@ -211,33 +259,17 @@ async function readInputUnlocked(
         );
       }
     }
-    return { document: snapshot, region, image, image16, bitDepth, mask };
-  };
-  // Keep the original exception when UXP replaces a modal callback rejection.
-  let captureError: unknown;
-  try {
-    return await photoshop.core.executeAsModal(
-      async () => {
-        try {
-          return await capture();
-        } catch (error) {
-          captureError = error;
-          throw error;
-        }
-      },
-      { commandName: "Comfdex 读取图片与遮罩" },
-    );
-  } catch (error) {
-    throw captureError ?? error;
-  }
+    return { document: snapshot, region, image, image16, bitDepth, mask, sourceBounds: main.sourceBounds };
 }
 export async function uploadCapture(
   captured: PixelCapture,
   client: ComfyClient,
   cache?: ImageCache,
+  onEncoded?: (bytes: Uint8Array) => void,
 ): Promise<CapturedInput> {
   const id = createUuid();
   async function upload(bytes: Uint8Array, name: string) {
+    if (!name.endsWith("-mask.png")) onEncoded?.(bytes);
     await cache?.write(bytes, name);
     return client.uploadImage(bytes, name);
   }
@@ -284,7 +316,7 @@ export async function captureInput(
   client: ComfyClient,
   cache?: ImageCache,
   maskChannel?: string,
-  captureOptions?: { preserve16Bit?: boolean; skipPreview?: boolean },
+  captureOptions?: { preserve16Bit?: boolean; skipPreview?: boolean; onEncoded?: (bytes:Uint8Array)=>void },
 ): Promise<CapturedInput> {
   if (
     maskChannel !== undefined &&
@@ -341,5 +373,5 @@ export async function captureInput(
           captured.region.width,
           captured.region.height,
         );
-  return { ...(await uploadCapture(captured, client, cache)), previewDataUrl };
+  return { ...(await uploadCapture(captured, client, cache, captureOptions?.onEncoded)), previewDataUrl };
 }
