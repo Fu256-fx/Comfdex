@@ -67,6 +67,7 @@ export class BasicJobs {
   private pending: LocalJob[] = [];
   private active?: LocalJob;
   private latest?: LocalJob;
+  private completionOrder = 0;
 
   constructor(
     private photoshop: any,
@@ -99,15 +100,18 @@ export class BasicJobs {
   }
   private trimHistory(keep: number) {
     const done = [...this.entries.values()].filter(
-      (entry) => !entry.capturing && finished(entry.job) && entry.job.status !== "failed",
-    );
+      (entry) => entry !== this.active && !entry.capturing && finished(entry.job) && entry.job.status !== "failed",
+    ).sort((a, b) => a.completedAtOrder - b.completedAtOrder);
     for (const entry of done.slice(0, Math.max(0, done.length - keep))) {
       this.entries.delete(entry.job.id);
       if (entry === this.latest) this.latest = undefined;
     }
   }
   canWriteSdppp() {
-    return this.active?.canWriteSdppp() ?? false;
+    return !!this.sdpppOwner();
+  }
+  sdpppOwner() {
+    return this.active?.canWriteSdppp() ? this.active.job.id : undefined;
   }
   recordNaturalColor(result: NaturalColorResult) {
     this.active?.recordNaturalColor(result);
@@ -162,7 +166,7 @@ export class BasicJobs {
       this.active = entry;
       delete entry.job.queuePosition;
       void entry.execute().finally(() => {
-        // An unconfirmed interrupt keeps ownership until the user retries it.
+        // Keep ownership until retry or explicit release after local work drains.
         if (!entry.job.cancelFailed) this.release(entry);
       });
     }
@@ -177,11 +181,29 @@ export class BasicJobs {
     if (entry !== this.active) return;
     this.active = undefined;
     this.latest = entry;
+    entry.completedAtOrder = ++this.completionOrder;
     this.trimHistory(20);
     this.drain();
   }
   interrupt(id: string) {
     return this.cancel(id);
+  }
+  private finishCancellation(entry: LocalJob) {
+    if (entry === this.active) this.release(entry);
+    else {
+      // A timed-out submission can already be outside the FIFO. Never release
+      // the new active job when the user stops tracking that older prompt.
+      entry.completedAtOrder = ++this.completionOrder;
+      this.trimHistory(20);
+    }
+  }
+  detach(id: string) {
+    const entry = this.entries.get(id);
+    if (!entry || !entry.get().canDetach)
+      throw new AppError("TASK_INTERRUPT", "当前任务无法结束跟踪。");
+    entry.detach();
+    this.finishCancellation(entry);
+    return entry.get();
   }
   async cancel(id: string) {
     const entry = this.entries.get(id);
@@ -191,12 +213,13 @@ export class BasicJobs {
       (entry.job.status === "write-pending" && entry.job.output)
     ) {
       entry.cancelPending();
+      entry.completedAtOrder = ++this.completionOrder;
       this.removePending(entry);
       this.trimHistory(20);
       return entry.get();
     }
     const result = await entry.interrupt(id);
-    if (!entry.runActive && !entry.job.cancelFailed) this.release(entry);
+    if (!entry.runActive && !entry.job.cancelFailed) this.finishCancellation(entry);
     return result;
   }
   async retry(id: string) {
@@ -212,6 +235,7 @@ export class BasicJobs {
 }
 
 export class LocalJob {
+  completedAtOrder = 0;
   job!: BasicJob;
   ready!: Promise<void>;
   capturing = false;
@@ -251,6 +275,7 @@ export class LocalJob {
   private cancelled = false;
   runActive = false;
   private cancelOperation?: Promise<void>;
+  private cancelMessage = "已取消本地任务，未提交到后端。";
   constructor(
     private photoshop: any,
     private sessionId: string,
@@ -259,7 +284,15 @@ export class LocalJob {
     private native?: NativeJobContext,
   ) {}
   get(): BasicJob {
-    return { ...this.job };
+    const snapshot = { ...this.job };
+    if (this.cancelled && this.job.cancelFailed && !this.runActive && !this.cancelOperation)
+      snapshot.canDetach = true;
+    return snapshot;
+  }
+  detach() {
+    this.job.cancelFailed = false;
+    this.state("cancelled", "已结束本地跟踪，后端可能继续运行，不再回写。");
+    this.dispose();
   }
   recordNaturalColor(result: NaturalColorResult) {
     this.job.naturalColorResults = [
@@ -479,15 +512,21 @@ export class LocalJob {
     else
       this.state(
         this.runActive ? "cancelling" : "cancelled",
-        this.runActive
-          ? "打断已确认，正在结束当前任务…"
-          : "已打断，当前结果回写已取消。",
+        this.cancelMessage,
       );
   }
   private async cancelBackend() {
     try {
-      if (this.job.promptId && this.client)
-        await this.client.interrupt(this.job.promptId);
+      if (this.job.promptId && this.client) {
+        const result = await this.client.interrupt(this.job.promptId);
+        this.cancelMessage = result.cancelled
+          ? "后端已接受打断请求，已取消回写。"
+          : result.state === "finished"
+            ? "后端任务已完成，已取消回写。"
+            : result.state === "not_found"
+              ? "后端未找到任务，已取消回写。"
+              : "后端任务已结束或未找到，已取消回写。";
+      }
       this.job.cancelFailed = false;
     } catch (error) {
       this.job.cancelFailed = true;
@@ -1209,6 +1248,7 @@ export class LocalJob {
             );
           this.state("running", "工作流正在运行…");
           await new Promise((resolve) => setTimeout(resolve, 1500));
+          await this.checkpoint();
           result = await client.getWorkflowResult(promptId);
         }
         await this.checkpoint();
@@ -1229,6 +1269,7 @@ export class LocalJob {
             "等待超过 45 分钟，可重试读取已有任务。",
           );
         await new Promise((resolve) => setTimeout(resolve, 1500));
+        await this.checkpoint();
         outputs = await client.getOutputs(promptId);
       }
       await this.checkpoint();

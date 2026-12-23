@@ -501,8 +501,9 @@ test("AGY reads only the terminal result of a real event stream and fails on par
   assert.equal(cliAnswer("agy",partial+'{"event":"result","result":{"status":"SUCCESS","response":"OK\\n"}}'),"OK");
 });
 
+const longWork = process.env.COMFDEX_TEST_LONG_WORK === "1";
 test("Windows native Work routes all three CLIs through scoped stdio MCP with real host mailboxes",
-  {skip:process.platform!=="win32",timeout:40000}, async () => {
+  {skip:process.platform!=="win32",timeout:longWork ? 700000 : 40000}, async () => {
   const fs=await import("node:fs/promises");
   const root=await mkdtemp(path.join(tmpdir(),"comfdex native work-"));
   const {server,proxy}=await localProxy();
@@ -581,6 +582,7 @@ if(argv[0]==="acp"){
 } else {
  if(argv[0]==="exec"){
    assert.ok(argv.some(s=>s.startsWith("mcp_servers={comfdex=")&&s.includes("--mcp")&&s.includes("required=true")));
+   assert.ok(argv.some(s=>s.includes("tool_timeout_sec=3000")));
    assert.ok(argv.includes("--ignore-user-config"));
  } else {
    const cfg=JSON.parse(fs.readFileSync(argv[argv.indexOf("--mcp-config")+1],"utf8"));
@@ -598,7 +600,11 @@ if(argv[0]==="acp"){
       const reply=await bridge.run({engine,config:{...config,engine,commands:{[engine]:file},
         model:engine==="agy"?"gemini-4-neon-medium":"test-model"},images:[png],prompt:"检查",proxy,
         work:{tools:[{name:"ps_inspect_scene",description:"Read",parameters:{type:"object",properties:{}}}],
-          call:async(call:any)=>{calls.push(call.name);return {text:"读取成功",images:[png],isError:false};}}});
+          call:async(call:any)=>{
+            calls.push(call.name);
+            if (longWork && engine === "codex") await new Promise(resolve => setTimeout(resolve, 615000));
+            return {text:"读取成功",images:[png],isError:false};
+          }}});
       assert.equal(reply,"读取成功");
       assert.deepEqual(calls,["ps_inspect_scene"]);
     }

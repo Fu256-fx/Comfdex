@@ -60,7 +60,7 @@ export class SdpppPhotoshop {
   constructor(
     private photoshop: any,
     private colorWriteOptions: () => Promise<ResultWriteOptions> = async () => ({}),
-    private canMutate: () => boolean = () => true,
+    private writeOwner: () => boolean | string | undefined = () => true,
   ) {}
   inspect() {
     const documents: Record<string, any> = {};
@@ -118,7 +118,19 @@ export class SdpppPhotoshop {
     };
   }
   call(action: string, params: any): Promise<any> {
-    const operation = this.serial.then(() => this.execute(action, params));
+    // Pin writes when received, before waiting behind earlier SDPPP operations.
+    const mutating = ["sendImages", "sendText", "runPhotoshopActionOnLayer"].includes(action);
+    const owner = mutating ? this.writeOwner() : undefined;
+    const dynamicDocument = mutating &&
+      (!params?.document_identify || special(params.document_identify) === "document");
+    const documentId = dynamicDocument ? this.photoshop.app.activeDocument?.id : undefined;
+    const guard = () => {
+      if (!owner || owner !== this.writeOwner())
+        throw new AppError("TASK_CANCELLED", "任务已取消或切换，已停止 SDPPP 回传。");
+      if (dynamicDocument && (!documentId || this.photoshop.app.activeDocument?.id !== documentId))
+        throw new AppError("PS_DOCUMENT_CHANGED", "活动文档已切换，已停止 SDPPP 回传。");
+    };
+    const operation = this.serial.then(() => this.execute(action, params, mutating ? guard : undefined));
     this.serial = operation.then(
       () => {},
       () => {},
@@ -154,7 +166,8 @@ export class SdpppPhotoshop {
       throw new AppError("PS_LAYER", `SDPPP 指定的图层不存在：${value}`);
     return layer;
   }
-  private async execute(action: string, params: any) {
+  private async execute(action: string, params: any, guard?: () => void) {
+    guard?.();
     const colorOptions =
       action === "sendImages" ? await this.colorWriteOptions() : {};
     const document = this.document(params?.document_identify);
@@ -223,11 +236,6 @@ export class SdpppPhotoshop {
       return {
         text: this.layer(document, params.layer_identify).textItem.contents,
       };
-    const mutating = [
-      "sendImages",
-      "sendText",
-      "runPhotoshopActionOnLayer",
-    ].includes(action);
     return this.photoshop.core.executeAsModal(
       async (context: any) => {
         const common = {
@@ -327,19 +335,24 @@ export class SdpppPhotoshop {
             layer_infos: values.map(info),
           };
         }
-        if (!mutating)
+        if (!guard)
           throw new AppError("SDPPP_ACTION", `尚未接入 SDPPP 操作：${action}`);
+        const cancelled = () => {
+          try {
+            guard();
+            return false;
+          } catch {
+            return true;
+          }
+        };
         const colors: NaturalColorResult[] = [];
-        if (!this.canMutate())
-          throw new AppError(
-            "TASK_CANCELLED",
-            "任务已取消，已停止 SDPPP 回传。",
-          );
+        guard();
         const history = await context.hostControl.suspendHistory({
           documentID: document.id,
           name: "Comfdex · SDPPP",
         });
         try {
+          guard();
           if (action === "sendText")
             this.layer(document, params.layer_identify).textItem.contents =
               String(params.text);
@@ -376,6 +389,7 @@ export class SdpppPhotoshop {
               ],
               {},
             );
+            guard();
             await found.item.play();
           }
           const written = [];
@@ -413,11 +427,7 @@ export class SdpppPhotoshop {
               }
             }
             for (let index = 0; index < params.image_blobs.length; index++) {
-              if (!this.canMutate())
-                throw new AppError(
-                  "TASK_CANCELLED",
-                  "任务已取消，已停止 SDPPP 回传。",
-                );
+              guard();
               const blob = params.image_blobs[index];
               if (!blob.pngData?.comfdexBase64)
                 throw new AppError(
@@ -442,6 +452,7 @@ export class SdpppPhotoshop {
                       name: params.new_layer_name || "Comfdex",
                     })
                   : this.layer(document, layerName);
+              guard();
               await putDocumentPixels(
                 this.photoshop,
                 document,
@@ -461,7 +472,7 @@ export class SdpppPhotoshop {
                         colorOptions.naturalColorSettings,
                         undefined,
                         undefined,
-                        () => !this.canMutate(),
+                        cancelled,
                       )
                     : {
                         status: "skipped",
@@ -475,13 +486,11 @@ export class SdpppPhotoshop {
               });
             }
           }
-          if (!this.canMutate())
-            throw new AppError(
-              "TASK_CANCELLED",
-              "任务已取消，已停止 SDPPP 回传。",
-            );
+          guard();
           await context.hostControl.resumeHistory(history, true);
+          // A later task must not receive color reports from this transaction.
           for (const color of colors) {
+            if (cancelled()) break;
             try {
               colorOptions.onNaturalColor?.(color);
             } catch {

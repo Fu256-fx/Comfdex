@@ -559,6 +559,8 @@ test("unfinished/cached or failed histories cannot masquerade as completed image
   assert.deepEqual(await client.getOutputs("one"), []);
   history = { status: { completed: true, status_str: "error" } };
   await assert.rejects(client.getOutputs("one"), /执行失败/);
+  history.status.messages = [["execution_interrupted", {}]];
+  await assert.rejects(client.getOutputs("one"), /在 ComfyUI 中被打断/);
   history.status.messages = [
     [
       "execution_error",

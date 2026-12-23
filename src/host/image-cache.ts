@@ -91,6 +91,10 @@ export class ImageCache {
       (entry: any) => entry.isFile && entry.name === name,
     );
     if (!file) throw new AppError("CACHE_MISSING", "缓存图片已清理。");
+    return { file, bytes: await this.readFile(file) };
+  }
+  // Use the original UXP file handle even if the user selects a new cache folder.
+  async readFile(file: any): Promise<Uint8Array> {
     if ((await file.getMetadata()).size > 100 * 1024 * 1024)
       throw new AppError("OUTPUT_SIZE", "图片超过 100 MB。");
     const bytes = new Uint8Array(
@@ -98,7 +102,7 @@ export class ImageCache {
     );
     if (bytes.length > 100 * 1024 * 1024)
       throw new AppError("OUTPUT_SIZE", "图片超过 100 MB。");
-    return { file, bytes };
+    return bytes;
   }
   async clear(clearArtifacts?: () => Promise<{scripts:number;agent:number;runtime:number}>) {
     const folder = await this.folder();

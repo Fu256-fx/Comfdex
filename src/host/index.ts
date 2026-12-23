@@ -1,4 +1,5 @@
 import { withModelReconnect } from "./model-reconnect";
+import { taskSnapshots } from "../core/task-snapshots";
 import {studioModal} from "./studio-modal";
 import {prepareAtmosphere,atmosphereAux} from "./atmosphere-preview";
 import { normalizeComfyUrl, defaultState, patchState, restoreState } from "../core/config";
@@ -85,7 +86,7 @@ const sdppp = new SdpppPhotoshop(
     ...(await colorWriteOptions()),
     onNaturalColor: (result) => jobs.recordNaturalColor(result),
   }),
-  () => jobs.canWriteSdppp(),
+  () => jobs.sdpppOwner(),
 );
 const sessionId = createUuid();
 let scannedPackages = new Set<string>();
@@ -326,7 +327,7 @@ const agent = new AgentRunner({
       const { request, preset, screenLayer } = await glowRequest(state, client, glowArgs);
       checkAgentStop(signal);
       currentEngine = "local";
-      const { id } = await jobs.enqueue({ ...request, expectedDocumentId: documentId });
+      const { id } = jobs.start({ ...request, expectedDocumentId: documentId });
       const result = await awaitAgentJob(id, () => jobs.list(), () => jobs.cancel(id), signal);
       return {
         id,
@@ -394,7 +395,7 @@ const agent = new AgentRunner({
       const request = await localRequest(state,client,args,resolveSecondaryImage);
       checkAgentStop(signal);
       currentEngine = "local";
-      const {id} = await jobs.enqueue({...request,expectedDocumentId:documentId});
+      const {id} = jobs.start({...request,expectedDocumentId:documentId});
       const result = await awaitAgentJob(id,() => jobs.list(),() => jobs.cancel(id),signal);
       return {id,layerId:result.layerId,layerIds:result.layerIds,message:result.message};
     }
@@ -436,7 +437,8 @@ const agent = new AgentRunner({
       args.naturalColor === false
         ? { naturalColor: false }
         : await colorWriteOptions();
-    const receipt = await cloudJobs.writeSelection(id,createUuid(),sessionId,writeOpts);
+    checkAgentStop(signal);
+    const receipt = await cloudJobs.writeSelection(id,createUuid(),sessionId,writeOpts,signal);
     return {id,layerId:receipt.layerId,documentId:receipt.documentId};
   },
   async web(name,args,signal) {
@@ -536,6 +538,7 @@ const allowed = new Set([
   "glow.fullscreen",
   "tasks.list",
   "tasks.cancel",
+  "tasks.detach",
   "tasks.retry",
   "tasks.clear",
   "job.start",
@@ -768,6 +771,7 @@ async function chatMessages(messages: any[]) {
 function tasksActive() {
   return jobs.hasActive() || cloudJobs.hasActive() || cloudSubmissions.size > 0;
 }
+const snapshotTasks = taskSnapshots(sessionId);
 function taskList() {
   return { local: jobs.list(), cloud: cloudJobs.list() };
 }
@@ -1127,7 +1131,7 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
       }
     }
     case "tasks.list":
-      return taskList();
+      return snapshotTasks(taskList(), payload?.revision);
     case "tasks.clear":
       jobs.clearFailed();
       cloudJobs.clearFailed();
@@ -1145,6 +1149,9 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
         return jobs.hasActive() ? local : cloud;
       return currentEngine === "cloud" ? cloud ?? local : local ?? cloud;
     }
+    case "tasks.detach":
+      if (payload?.kind !== "local") throw new AppError("TASK_INPUT", "仅支持结束本地任务跟踪。");
+      return jobs.detach(payload.id);
     case "job.retry":
     case "job.interrupt":
     case "tasks.cancel":
@@ -1223,7 +1230,7 @@ async function dispatch(op: string, payload: any, progress: (update: ChatProgres
       return cloudJobs.open(payload?.id);
     case "cloud.save":
       if (platform.saveImage) {
-        const { bytes, mime } = cloudJobs.image(payload?.id);
+        const { bytes, mime } = await cloudJobs.image(payload?.id);
         return platform.saveImage(bytes, mime);
       }
       throw new AppError("OPERATION_INVALID", "请在 Photoshop 中打开并保存图片。");

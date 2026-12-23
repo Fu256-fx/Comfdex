@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { inflateSync } from "node:zlib";
+import { decodeBase64, encodeBase64 } from "../../src/core/base64";
 import {
   captureBounds,
   defaultImageInput,
@@ -21,6 +22,15 @@ import { tools, resolveToolWorkflow } from "../../src/ui/catalog";
 import { validateWorkflow } from "../../src/core/workflows";
 import type { ApiWorkflow, DocumentRef, NodeCatalog } from "../../src/types";
 
+test("Base64 image transport matches native bytes across padding, offset views and chunk boundaries", () => {
+  const data = Uint8Array.from({ length: 1024 * 1024 + 25 }, (_, index) => (index * 73) & 255);
+  for (const length of [0, 1, 2, 3, 4, 6142, 6143, 6144, 6145, 6146, 12288, 12289, 1048577]) {
+    const bytes = data.subarray(17, 17 + length);
+    const encoded = encodeBase64(bytes);
+    assert.equal(encoded, Buffer.from(bytes).toString("base64"));
+    if (length) assert.deepEqual(decodeBase64(encoded), bytes);
+  }
+});
 const document: DocumentRef = {
   id: 7,
   sessionId: "test",

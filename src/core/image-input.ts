@@ -161,7 +161,7 @@ const CRC32_TABLE = (() => {
   return table;
 })();
 
-function crc32(bytes: Uint8Array): number {
+export function crc32(bytes: Uint8Array): number {
   let crc = 0xffffffff;
   for (let i = 0; i < bytes.length; i++)
     crc = (crc >>> 8) ^ CRC32_TABLE[(crc ^ bytes[i]) & 255];

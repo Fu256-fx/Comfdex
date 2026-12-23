@@ -409,6 +409,8 @@ export class ComfyClient {
       const messages = Array.isArray(record.status.messages)
         ? record.status.messages
         : [];
+      if (messages.some((entry: unknown) => Array.isArray(entry) && entry[0] === "execution_interrupted"))
+        throw new AppError("COMFY_EXECUTION", "任务已在 ComfyUI 中被打断，未回写结果。");
       const failure = [...messages]
         .reverse()
         .find(
@@ -458,7 +460,7 @@ export class ComfyClient {
       throw new AppError("OUTPUT_EMPTY", "任务已完成，但没有可用的图片输出。");
     return assets;
   }
-  async interrupt(promptId: string): Promise<{ cancelled: boolean }> {
+  async interrupt(promptId: string): Promise<{ cancelled: boolean; state?: string }> {
     this.assertOwned(promptId);
     let result;
     try {

@@ -1034,19 +1034,39 @@ export async function awaitAgentJob(
   cancel: () => unknown,
   signal?: ChatStopSignal,
 ) {
-  for (;;) {
-    const job = list().find((item) => item.id === id);
-    if (!job) throw new AppError("AGENT_JOB", "任务已清理。");
-    if (job.status === "completed") return job;
-    if (["failed", "cancelled", "write-pending"].includes(job.status))
-      throw new AppError(job.errorCode ?? "AGENT_JOB", job.message);
-    if (signal?.aborted) {
-      try {
-        await cancel();
-      } finally {
+  const current = () => list().find(item => item.id === id);
+  let stopping: Promise<void> | undefined;
+  let wake: (() => void) | undefined;
+  const stop = () => {
+    const job = current();
+    // Photoshop writes are atomic. Wait for the result instead of interrupting a modal edit.
+    if (job && !stopping && !["writing","completed","failed","cancelled","write-pending","cancelling"].includes(job.status)) {
+      stopping = (async () => {
+        try { await cancel(); } catch { /* The queue exposes failed interruption and retry. */ }
+      })();
+    }
+    wake?.();
+  };
+  signal?.addEventListener("abort", stop, {once:true});
+  try {
+    for (;;) {
+      const job = current();
+      if (signal?.aborted && job?.status !== "writing") {
+        if (!stopping) stop();
+        await stopping;
         checkAgentStop(signal);
       }
+      if (!job) throw new AppError("AGENT_JOB", "任务已清理。");
+      if (job.status === "completed") return job;
+      if (["failed", "cancelled", "write-pending"].includes(job.status))
+        throw new AppError(job.errorCode ?? "AGENT_JOB", job.message);
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, 350);
+        wake = () => { clearTimeout(timer); resolve(); };
+      });
+      wake = undefined;
     }
-    await new Promise((resolve) => setTimeout(resolve, 350));
+  } finally {
+    signal?.removeEventListener("abort", stop);
   }
 }

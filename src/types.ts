@@ -118,6 +118,7 @@ export interface BasicJob {
   progressPhase?: string;
   canRetry?: boolean;
   cancelFailed?: boolean;
+  canDetach?: boolean;
   errorCode?: string;
   workflowOutputs?: Record<string, unknown>;
   naturalColorResults?: import("./core/natural-color").NaturalColorResult[];

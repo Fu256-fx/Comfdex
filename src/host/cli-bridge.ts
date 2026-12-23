@@ -1,7 +1,7 @@
 import type { CliBridge } from "./platform";
 import type { CliBridgeConfig, CliEngineId } from "../types";
 import type { ChatStopSignal } from "../core/prompt-chat";
-import { cliAnswer, agySettings, CLI_POWERSHELL, CLI_TIMEOUT, cliInvocation, cliPng, requireCli, type CliRequest } from "../core/cli-config";
+import { cliAnswer, agySettings, CLI_POWERSHELL, CLI_TIMEOUT, CLI_WORK_TIMEOUT, cliInvocation, cliPng, requireCli, type CliRequest } from "../core/cli-config";
 import { requireCliProxy } from "../core/network";
 import { AppError } from "../core/errors";
 import { createUuid } from "../core/id";
@@ -77,7 +77,8 @@ export function createUxpCliBridge(storage: any, shell: any): CliBridge {
         await file.write(cliPng(url).buffer, binary);
         images.push(file.nativePath);
       }
-      const timeout = request || setup?.action === "install" ? CLI_TIMEOUT : setup?.action === "models" ? 45000 : 20000;
+      const timeout = request?.work ? CLI_WORK_TIMEOUT :
+        request || setup?.action === "install" ? CLI_TIMEOUT : setup?.action === "models" ? 45000 : 20000;
       if (setup?.action === "models" || request && (!config.commands?.[request.engine] || /\.ps1$/i.test(config.commands[request.engine]!)))
         await (await dir.createFile("utf8.ps1")).write(CLI_POWERSHELL);
       if (request?.engine === "agy") {

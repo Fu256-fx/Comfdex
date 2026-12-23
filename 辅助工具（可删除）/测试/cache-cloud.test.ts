@@ -104,6 +104,45 @@ test("GRS uses the documented async endpoints and supplies its built-in image ca
   assert.equal(calls[1].url, "https://grsaiapi.com/v1/api/result?id=task-123");
 });
 
+test("evicted cloud images use the original file even after switching cache folders", async () => {
+  const data = memoryFolder("PluginData");
+  const selected = memoryFolder("NewCache");
+  let tokenFolder: any;
+  const cache = new ImageCache({
+    formats: { binary: "binary" },
+    localFileSystem: {
+      getDataFolder: async () => data,
+      getFolder: async () => selected,
+      createPersistentToken: async (folder: any) => { tokenFolder = folder; return "test"; },
+      getEntryForPersistentToken: async () => tokenFolder,
+    },
+  });
+  const original = await cache.folder();
+  const png = encodePng(new Uint8Array([13, 15, 17, 255]), 1, 1, 4);
+  const adapter = {
+    baseUrl: "https://test.invalid",
+    startImage: async () => ({
+      id: "remote",
+      status: "succeeded",
+      results: [{ dataUrl: "data:image/png;base64," + Buffer.from(png).toString("base64") }],
+    }),
+  };
+  const jobs = new CloudJobs({}, cache, async () => adapter as any, undefined, 1);
+  const [first] = ["a", "b", "c"].map(requestId => jobs.start({
+    requestId, serviceId: "test", modelId: "test", prompt: "test", aspectRatio: "1:1", imageSize: "1K",
+  }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(jobs.hasActive(), false);
+  const name = "comfdex-" + first.id + "-cloud.png";
+  await cache.choose();
+  await cache.write(new Uint8Array([1, 2, 3]), name);
+  assert.deepEqual((await jobs.image(first.id)).bytes, png);
+  await (await original.getEntry(name)).write(new Uint8Array([3, 4, 5]).buffer);
+  await assert.rejects(jobs.preview(first.id), { code: "CACHE_CHANGED" });
+  jobs.clearResult();
+  await assert.rejects(jobs.image(first.id), { code: "CLOUD_IMAGE" });
+});
+
 test("cloud task captures one submission, retries a failed download, caches the image, and opens it without resubmission", async () => {
   const originalFetch = globalThis.fetch;
   const png = encodePng(new Uint8Array(16).fill(255), 2, 2, 4);
@@ -172,7 +211,7 @@ test("cloud task captures one submission, retries a failed download, caches the 
     await wait("completed");
     assert.equal(submits, 1);
     assert.equal(cached, 1);
-    const preview = jobs.preview(first.id).dataUrl;
+    const preview = (await jobs.preview(first.id)).dataUrl;
     assert.deepEqual(
       new Uint8Array(Buffer.from(preview.split(",")[1], "base64")),
       png,
@@ -184,6 +223,56 @@ test("cloud task captures one submission, retries a failed download, caches the 
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("ending a stalled download aborts it and releases its slot without accepting late bytes", async () => {
+  let resolveDownload!: (value: Response) => void;
+  let signal: AbortSignal | undefined;
+  let saved = 0;
+  const adapter = {
+    baseUrl: "https://test.invalid",
+    startImage: async () => ({id:"remote",status:"succeeded",results:[{url:"https://test.invalid/output"}]}),
+  };
+  const jobs = new CloudJobs({}, {write: async () => {saved++;}} as any, async () => adapter as any, undefined, 1,
+    async (_url, init) => {
+      signal = init?.signal ?? undefined;
+      return new Promise<Response>(resolve => {resolveDownload = resolve;});
+    });
+  const job = jobs.start({requestId:"cancel-download",serviceId:"test",modelId:"model",prompt:"x",aspectRatio:"1:1",imageSize:"1K"});
+  await new Promise(resolve => setImmediate(resolve));
+  jobs.end(job.id);
+  await new Promise(resolve => setImmediate(resolve));
+  const released = !jobs.hasActive();
+  resolveDownload(new Response(encodePng(new Uint8Array(4),1,1,4)));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(released,true);
+  assert.equal(signal?.aborted,true);
+  assert.equal(jobs.get()?.status,"cancelled");
+  assert.equal(saved,0);
+});
+
+test("cloud download rejects oversized headers before buffering and retries without billing another submission", async () => {
+  let calls = 0, buffered = 0;
+  const adapter = {
+    baseUrl:"https://test.invalid",
+    startImage: async () => { calls++; return {id:"remote", status:"succeeded",results:[{url:"https://test.invalid/output"}]}; },
+  };
+  let oversized = true;
+  const jobs = new CloudJobs({}, {write: async () => ({name:"output.png"})} as any, async () => adapter as any, undefined, 1,
+    async () => ({
+      ok:true,headers:new Headers({"content-length":oversized ? "104857601" : "70"}),
+      async arrayBuffer() {buffered++; return encodePng(new Uint8Array(4),1,1,4).buffer;},
+    } as Response));
+  const job = jobs.start({requestId:"size",serviceId:"test",modelId:"model",prompt:"x",aspectRatio:"1:1",imageSize:"1K"});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(buffered,0);
+  assert.equal(jobs.get()?.errorCode,"OUTPUT_SIZE");
+  oversized = false;
+  await jobs.retry(job.id);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(jobs.get()?.status,"completed");
+  assert.equal(calls,1);
+  assert.equal(buffered,1);
 });
 
 test("ending cloud tracking during submission drains the request without caching or reviving the job", async () => {

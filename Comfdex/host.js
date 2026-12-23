@@ -57,18 +57,21 @@ var init_errors = __esm({
 
 // ../src/core/base64.ts
 function encodeBase64(bytes) {
-  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   const chunks = [];
-  let chunk2 = "";
+  const chunk2 = new Uint8Array(Math.min(8192, Math.ceil(bytes.length / 3) * 4));
+  let offset = 0;
   for (let i = 0; i < bytes.length; i += 3) {
     const v = bytes[i] << 16 | (bytes[i + 1] ?? 0) << 8 | (bytes[i + 2] ?? 0);
-    chunk2 += alphabet[v >>> 18 & 63] + alphabet[v >>> 12 & 63] + (i + 1 < bytes.length ? alphabet[v >>> 6 & 63] : "=") + (i + 2 < bytes.length ? alphabet[v & 63] : "=");
-    if (chunk2.length >= 8192) {
-      chunks.push(chunk2);
-      chunk2 = "";
+    chunk2[offset++] = codes[v >>> 18];
+    chunk2[offset++] = codes[v >>> 12 & 63];
+    chunk2[offset++] = i + 1 < bytes.length ? codes[v >>> 6 & 63] : paddingCode;
+    chunk2[offset++] = i + 2 < bytes.length ? codes[v & 63] : paddingCode;
+    if (offset === chunk2.length) {
+      chunks.push(Reflect.apply(String.fromCharCode, null, chunk2));
+      offset = 0;
     }
   }
-  chunks.push(chunk2);
+  if (offset) chunks.push(Reflect.apply(String.fromCharCode, null, chunk2.subarray(0, offset)));
   return chunks.join("");
 }
 function decodeBase64(value, maxBytes2 = 100 * 1024 * 1024) {
@@ -80,7 +83,6 @@ function decodeBase64(value, maxBytes2 = 100 * 1024 * 1024) {
   const length = Math.floor(value.length * 3 / 4) - padding;
   if (!length || length > maxBytes2)
     throw new Error("\u56FE\u7247\u6570\u636E\u4E3A\u7A7A\u6216\u8D85\u8FC7\u5927\u5C0F\u9650\u5236\u3002");
-  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   const lookup = new Int16Array(128).fill(-1);
   for (let i = 0; i < alphabet.length; i++) lookup[alphabet.charCodeAt(i)] = i;
   const output = new Uint8Array(length);
@@ -96,8 +98,12 @@ function decodeBase64(value, maxBytes2 = 100 * 1024 * 1024) {
   }
   return output;
 }
+var alphabet, codes, paddingCode;
 var init_base64 = __esm({
   "../src/core/base64.ts"() {
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    codes = Uint8Array.from(alphabet, (char) => char.charCodeAt(0));
+    paddingCode = "=".charCodeAt(0);
   }
 });
 
@@ -325,7 +331,7 @@ function cliInvocation(request, paths, output) {
     if (engine === "codex") {
       const at = args.indexOf("mcp_servers={}");
       if (at < 0) throw new AppError("CLI_MCP", "\u65E0\u6CD5\u914D\u7F6E Codex \u5DE5\u5177\u3002");
-      args[at] = "mcp_servers={comfdex={command='" + folder + "ComfdexCliBridge.exe',args=['--mcp'],required=true,default_tools_approval_mode='approve',tool_timeout_sec=600}}";
+      args[at] = "mcp_servers={comfdex={command='" + folder + "ComfdexCliBridge.exe',args=['--mcp'],required=true,default_tools_approval_mode='approve',tool_timeout_sec=" + MCP_TOOL_TIMEOUT_SECONDS + "}}";
     } else {
       args.push("--mcp-config", folder + "mcp.json", "--allowedTools", "mcp__comfdex");
     }
@@ -358,7 +364,7 @@ function cliPng(url) {
   if (!url.startsWith(prefix2)) throw new AppError("CLI_IMAGE", "\u9644\u56FE\u9700\u4E3A PNG\u3002");
   return decodeBase64(url.slice(prefix2.length), 24 * 1024 * 1024);
 }
-var CLI_ENGINES, CLI_EFFORTS, CLI_TIMEOUT, CLI_POWERSHELL, trimmed, cleanPath, agySettings, AGY_SETTINGS;
+var CLI_ENGINES, CLI_EFFORTS, CLI_TIMEOUT, CLI_WORK_TIMEOUT, MCP_TOOL_TIMEOUT_SECONDS, CLI_POWERSHELL, trimmed, cleanPath, agySettings, AGY_SETTINGS;
 var init_cli_config = __esm({
   "../src/core/cli-config.ts"() {
     init_agy();
@@ -374,6 +380,8 @@ var init_cli_config = __esm({
       max: "\u6700\u9AD8"
     };
     CLI_TIMEOUT = 6e5;
+    CLI_WORK_TIMEOUT = 55 * 60 * 1e3;
+    MCP_TOOL_TIMEOUT_SECONDS = 50 * 60;
     CLI_POWERSHELL = `
 $ErrorActionPreference = 'Stop'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
@@ -409,7 +417,7 @@ var release_default;
 var init_release = __esm({
   "../src/release.json"() {
     release_default = {
-      version: "1.2.19",
+      version: "1.2.20",
       repository: "Fu256-fx/Comfdex",
       updateMirror: {
         cnbRepository: "",
@@ -9076,6 +9084,27 @@ async function withModelReconnect(request, progress, signal, options) {
   }
 }
 
+// ../src/core/task-snapshots.ts
+function sameJobs(previous, next) {
+  return previous.length === next.length && next.every((job, index) => {
+    const old = previous[index];
+    const keys = Object.keys(job);
+    return keys.length === Object.keys(old).length && keys.every((key) => Object.prototype.hasOwnProperty.call(old, key) && Object.is(old[key], job[key]));
+  });
+}
+function taskSnapshots(sessionId2) {
+  let previous;
+  let sequence = 0;
+  return (list, knownRevision) => {
+    if (!previous || !sameJobs(previous.local, list.local) || !sameJobs(previous.cloud, list.cloud)) {
+      sequence++;
+      previous = list;
+    }
+    const revision = sessionId2 + "-" + sequence;
+    return knownRevision === revision ? { unchanged: true } : { ...list, revision };
+  };
+}
+
 // ../src/host/studio-modal.ts
 init_errors();
 var routes = {
@@ -9648,6 +9677,8 @@ false\r
     if (!record) return;
     if (record.status?.status_str === "error") {
       const messages = Array.isArray(record.status.messages) ? record.status.messages : [];
+      if (messages.some((entry) => Array.isArray(entry) && entry[0] === "execution_interrupted"))
+        throw new AppError("COMFY_EXECUTION", "\u4EFB\u52A1\u5DF2\u5728 ComfyUI \u4E2D\u88AB\u6253\u65AD\uFF0C\u672A\u56DE\u5199\u7ED3\u679C\u3002");
       const failure2 = [...messages].reverse().find(
         (entry) => Array.isArray(entry) && entry[0] === "execution_error"
       )?.[1];
@@ -11122,10 +11153,10 @@ function boundary(document2, region) {
   };
 }
 var SdpppPhotoshop = class {
-  constructor(photoshop2, colorWriteOptions2 = async () => ({}), canMutate = () => true) {
+  constructor(photoshop2, colorWriteOptions2 = async () => ({}), writeOwner = () => true) {
     this.photoshop = photoshop2;
     this.colorWriteOptions = colorWriteOptions2;
-    this.canMutate = canMutate;
+    this.writeOwner = writeOwner;
     __publicField(this, "dirty", 0);
     __publicField(this, "previous", "");
     __publicField(this, "serial", Promise.resolve());
@@ -11181,7 +11212,17 @@ var SdpppPhotoshop = class {
     };
   }
   call(action, params) {
-    const operation = this.serial.then(() => this.execute(action, params));
+    const mutating = ["sendImages", "sendText", "runPhotoshopActionOnLayer"].includes(action);
+    const owner = mutating ? this.writeOwner() : void 0;
+    const dynamicDocument = mutating && (!params?.document_identify || special(params.document_identify) === "document");
+    const documentId = dynamicDocument ? this.photoshop.app.activeDocument?.id : void 0;
+    const guard = () => {
+      if (!owner || owner !== this.writeOwner())
+        throw new AppError("TASK_CANCELLED", "\u4EFB\u52A1\u5DF2\u53D6\u6D88\u6216\u5207\u6362\uFF0C\u5DF2\u505C\u6B62 SDPPP \u56DE\u4F20\u3002");
+      if (dynamicDocument && (!documentId || this.photoshop.app.activeDocument?.id !== documentId))
+        throw new AppError("PS_DOCUMENT_CHANGED", "\u6D3B\u52A8\u6587\u6863\u5DF2\u5207\u6362\uFF0C\u5DF2\u505C\u6B62 SDPPP \u56DE\u4F20\u3002");
+    };
+    const operation = this.serial.then(() => this.execute(action, params, mutating ? guard : void 0));
     this.serial = operation.then(
       () => {
       },
@@ -11219,7 +11260,8 @@ var SdpppPhotoshop = class {
       throw new AppError("PS_LAYER", `SDPPP \u6307\u5B9A\u7684\u56FE\u5C42\u4E0D\u5B58\u5728\uFF1A${value}`);
     return layer;
   }
-  async execute(action, params) {
+  async execute(action, params, guard) {
+    guard?.();
     const colorOptions = action === "sendImages" ? await this.colorWriteOptions() : {};
     const document2 = this.document(params?.document_identify);
     if (action === "getSpecialIdentifierValue") {
@@ -11275,11 +11317,6 @@ var SdpppPhotoshop = class {
       return {
         text: this.layer(document2, params.layer_identify).textItem.contents
       };
-    const mutating = [
-      "sendImages",
-      "sendText",
-      "runPhotoshopActionOnLayer"
-    ].includes(action);
     return this.photoshop.core.executeAsModal(
       async (context) => {
         const common = {
@@ -11361,19 +11398,24 @@ var SdpppPhotoshop = class {
             layer_infos: values.map(info)
           };
         }
-        if (!mutating)
+        if (!guard)
           throw new AppError("SDPPP_ACTION", `\u5C1A\u672A\u63A5\u5165 SDPPP \u64CD\u4F5C\uFF1A${action}`);
+        const cancelled = () => {
+          try {
+            guard();
+            return false;
+          } catch {
+            return true;
+          }
+        };
         const colors = [];
-        if (!this.canMutate())
-          throw new AppError(
-            "TASK_CANCELLED",
-            "\u4EFB\u52A1\u5DF2\u53D6\u6D88\uFF0C\u5DF2\u505C\u6B62 SDPPP \u56DE\u4F20\u3002"
-          );
+        guard();
         const history = await context.hostControl.suspendHistory({
           documentID: document2.id,
           name: "Comfdex \xB7 SDPPP"
         });
         try {
+          guard();
           if (action === "sendText")
             this.layer(document2, params.layer_identify).textItem.contents = String(params.text);
           if (action === "runPhotoshopActionOnLayer") {
@@ -11405,6 +11447,7 @@ var SdpppPhotoshop = class {
               ],
               {}
             );
+            guard();
             await found.item.play();
           }
           const written = [];
@@ -11440,11 +11483,7 @@ var SdpppPhotoshop = class {
               }
             }
             for (let index = 0; index < params.image_blobs.length; index++) {
-              if (!this.canMutate())
-                throw new AppError(
-                  "TASK_CANCELLED",
-                  "\u4EFB\u52A1\u5DF2\u53D6\u6D88\uFF0C\u5DF2\u505C\u6B62 SDPPP \u56DE\u4F20\u3002"
-                );
+              guard();
               const blob = params.image_blobs[index];
               if (!blob.pngData?.comfdexBase64)
                 throw new AppError(
@@ -11464,6 +11503,7 @@ var SdpppPhotoshop = class {
               const layer = special(layerName) === "new" ? await document2.createLayer({
                 name: params.new_layer_name || "Comfdex"
               }) : this.layer(document2, layerName);
+              guard();
               await putDocumentPixels(
                 this.photoshop,
                 document2,
@@ -11481,7 +11521,7 @@ var SdpppPhotoshop = class {
                   colorOptions.naturalColorSettings,
                   void 0,
                   void 0,
-                  () => !this.canMutate()
+                  cancelled
                 ) : {
                   status: "skipped",
                   reason: "\u5DE5\u4F5C\u6D41\u5199\u5165\u5DF2\u6709\u56FE\u5C42\uFF0C\u5DF2\u4FDD\u7559\u539F\u6709\u8C03\u6574\u5173\u7CFB"
@@ -11493,13 +11533,10 @@ var SdpppPhotoshop = class {
               });
             }
           }
-          if (!this.canMutate())
-            throw new AppError(
-              "TASK_CANCELLED",
-              "\u4EFB\u52A1\u5DF2\u53D6\u6D88\uFF0C\u5DF2\u505C\u6B62 SDPPP \u56DE\u4F20\u3002"
-            );
+          guard();
           await context.hostControl.resumeHistory(history, true);
           for (const color3 of colors) {
+            if (cancelled()) break;
             try {
               colorOptions.onNaturalColor?.(color3);
             } catch {
@@ -13398,6 +13435,7 @@ var BasicJobs = class {
     __publicField(this, "pending", []);
     __publicField(this, "active");
     __publicField(this, "latest");
+    __publicField(this, "completionOrder", 0);
   }
   get() {
     const entry = this.active ?? this.pending[0] ?? this.latest;
@@ -13420,15 +13458,18 @@ var BasicJobs = class {
   }
   trimHistory(keep) {
     const done = [...this.entries.values()].filter(
-      (entry) => !entry.capturing && finished(entry.job) && entry.job.status !== "failed"
-    );
+      (entry) => entry !== this.active && !entry.capturing && finished(entry.job) && entry.job.status !== "failed"
+    ).sort((a, b) => a.completedAtOrder - b.completedAtOrder);
     for (const entry of done.slice(0, Math.max(0, done.length - keep))) {
       this.entries.delete(entry.job.id);
       if (entry === this.latest) this.latest = void 0;
     }
   }
   canWriteSdppp() {
-    return this.active?.canWriteSdppp() ?? false;
+    return !!this.sdpppOwner();
+  }
+  sdpppOwner() {
+    return this.active?.canWriteSdppp() ? this.active.job.id : void 0;
   }
   recordNaturalColor(result) {
     this.active?.recordNaturalColor(result);
@@ -13496,23 +13537,40 @@ var BasicJobs = class {
     if (entry !== this.active) return;
     this.active = void 0;
     this.latest = entry;
+    entry.completedAtOrder = ++this.completionOrder;
     this.trimHistory(20);
     this.drain();
   }
   interrupt(id2) {
     return this.cancel(id2);
   }
+  finishCancellation(entry) {
+    if (entry === this.active) this.release(entry);
+    else {
+      entry.completedAtOrder = ++this.completionOrder;
+      this.trimHistory(20);
+    }
+  }
+  detach(id2) {
+    const entry = this.entries.get(id2);
+    if (!entry || !entry.get().canDetach)
+      throw new AppError("TASK_INTERRUPT", "\u5F53\u524D\u4EFB\u52A1\u65E0\u6CD5\u7ED3\u675F\u8DDF\u8E2A\u3002");
+    entry.detach();
+    this.finishCancellation(entry);
+    return entry.get();
+  }
   async cancel(id2) {
     const entry = this.entries.get(id2);
     if (!entry) throw new AppError("TASK_INTERRUPT", "\u627E\u4E0D\u5230\u8BE5\u4EFB\u52A1\u3002");
     if (this.pending.includes(entry) || entry.job.status === "write-pending" && entry.job.output) {
       entry.cancelPending();
+      entry.completedAtOrder = ++this.completionOrder;
       this.removePending(entry);
       this.trimHistory(20);
       return entry.get();
     }
     const result = await entry.interrupt(id2);
-    if (!entry.runActive && !entry.job.cancelFailed) this.release(entry);
+    if (!entry.runActive && !entry.job.cancelFailed) this.finishCancellation(entry);
     return result;
   }
   async retry(id2) {
@@ -13533,6 +13591,7 @@ var LocalJob = class {
     this.cache = cache;
     this.naturalColorEnabled = naturalColorEnabled;
     this.native = native;
+    __publicField(this, "completedAtOrder", 0);
     __publicField(this, "job");
     __publicField(this, "ready");
     __publicField(this, "capturing", false);
@@ -13559,9 +13618,18 @@ var LocalJob = class {
     __publicField(this, "cancelled", false);
     __publicField(this, "runActive", false);
     __publicField(this, "cancelOperation");
+    __publicField(this, "cancelMessage", "\u5DF2\u53D6\u6D88\u672C\u5730\u4EFB\u52A1\uFF0C\u672A\u63D0\u4EA4\u5230\u540E\u7AEF\u3002");
   }
   get() {
-    return { ...this.job };
+    const snapshot = { ...this.job };
+    if (this.cancelled && this.job.cancelFailed && !this.runActive && !this.cancelOperation)
+      snapshot.canDetach = true;
+    return snapshot;
+  }
+  detach() {
+    this.job.cancelFailed = false;
+    this.state("cancelled", "\u5DF2\u7ED3\u675F\u672C\u5730\u8DDF\u8E2A\uFF0C\u540E\u7AEF\u53EF\u80FD\u7EE7\u7EED\u8FD0\u884C\uFF0C\u4E0D\u518D\u56DE\u5199\u3002");
+    this.dispose();
   }
   recordNaturalColor(result) {
     this.job.naturalColorResults = [
@@ -13726,13 +13794,15 @@ var LocalJob = class {
     else
       this.state(
         this.runActive ? "cancelling" : "cancelled",
-        this.runActive ? "\u6253\u65AD\u5DF2\u786E\u8BA4\uFF0C\u6B63\u5728\u7ED3\u675F\u5F53\u524D\u4EFB\u52A1\u2026" : "\u5DF2\u6253\u65AD\uFF0C\u5F53\u524D\u7ED3\u679C\u56DE\u5199\u5DF2\u53D6\u6D88\u3002"
+        this.cancelMessage
       );
   }
   async cancelBackend() {
     try {
-      if (this.job.promptId && this.client)
-        await this.client.interrupt(this.job.promptId);
+      if (this.job.promptId && this.client) {
+        const result = await this.client.interrupt(this.job.promptId);
+        this.cancelMessage = result.cancelled ? "\u540E\u7AEF\u5DF2\u63A5\u53D7\u6253\u65AD\u8BF7\u6C42\uFF0C\u5DF2\u53D6\u6D88\u56DE\u5199\u3002" : result.state === "finished" ? "\u540E\u7AEF\u4EFB\u52A1\u5DF2\u5B8C\u6210\uFF0C\u5DF2\u53D6\u6D88\u56DE\u5199\u3002" : result.state === "not_found" ? "\u540E\u7AEF\u672A\u627E\u5230\u4EFB\u52A1\uFF0C\u5DF2\u53D6\u6D88\u56DE\u5199\u3002" : "\u540E\u7AEF\u4EFB\u52A1\u5DF2\u7ED3\u675F\u6216\u672A\u627E\u5230\uFF0C\u5DF2\u53D6\u6D88\u56DE\u5199\u3002";
+      }
       this.job.cancelFailed = false;
     } catch (error) {
       this.job.cancelFailed = true;
@@ -14323,6 +14393,7 @@ var LocalJob = class {
             );
           this.state("running", "\u5DE5\u4F5C\u6D41\u6B63\u5728\u8FD0\u884C\u2026");
           await new Promise((resolve) => setTimeout(resolve, 1500));
+          await this.checkpoint();
           result = await client.getWorkflowResult(promptId);
         }
         await this.checkpoint();
@@ -14343,6 +14414,7 @@ var LocalJob = class {
             "\u7B49\u5F85\u8D85\u8FC7 45 \u5206\u949F\uFF0C\u53EF\u91CD\u8BD5\u8BFB\u53D6\u5DF2\u6709\u4EFB\u52A1\u3002"
           );
         await new Promise((resolve) => setTimeout(resolve, 1500));
+        await this.checkpoint();
         outputs = await client.getOutputs(promptId);
       }
       await this.checkpoint();
@@ -17232,7 +17304,7 @@ function createUxpCliBridge(storage3, shell3) {
         await file.write(cliPng(url).buffer, binary2);
         images.push(file.nativePath);
       }
-      const timeout = request || setup?.action === "install" ? CLI_TIMEOUT : setup?.action === "models" ? 45e3 : 2e4;
+      const timeout = request?.work ? CLI_WORK_TIMEOUT : request || setup?.action === "install" ? CLI_TIMEOUT : setup?.action === "models" ? 45e3 : 2e4;
       if (setup?.action === "models" || request && (!config.commands?.[request.engine] || /\.ps1$/i.test(config.commands[request.engine])))
         await (await dir.createFile("utf8.ps1")).write(CLI_POWERSHELL);
       if (request?.engine === "agy") {
@@ -22612,20 +22684,45 @@ async function runLocalComfy(args, deps) {
   throw new AppError("AGENT_ARGS", "\u672A\u77E5\u7684\u672C\u673A ComfyUI \u64CD\u4F5C\uFF1A" + action);
 }
 async function awaitAgentJob(id2, list, cancel, signal) {
-  for (; ; ) {
-    const job = list().find((item) => item.id === id2);
-    if (!job) throw new AppError("AGENT_JOB", "\u4EFB\u52A1\u5DF2\u6E05\u7406\u3002");
-    if (job.status === "completed") return job;
-    if (["failed", "cancelled", "write-pending"].includes(job.status))
-      throw new AppError(job.errorCode ?? "AGENT_JOB", job.message);
-    if (signal?.aborted) {
-      try {
-        await cancel();
-      } finally {
+  const current = () => list().find((item) => item.id === id2);
+  let stopping;
+  let wake;
+  const stop = () => {
+    const job = current();
+    if (job && !stopping && !["writing", "completed", "failed", "cancelled", "write-pending", "cancelling"].includes(job.status)) {
+      stopping = (async () => {
+        try {
+          await cancel();
+        } catch {
+        }
+      })();
+    }
+    wake?.();
+  };
+  signal?.addEventListener("abort", stop, { once: true });
+  try {
+    for (; ; ) {
+      const job = current();
+      if (signal?.aborted && job?.status !== "writing") {
+        if (!stopping) stop();
+        await stopping;
         checkAgentStop(signal);
       }
+      if (!job) throw new AppError("AGENT_JOB", "\u4EFB\u52A1\u5DF2\u6E05\u7406\u3002");
+      if (job.status === "completed") return job;
+      if (["failed", "cancelled", "write-pending"].includes(job.status))
+        throw new AppError(job.errorCode ?? "AGENT_JOB", job.message);
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 350);
+        wake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+      wake = void 0;
     }
-    await new Promise((resolve) => setTimeout(resolve, 350));
+  } finally {
+    signal?.removeEventListener("abort", stop);
   }
 }
 
@@ -22713,6 +22810,10 @@ var ImageCache = class {
       (entry) => entry.isFile && entry.name === name
     );
     if (!file) throw new AppError("CACHE_MISSING", "\u7F13\u5B58\u56FE\u7247\u5DF2\u6E05\u7406\u3002");
+    return { file, bytes: await this.readFile(file) };
+  }
+  // Use the original UXP file handle even if the user selects a new cache folder.
+  async readFile(file) {
     if ((await file.getMetadata()).size > 100 * 1024 * 1024)
       throw new AppError("OUTPUT_SIZE", "\u56FE\u7247\u8D85\u8FC7 100 MB\u3002");
     const bytes = new Uint8Array(
@@ -22720,7 +22821,7 @@ var ImageCache = class {
     );
     if (bytes.length > 100 * 1024 * 1024)
       throw new AppError("OUTPUT_SIZE", "\u56FE\u7247\u8D85\u8FC7 100 MB\u3002");
-    return { file, bytes };
+    return bytes;
   }
   async clear(clearArtifacts) {
     const folder = await this.folder();
@@ -22975,6 +23076,7 @@ var CloudJobs = class {
     __publicField(this, "entries", /* @__PURE__ */ new Map());
     __publicField(this, "pending", []);
     __publicField(this, "running", /* @__PURE__ */ new Set());
+    __publicField(this, "completionOrder", 0);
     __publicField(this, "restored", false);
     if (!Number.isSafeInteger(concurrency) || concurrency < 1)
       throw new RangeError("Invalid cloud concurrency");
@@ -23007,11 +23109,18 @@ var CloudJobs = class {
       if (entry.finished() && entry.get()?.status === "failed") this.entries.delete(id2);
   }
   trimHistory(keep) {
-    const done = [...this.entries.entries()].filter(
-      ([, entry]) => entry.finished() && entry.get()?.status !== "failed"
+    let remaining = 32 * 1024 * 1024;
+    let slots = 2;
+    const newest = [...this.entries.values()].sort((a, b) => b.completedAtOrder - a.completedAtOrder);
+    for (const entry of newest) {
+      if (this.running.has(entry)) continue;
+      if (!entry.get()?.hasImage) continue;
+      remaining -= entry.retainBytes(slots-- > 0 ? remaining : 0);
+    }
+    const done = newest.filter(
+      (entry) => !this.running.has(entry) && entry.finished() && entry.get()?.status !== "failed"
     );
-    for (const [id2] of done.slice(0, Math.max(0, done.length - keep)))
-      this.entries.delete(id2);
+    for (const entry of done.slice(keep)) this.entries.delete(entry.get().id);
   }
   clearResult() {
     if (this.hasActive())
@@ -23025,6 +23134,8 @@ var CloudJobs = class {
     if (!this.entries.size && !this.restored && job) {
       this.restored = true;
       this.entries.set(job.id, entry);
+      entry.completedAtOrder = ++this.completionOrder;
+      this.trimHistory(20);
     }
     return this.get();
   }
@@ -23051,6 +23162,7 @@ var CloudJobs = class {
       this.running.add(entry);
       void entry.execute().finally(() => {
         this.running.delete(entry);
+        entry.completedAtOrder = ++this.completionOrder;
         this.trimHistory(20);
         this.drain();
       });
@@ -23067,6 +23179,7 @@ var CloudJobs = class {
   end(id2) {
     const entry = this.entry(id2);
     const result = entry.end(id2);
+    if (!this.running.has(entry)) entry.completedAtOrder = ++this.completionOrder;
     this.pending = this.pending.filter((item) => item !== entry);
     this.trimHistory(20);
     this.drain();
@@ -23085,13 +23198,14 @@ var CloudJobs = class {
       this.trimHistory(20);
     }
   }
-  async writeSelection(id2, requestId, sessionId2, naturalColor = false) {
+  async writeSelection(id2, requestId, sessionId2, naturalColor = false, signal) {
     try {
       return await this.entry(id2).writeSelection(
         id2,
         requestId,
         sessionId2,
-        naturalColor
+        naturalColor,
+        signal
       );
     } finally {
       this.trimHistory(20);
@@ -23105,14 +23219,18 @@ var CloudEntry = class {
     this.adapterFor = adapterFor;
     this.output = output;
     this.fetcher = fetcher;
+    __publicField(this, "completedAtOrder", 0);
     __publicField(this, "job", null);
     __publicField(this, "request");
     __publicField(this, "baseUrl", "");
     __publicField(this, "bytes");
+    __publicField(this, "checksum");
+    __publicField(this, "reading");
     __publicField(this, "mime", "");
     __publicField(this, "file");
     __publicField(this, "remote");
     __publicField(this, "runActive", false);
+    __publicField(this, "stopDownload");
     __publicField(this, "ending", false);
     __publicField(this, "writePromise");
     __publicField(this, "writeRequestId", "");
@@ -23120,6 +23238,13 @@ var CloudEntry = class {
     __publicField(this, "opening", false);
     __publicField(this, "source");
     __publicField(this, "sourceImage");
+  }
+  retainBytes(budget) {
+    if (this.bytes && this.bytes.length > budget) {
+      this.checksum = crc32(this.bytes);
+      this.bytes = void 0;
+    }
+    return this.bytes?.length ?? 0;
   }
   finished() {
     return !this.writePromise && !this.opening && !!this.job && ["completed", "failed", "cancelled"].includes(this.job.status);
@@ -23133,6 +23258,7 @@ var CloudEntry = class {
   }
   finishRun() {
     this.runActive = false;
+    if (!this.job?.hasImage) this.bytes = void 0;
     if (this.request) this.request.images = void 0;
     if (this.ending || this.job?.status === "failed") {
       this.source = void 0;
@@ -23331,6 +23457,7 @@ var CloudEntry = class {
         await new Promise((resolve) => setTimeout(resolve, 3e3));
         if (this.ended()) return;
         const adapter = await this.adapterFor(this.request.serviceId);
+        if (this.ended()) return;
         if (adapter.baseUrl !== this.baseUrl)
           throw new AppError(
             "API_CHANGED",
@@ -23380,12 +23507,21 @@ var CloudEntry = class {
                   "GRS_DOWNLOAD",
                   `\u56FE\u7247\u4E0B\u8F7D\u5931\u8D25\uFF08HTTP ${response.status}\uFF09\u3002`
                 );
+              if (this.ended()) throw new AppError("TASK_CANCELLED", "\u5DF2\u505C\u6B62\u4E0B\u8F7D\u3002");
+              if (Number(response.headers?.get("content-length")) > 100 * 1024 * 1024) {
+                controller?.abort();
+                throw new AppError("OUTPUT_SIZE", "\u56FE\u7247\u8D85\u8FC7 100 MB\u3002");
+              }
               const bytes = new Uint8Array(await response.arrayBuffer());
               if (bytes.length > 100 * 1024 * 1024)
                 throw new AppError("OUTPUT_SIZE", "\u56FE\u7247\u8D85\u8FC7 100 MB\u3002");
               return bytes;
             })(),
             new Promise((_, reject) => {
+              this.stopDownload = () => {
+                reject(new AppError("TASK_CANCELLED", "\u5DF2\u505C\u6B62\u4E0B\u8F7D\u3002"));
+                controller?.abort();
+              };
               timer = setTimeout(() => {
                 reject(
                   new AppError(
@@ -23399,6 +23535,7 @@ var CloudEntry = class {
           ]);
         } finally {
           clearTimeout(timer);
+          this.stopDownload = void 0;
         }
       }
       if (this.ended()) {
@@ -23456,24 +23593,41 @@ var CloudEntry = class {
       "\u6B63\u5728\u7ED3\u675F\u672C\u673A\u8DDF\u8E2A\uFF0C\u5DF2\u63D0\u4EA4\u7684\u4E91\u7AEF\u4EFB\u52A1\u53EF\u80FD\u7EE7\u7EED\u5904\u7406\u3002"
     );
     this.ending = true;
+    this.stopDownload?.();
     if (!this.runActive) this.finishRun();
     delete this.job.queuePosition;
     return this.get();
   }
-  preview(id2) {
-    if (!this.job || this.job.id !== id2 || !this.bytes || !this.file)
-      throw new AppError("GRS_IMAGE", "\u5F53\u524D\u6CA1\u6709\u53EF\u9884\u89C8\u7ED3\u679C\u3002");
+  async preview(id2) {
+    const { bytes, mime } = await this.image(id2);
     return {
-      dataUrl: "data:" + this.mime + ";base64," + encodeBase64(this.bytes)
+      dataUrl: "data:" + mime + ";base64," + encodeBase64(bytes)
     };
   }
-  image(id2) {
-    if (!this.job?.hasImage || this.job.id !== id2 || !this.bytes)
-      throw new AppError("CLOUD_IMAGE", "\u5F53\u524D\u6CA1\u6709\u53EF\u4FDD\u5B58\u7684\u7ED3\u679C\u3002");
-    return { bytes: this.bytes, mime: this.mime };
+  async reload(file) {
+    let bytes;
+    try {
+      bytes = await this.cache.readFile(file);
+    } catch {
+      throw new AppError("CACHE_MISSING", "\u65E0\u6CD5\u8BFB\u53D6\u539F\u7F13\u5B58\u56FE\u7247\uFF0C\u8BF7\u68C0\u67E5\u6587\u4EF6\u662F\u5426\u5DF2\u79FB\u52A8\u6216\u5220\u9664\u3002");
+    }
+    if (file !== this.file || !this.job?.hasImage)
+      throw new AppError("CACHE_MISSING", "\u7F13\u5B58\u56FE\u7247\u5DF2\u6E05\u7406\u3002");
+    if (crc32(bytes) !== this.checksum)
+      throw new AppError("CACHE_CHANGED", "\u7F13\u5B58\u56FE\u7247\u5DF2\u66F4\u6539\uFF0C\u65E0\u6CD5\u4F7F\u7528\u539F\u4EFB\u52A1\u7ED3\u679C\u3002");
+    return bytes;
   }
-  async writeSelection(id2, requestId, sessionId2, naturalColor = false) {
-    if (!this.job || this.job.id !== id2 || !this.job.hasImage || !this.bytes || !this.file)
+  async image(id2) {
+    if (!this.job?.hasImage || this.job.id !== id2 || !this.file)
+      throw new AppError("CLOUD_IMAGE", "\u5F53\u524D\u6CA1\u6709\u53EF\u4FDD\u5B58\u7684\u7ED3\u679C\u3002");
+    if (this.bytes) return { bytes: this.bytes, mime: this.mime };
+    this.reading ?? (this.reading = this.reload(this.file).finally(() => {
+      this.reading = void 0;
+    }));
+    return { bytes: await this.reading, mime: this.mime };
+  }
+  async writeSelection(id2, requestId, sessionId2, naturalColor = false, signal) {
+    if (!this.job || this.job.id !== id2 || !this.job.hasImage || !this.file)
       throw new AppError(
         "CLOUD_IMAGE",
         "\u751F\u6210\u7ED3\u679C\u5DF2\u6E05\u7406\u6216\u4E0D\u518D\u53EF\u7528\uFF0C\u8BF7\u91CD\u65B0\u751F\u6210\u56FE\u7247\u3002"
@@ -23489,10 +23643,11 @@ var CloudEntry = class {
     this.writeRequestId = requestId;
     this.writeReceipt = void 0;
     this.job.writing = true;
-    this.writePromise = withPhotoshop(
-      this.photoshop,
-      () => this.output ? this.output.write(
-        this.bytes,
+    this.writePromise = withPhotoshop(this.photoshop, async () => {
+      const { bytes } = await this.image(id2);
+      if (signal?.aborted) throw new AppError("CHAT_STOPPED", "\u5DF2\u505C\u6B62\u56DE\u590D\u3002");
+      return this.output ? this.output.write(
+        bytes,
         this.mime,
         this.source ?? null,
         naturalColor
@@ -23500,12 +23655,12 @@ var CloudEntry = class {
         this.photoshop,
         sessionId2,
         this.cache,
-        this.bytes,
+        bytes,
         this.mime,
         naturalColor,
         this.source
-      )
-    );
+      );
+    });
     try {
       const receipt = await this.writePromise;
       this.writeReceipt = receipt;
@@ -24828,7 +24983,7 @@ var sdppp = new SdpppPhotoshop(
     ...await colorWriteOptions(),
     onNaturalColor: (result) => jobs.recordNaturalColor(result)
   }),
-  () => jobs.canWriteSdppp()
+  () => jobs.sdpppOwner()
 );
 var sessionId = createUuid();
 var scannedPackages = /* @__PURE__ */ new Set();
@@ -25046,7 +25201,7 @@ var agent = new AgentRunner({
       const { request: request2, preset, screenLayer } = await glowRequest(state, client, glowArgs);
       checkAgentStop(signal);
       currentEngine = "local";
-      const { id: id3 } = await jobs.enqueue({ ...request2, expectedDocumentId: documentId });
+      const { id: id3 } = jobs.start({ ...request2, expectedDocumentId: documentId });
       const result2 = await awaitAgentJob(id3, () => jobs.list(), () => jobs.cancel(id3), signal);
       return {
         id: id3,
@@ -25106,7 +25261,7 @@ var agent = new AgentRunner({
       const request2 = await localRequest(state, client, args, resolveSecondaryImage);
       checkAgentStop(signal);
       currentEngine = "local";
-      const { id: id3 } = await jobs.enqueue({ ...request2, expectedDocumentId: documentId });
+      const { id: id3 } = jobs.start({ ...request2, expectedDocumentId: documentId });
       const result2 = await awaitAgentJob(id3, () => jobs.list(), () => jobs.cancel(id3), signal);
       return { id: id3, layerId: result2.layerId, layerIds: result2.layerIds, message: result2.message };
     }
@@ -25142,7 +25297,8 @@ var agent = new AgentRunner({
     checkAgentStop(signal);
     if (!args.autoWrite) return { id: id2, message: result.message };
     const writeOpts = args.naturalColor === false ? { naturalColor: false } : await colorWriteOptions();
-    const receipt = await cloudJobs.writeSelection(id2, createUuid(), sessionId, writeOpts);
+    checkAgentStop(signal);
+    const receipt = await cloudJobs.writeSelection(id2, createUuid(), sessionId, writeOpts, signal);
     return { id: id2, layerId: receipt.layerId, documentId: receipt.documentId };
   },
   async web(name, args, signal) {
@@ -25227,6 +25383,7 @@ var allowed = /* @__PURE__ */ new Set([
   "glow.fullscreen",
   "tasks.list",
   "tasks.cancel",
+  "tasks.detach",
   "tasks.retry",
   "tasks.clear",
   "job.start",
@@ -25450,6 +25607,7 @@ async function chatMessages(messages) {
 function tasksActive() {
   return jobs.hasActive() || cloudJobs.hasActive() || cloudSubmissions.size > 0;
 }
+var snapshotTasks = taskSnapshots(sessionId);
 function taskList() {
   return { local: jobs.list(), cloud: cloudJobs.list() };
 }
@@ -25841,7 +25999,7 @@ async function dispatch(op, payload, progress, signal) {
       }
     }
     case "tasks.list":
-      return taskList();
+      return snapshotTasks(taskList(), payload?.revision);
     case "tasks.clear":
       jobs.clearFailed();
       cloudJobs.clearFailed();
@@ -25859,6 +26017,9 @@ async function dispatch(op, payload, progress, signal) {
         return jobs.hasActive() ? local : cloud;
       return currentEngine === "cloud" ? cloud ?? local : local ?? cloud;
     }
+    case "tasks.detach":
+      if (payload?.kind !== "local") throw new AppError("TASK_INPUT", "\u4EC5\u652F\u6301\u7ED3\u675F\u672C\u5730\u4EFB\u52A1\u8DDF\u8E2A\u3002");
+      return jobs.detach(payload.id);
     case "job.retry":
     case "job.interrupt":
     case "tasks.cancel":
@@ -25934,7 +26095,7 @@ async function dispatch(op, payload, progress, signal) {
       return cloudJobs.open(payload?.id);
     case "cloud.save":
       if (platform.saveImage) {
-        const { bytes, mime } = cloudJobs.image(payload?.id);
+        const { bytes, mime } = await cloudJobs.image(payload?.id);
         return platform.saveImage(bytes, mime);
       }
       throw new AppError("OPERATION_INVALID", "\u8BF7\u5728 Photoshop \u4E2D\u6253\u5F00\u5E76\u4FDD\u5B58\u56FE\u7247\u3002");

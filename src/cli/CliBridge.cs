@@ -244,7 +244,8 @@ internal static class CliBridge
             return CliInstaller.Execute(request.engine, request.action, request.proxy, Check);
         }
         if (config == null || !config.enabled) return new { code = "CLI_DISABLED", error = "本地 CLI 已关闭。" };
-        Timeout = Math.Min(600000, Math.Max(1000, request.timeout));
+        // Match CLI_WORK_TIMEOUT. Ordinary chat and discovery retain the 10 minute cap.
+        Timeout = Math.Min(request.action == "work" ? 55 * 60 * 1000 : 600000, Math.Max(1000, request.timeout));
         if (String.IsNullOrEmpty(request.engine))
             return new { engines = Engines.Select(id => new { engine = id, path = Locate(config, id) }).ToArray() };
         FixedProxy.RequireReachable(request.proxy);

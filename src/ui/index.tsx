@@ -86,6 +86,7 @@ import "./connection-settings.css";
 import "./cloud-panel.css";
 import { ThemeSwitcher } from "./themes";
 import { inTaskQueue, TaskProgress } from "./task-progress";
+import { taskPollDelay, type TaskSnapshot } from "../core/task-snapshots";
 import { armCompletionSound, playCompletionSound } from "./completion-sound";
 const statusLabels: Record<ConnectionStatus, string> = {
   disconnected: "未连接",
@@ -115,11 +116,14 @@ function App() {
   const [selectedCloud, setSelectedCloud] = useState("");
   const [writingCloud, setWritingCloud] = useState<string[]>([]);
   const taskRevision = useRef(0);
+  const knownTasks = useRef<string>();
+  const pollDelay = taskPollDelay(tasks);
   const job = tasks.local.find((item) =>
     !["completed", "cancelled", "failed", "write-pending"].includes(item.status)
   ) ?? tasks.local[tasks.local.length - 1] ?? null;
   function setJob(next: BasicJob) {
     taskRevision.current++;
+    knownTasks.current = undefined;
     setTasks((previous) => {
       const key = next.engine ?? "local";
       const items = previous[key];
@@ -134,13 +138,15 @@ function App() {
   async function refreshTasks() {
     const revision = ++taskRevision.current;
     try {
-      const result = await requestHost<TaskList | null>("tasks.list");
+      const result = await requestHost<TaskSnapshot | null>("tasks.list", { revision: knownTasks.current });
       if (revision === taskRevision.current) {
+        setJobError("");
+        if (result && "unchanged" in result) return;
+        knownTasks.current = result?.revision;
         setTasks({
           local: Array.isArray(result?.local) ? result.local : [],
           cloud: Array.isArray(result?.cloud) ? result.cloud : [],
         });
-        setJobError("");
       }
     } catch (error) {
       if (revision === taskRevision.current) setJobError(readableError(error));
@@ -188,7 +194,7 @@ function App() {
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
       await refreshTasks();
-      if (alive) timer = setTimeout(poll, 1000);
+      if (alive) timer = setTimeout(poll, pollDelay);
     }
     void poll();
     return () => {
@@ -196,7 +202,7 @@ function App() {
       taskRevision.current++;
       clearTimeout(timer);
     };
-  }, []);
+  }, [pollDelay]);
   const [connection, setConnection] =
     useState<ConnectionStatus>("disconnected");
   const [connectionMessage, setConnectionMessage] = useState("");

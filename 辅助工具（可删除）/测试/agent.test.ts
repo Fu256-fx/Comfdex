@@ -990,6 +990,29 @@ test("abort after snapshot prevents mutation and cancels waiting jobs", async ()
     () => actions.push("cancel"),controller.signal),{code:"CHAT_STOPPED"});
   assert.equal(actions.pop(),"cancel");
 });
+test("Work stop cancels the exact running job synchronously between polls and handles rejection once", async () => {
+  const controller = new AbortController();
+  const calls: string[] = [];
+  const wait = awaitAgentJob("1", () => [{ id:"1", toolId:"upscale", status:"running", message:"" }],
+    async () => { calls.push("stop"); throw new Error("offline"); }, controller.signal);
+  controller.abort();
+  const immediate = calls.length;
+  await assert.rejects(wait, {code:"CHAT_STOPPED"});
+  assert.equal(immediate, 1);
+  assert.deepEqual(calls, ["stop"]);
+});
+
+test("Work stop does not interrupt a Photoshop write or report success after abort", async () => {
+  const controller = new AbortController();
+  let writing = true, calls = 0;
+  const wait = awaitAgentJob("1", () => [{ id:"1", toolId:"upscale", status:writing ? "writing" : "completed", message:"" }],
+    () => { calls++; }, controller.signal);
+  controller.abort();
+  writing = false;
+  await assert.rejects(wait, {code:"CHAT_STOPPED"});
+  assert.equal(calls, 0);
+});
+
 test("saved API presets bind prompt, PS input and output without editing saved graph", async () => {
   const state = defaultState();
   state.presets = [{id:"p",name:"retouch",schemaVersion:1,bindings:[],outputs:["3"],createdAt:"now",

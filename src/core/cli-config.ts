@@ -9,6 +9,10 @@ export const CLI_EFFORTS: Record<CliEffort, string> = {
   default: "默认", low: "低", medium: "中", high: "高", xhigh: "超高", max: "最高",
 };
 export const CLI_TIMEOUT = 600000;
+// ComfyUI can legitimately poll for 45 minutes. Leave time for taking the
+// snapshot and writing layers, then let the CLI finish before the 1h UI limit.
+export const CLI_WORK_TIMEOUT = 55 * 60 * 1000;
+const MCP_TOOL_TIMEOUT_SECONDS = 50 * 60;
 // Windows PowerShell 5 otherwise decodes redirected stdin using the OEM code page.
 export const CLI_POWERSHELL = `
 $ErrorActionPreference = 'Stop'
@@ -175,7 +179,7 @@ export function cliInvocation(request: CliRequest, paths: string[], output: stri
     if (engine === "codex") {
       const at = args.indexOf("mcp_servers={}");
       if (at < 0) throw new AppError("CLI_MCP","无法配置 Codex 工具。");
-      args[at] = "mcp_servers={comfdex={command='" + folder + "ComfdexCliBridge.exe',args=['--mcp'],required=true,default_tools_approval_mode='approve',tool_timeout_sec=600}}";
+      args[at] = "mcp_servers={comfdex={command='" + folder + "ComfdexCliBridge.exe',args=['--mcp'],required=true,default_tools_approval_mode='approve',tool_timeout_sec=" + MCP_TOOL_TIMEOUT_SECONDS + "}}";
     } else {
       args.push("--mcp-config",folder+"mcp.json","--allowedTools","mcp__comfdex");
     }

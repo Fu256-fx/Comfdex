@@ -629,6 +629,35 @@ test("SDPPP LoadImageMask capture preserves feathered selection for the saved al
   assert.equal(result.image, "mask.png");
 });
 
+test("SDPPP queued writes never inherit a later job or a newly active document", async () => {
+  const makeDoc = (id: number) => {
+    const layer = {id:1,name:"text",textItem:{contents:"original"}};
+    return { id, title:"doc"+id, width:2, height:1, layers:[layer], activeLayers:[layer] };
+  };
+  const a = makeDoc(1), b = makeDoc(2);
+  const app = {documents:[a,b],activeDocument:a};
+  let owner = "first", replaceWhileSuspending = false;
+  const commits: boolean[] = [];
+  const host = new SdpppPhotoshop({
+    app, core: {executeAsModal: async (fn:any) => fn({hostControl:{
+      suspendHistory: async () => { if (replaceWhileSuspending) owner = "new"; return 1; },
+      resumeHistory: async (_id:number,commit:boolean) => commits.push(commit),
+    }})},
+  }, undefined, () => owner);
+  const send = () => host.call("sendText", {document_identify:"### Active Document ###",layer_identify:"### Selected Layer ###",text:"late"});
+  const late = send();
+  owner = "second";
+  await assert.rejects(late, /任务已取消/);
+  const switched = send();
+  app.activeDocument = b;
+  await assert.rejects(switched, /文档/);
+  replaceWhileSuspending = true;
+  await assert.rejects(send(), /任务已取消/);
+  assert.deepEqual(commits,[false]);
+  assert.equal(a.layers[0].textItem.contents,"original");
+  assert.equal(b.layers[0].textItem.contents,"original");
+});
+
 test("SDPPP native send writes unmodified pixels and commits or rolls back one history transaction", async () => {
   const image = new Uint8Array([10, 20, 30, 255, 80, 90, 100, 64]);
   const commits: boolean[] = [];

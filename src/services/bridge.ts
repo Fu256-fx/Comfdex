@@ -85,6 +85,7 @@ export type HostOperation =
   | "glow.fullscreen.finish"
   | "tasks.list"
   | "tasks.cancel"
+  | "tasks.detach"
   | "tasks.retry"
   | "tasks.clear"
   | "job.start"

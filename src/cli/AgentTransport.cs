@@ -77,7 +77,7 @@ internal static class AgentTransport
                     File.Move(path+".tmp",path+".json");
                     var elapsed = Stopwatch.StartNew();
                     while (!Ready(path+".ready")) {
-                        if (!File.Exists(active) || File.Exists(cancel) || elapsed.ElapsedMilliseconds>600000) return 1;
+                        if (!File.Exists(active) || File.Exists(cancel) || elapsed.Elapsed >= TimeSpan.FromMinutes(50)) return 1;
                         Thread.Sleep(35);
                     }
                     result = Json.DeserializeObject(ReadAll(path+".result"));

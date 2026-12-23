@@ -28,16 +28,26 @@ const focus = (name) => `for (var i = 0; i < app.documents.length; i++) {
 try {
   const bundle = path.join(stage, "bridge.cjs");
   const built = await build({
-    entryPoints: [path.resolve(here, "../src/desktop/photoshop.ts")],
+    stdin: {
+      resolveDir: here,
+      contents: [
+        'export { DesktopPhotoshop } from "../src/desktop/photoshop";',
+        'export { CloudJobs } from "../src/host/cloud-jobs";',
+        'export { encodePng } from "../src/core/image-input";',
+      ].join("\n"),
+    },
     outfile: bundle, bundle: true, target: "node22", format: "cjs", platform: "node",
     nodePaths: [path.join(here, "node_modules")],
     write: false,
   });
   await writeFile(bundle, built.outputFiles[0].contents);
-  const { DesktopPhotoshop } = createRequire(import.meta.url)(bundle);
-  const photoshop = new DesktopPhotoshop(native);
+  const { DesktopPhotoshop, CloudJobs, encodePng } = createRequire(import.meta.url)(bundle);
+  const photoshop = new DesktopPhotoshop(native, async () => stage);
   const previous = await photoshop.inspect("test");
   assert.equal(previous.connected, true, "Open Photoshop before testing this bridge.");
+  if (process.env.COMFDEX_BACKGROUND_PS_TEST === "1" && previous.document)
+    throw Error("Skipped background Photoshop test while another document is open.");
+  fixtureCreated = true;
   await run(`
     var doc = app.documents.add(UnitValue(140,"px"), UnitValue(100,"px"), 72, ${JSON.stringify(title)},
       NewDocumentMode.RGB, DocumentFill.TRANSPARENT);
@@ -53,7 +63,6 @@ try {
     doc.selection.select([[12,12],[120,12],[60,80]]);
     doc.selection.feather(4);
   `);
-  fixtureCreated = true;
   const initial = await photoshop.inspect("test");
   assert.equal(initial.document.name, title);
   const capture = await photoshop.capture("test", { kind: "selection", range: "auto", mask: "selection" }, true, true);
@@ -125,6 +134,50 @@ try {
     if (!count) throw new Error("Photoshop dropped the computed color curve points.");
   `);
   console.log("Photoshop native bridge passed 16-bit capture, feathered mask, original-document target and both color modes.");
+  const countPath = path.join(stage, "layer-count.txt");
+  async function countLayers() {
+    await run(`
+      if (app.activeDocument.name !== ${JSON.stringify(title)}) throw Error("Test document changed");
+      var countFile = new File(${JSON.stringify(countPath)});
+      countFile.open("w");
+      countFile.write(String(app.activeDocument.layers.length));
+      countFile.close();
+    `);
+    const count = Number(await readFile(countPath, "utf8"));
+    assert.ok(Number.isSafeInteger(count) && count > 0);
+    return count;
+  }
+  const before = await countLayers();
+  const png = encodePng(corrected, width, height, 4);
+  const dataUrl = "data:image/png;base64," + Buffer.from(png).toString("base64");
+  let reads = 0;
+  const pool = new CloudJobs(photoshop, {
+    async write(bytes, name) {
+      const nativePath = path.join(stage, name);
+      await writeFile(nativePath, bytes);
+      return { nativePath };
+    },
+    async readFile(file) {
+      reads++;
+      return new Uint8Array(await readFile(file.nativePath));
+    },
+  }, async () => ({
+    baseUrl: "https://test.invalid",
+    startImage: async ({requestId}) => ({id: requestId, status: "succeeded", results: [{dataUrl}]}),
+  }), photoshop.cloudOutput("test"), 1);
+  const [old] = ["first", "second", "third"].map(requestId => pool.start({
+    requestId, serviceId: "fixture", modelId: "test", prompt: "", aspectRatio: "1:1", imageSize: "1K",
+  }, { document: capture.document, bounds: capture.region, mask: capture.mask }));
+  for (let i = 0; i < 200 && pool.hasActive(); i++) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.deepEqual(pool.list().map(job => job.status), ["completed", "completed", "completed"]);
+  const paste = () => pool.writeSelection(old.id, "return-" + old.id, "test");
+  const [a, b] = await Promise.all([paste(), paste()]);
+  assert.equal(a.documentId, capture.document.id);
+  assert.equal(a.layerId, b.layerId);
+  assert.equal((await paste()).layerId, a.layerId);
+  assert.equal(reads, 1);
+  assert.equal(await countLayers(), before + 1);
+  console.log("Evicted cloud result passed disk reload and repeated Photoshop paste with exactly one new layer.");
 } finally {
   try {
     if (fixtureCreated) await run(`for (var i = app.documents.length - 1; i >= 0; i--) {

@@ -1,5 +1,7 @@
 import { AppError, readableError } from "../core/errors";
 import { createUuid } from "../core/id";
+import { crc32 } from "../core/image-input";
+import type { ChatStopSignal } from "../core/prompt-chat";
 import type { BasicJob, CloudJob, ReferenceImage } from "../types";
 import type { CloudSource } from "../core/cloud-source";
 import type { ApiDiscoveryAdapter } from "../services/api-center";
@@ -39,6 +41,7 @@ export class CloudJobs {
   private entries = new Map<string, CloudEntry>();
   private pending: CloudEntry[] = [];
   private running = new Set<CloudEntry>();
+  private completionOrder = 0;
   private restored = false;
 
   constructor(
@@ -88,11 +91,19 @@ export class CloudJobs {
       if (entry.finished() && entry.get()?.status === "failed") this.entries.delete(id);
   }
   private trimHistory(keep: number) {
-    const done = [...this.entries.entries()].filter(([, entry]) =>
-      entry.finished() && entry.get()?.status !== "failed",
+    // Keep history metadata separate from the in-memory original image budget.
+    let remaining = 32 * 1024 * 1024;
+    let slots = 2;
+    const newest = [...this.entries.values()].sort((a, b) => b.completedAtOrder - a.completedAtOrder);
+    for (const entry of newest) {
+      if (this.running.has(entry)) continue;
+      if (!entry.get()?.hasImage) continue;
+      remaining -= entry.retainBytes(slots-- > 0 ? remaining : 0);
+    }
+    const done = newest.filter(entry =>
+      !this.running.has(entry) && entry.finished() && entry.get()?.status !== "failed",
     );
-    for (const [id] of done.slice(0, Math.max(0, done.length - keep)))
-      this.entries.delete(id);
+    for (const entry of done.slice(keep)) this.entries.delete(entry.get()!.id);
   }
   clearResult() {
     if (this.hasActive())
@@ -106,6 +117,8 @@ export class CloudJobs {
     if (!this.entries.size && !this.restored && job) {
       this.restored = true;
       this.entries.set(job.id, entry);
+      entry.completedAtOrder = ++this.completionOrder;
+      this.trimHistory(20);
     }
     return this.get();
   }
@@ -136,6 +149,7 @@ export class CloudJobs {
       this.running.add(entry);
       void entry.execute().finally(() => {
         this.running.delete(entry);
+        entry.completedAtOrder = ++this.completionOrder;
         this.trimHistory(20);
         this.drain();
       });
@@ -152,6 +166,7 @@ export class CloudJobs {
   end(id: string) {
     const entry = this.entry(id);
     const result = entry.end(id);
+    if (!this.running.has(entry)) entry.completedAtOrder = ++this.completionOrder;
     this.pending = this.pending.filter((item) => item !== entry);
     this.trimHistory(20);
     this.drain();
@@ -175,6 +190,7 @@ export class CloudJobs {
     requestId: string,
     sessionId: string,
     naturalColor: boolean | ResultWriteOptions = false,
+    signal?: ChatStopSignal,
   ) {
     try {
       return await this.entry(id).writeSelection(
@@ -182,6 +198,7 @@ export class CloudJobs {
         requestId,
         sessionId,
         naturalColor,
+        signal,
       );
     } finally {
       this.trimHistory(20);
@@ -190,14 +207,25 @@ export class CloudJobs {
 }
 
 class CloudEntry {
+  completedAtOrder = 0;
   private job: CloudJob | null = null;
   private request?: CloudRequest;
   private baseUrl = "";
   private bytes?: Uint8Array;
+  private checksum?: number;
+  private reading?: Promise<Uint8Array>;
+  retainBytes(budget: number) {
+    if (this.bytes && this.bytes.length > budget) {
+      this.checksum = crc32(this.bytes);
+      this.bytes = undefined;
+    }
+    return this.bytes?.length ?? 0;
+  }
   private mime = "";
   private file: any;
   private remote?: GrsTask;
   private runActive = false;
+  private stopDownload?: () => void;
   private ending = false;
   private writePromise?: Promise<CloudWriteReceipt>;
   private writeRequestId = "";
@@ -229,6 +257,7 @@ class CloudEntry {
   }
   private finishRun() {
     this.runActive = false;
+    if (!this.job?.hasImage) this.bytes = undefined;
     if (this.request) this.request.images = undefined;
     if (this.ending || this.job?.status === "failed") {
       this.source = undefined;
@@ -457,6 +486,7 @@ class CloudEntry {
         await new Promise((resolve) => setTimeout(resolve, 3000));
         if (this.ended()) return;
         const adapter = await this.adapterFor(this.request!.serviceId);
+        if (this.ended()) return;
         if (adapter.baseUrl !== this.baseUrl)
           throw new AppError(
             "API_CHANGED",
@@ -512,12 +542,23 @@ class CloudEntry {
                   "GRS_DOWNLOAD",
                   `图片下载失败（HTTP ${response.status}）。`,
                 );
+              if (this.ended()) throw new AppError("TASK_CANCELLED", "已停止下载。");
+              if (Number(response.headers?.get("content-length")) > 100 * 1024 * 1024) {
+                controller?.abort();
+                throw new AppError("OUTPUT_SIZE", "图片超过 100 MB。");
+              }
               const bytes = new Uint8Array(await response.arrayBuffer());
               if (bytes.length > 100 * 1024 * 1024)
                 throw new AppError("OUTPUT_SIZE", "图片超过 100 MB。");
               return bytes;
             })(),
             new Promise<never>((_, reject) => {
+              // Some UXP fetch implementations ignore AbortSignal. Stop waiting
+              // as well, so a late response can never revive the cancelled job.
+              this.stopDownload = () => {
+                reject(new AppError("TASK_CANCELLED", "已停止下载。"));
+                controller?.abort();
+              };
               timer = setTimeout(() => {
                 reject(
                   new AppError(
@@ -531,6 +572,7 @@ class CloudEntry {
           ]);
         } finally {
           clearTimeout(timer!);
+          this.stopDownload = undefined;
         }
       }
       if (this.ended()) {
@@ -611,33 +653,48 @@ class CloudEntry {
       "正在结束本机跟踪，已提交的云端任务可能继续处理。",
     );
     this.ending = true;
+    this.stopDownload?.();
     if (!this.runActive) this.finishRun();
     delete this.job.queuePosition;
     return this.get();
   }
-  preview(id: string) {
-    if (!this.job || this.job.id !== id || !this.bytes || !this.file)
-      throw new AppError("GRS_IMAGE", "当前没有可预览结果。");
+  async preview(id: string) {
+    const { bytes, mime } = await this.image(id);
     return {
-      dataUrl: "data:" + this.mime + ";base64," + encodeBase64(this.bytes),
+      dataUrl: "data:" + mime + ";base64," + encodeBase64(bytes),
     };
   }
-  image(id: string) {
-    if (!this.job?.hasImage || this.job.id !== id || !this.bytes)
+  private async reload(file: any) {
+    let bytes: Uint8Array;
+    try {
+      bytes = await this.cache.readFile(file);
+    } catch {
+      throw new AppError("CACHE_MISSING", "无法读取原缓存图片，请检查文件是否已移动或删除。");
+    }
+    if (file !== this.file || !this.job?.hasImage)
+      throw new AppError("CACHE_MISSING", "缓存图片已清理。");
+    if (crc32(bytes) !== this.checksum)
+      throw new AppError("CACHE_CHANGED", "缓存图片已更改，无法使用原任务结果。");
+    return bytes;
+  }
+  async image(id: string) {
+    if (!this.job?.hasImage || this.job.id !== id || !this.file)
       throw new AppError("CLOUD_IMAGE", "当前没有可保存的结果。");
-    return { bytes: this.bytes, mime: this.mime };
+    if (this.bytes) return { bytes: this.bytes, mime: this.mime };
+    this.reading ??= this.reload(this.file).finally(() => { this.reading = undefined; });
+    return { bytes: await this.reading, mime: this.mime };
   }
   async writeSelection(
     id: string,
     requestId: string,
     sessionId: string,
     naturalColor: boolean | ResultWriteOptions = false,
+    signal?: ChatStopSignal,
   ): Promise<CloudWriteReceipt> {
     if (
       !this.job ||
       this.job.id !== id ||
       !this.job.hasImage ||
-      !this.bytes ||
       !this.file
     )
       throw new AppError(
@@ -658,10 +715,12 @@ class CloudEntry {
     this.writeRequestId = requestId;
     this.writeReceipt = undefined;
     this.job.writing = true;
-    this.writePromise = withPhotoshop(this.photoshop, () =>
-      this.output
+    this.writePromise = withPhotoshop(this.photoshop, async () => {
+      const { bytes } = await this.image(id);
+      if (signal?.aborted) throw new AppError("CHAT_STOPPED", "已停止回复。");
+      return this.output
         ? this.output.write(
-            this.bytes!,
+            bytes,
             this.mime,
             this.source ?? null,
             naturalColor,
@@ -670,12 +729,12 @@ class CloudEntry {
             this.photoshop,
             sessionId,
             this.cache,
-            this.bytes!,
+            bytes,
             this.mime,
             naturalColor,
             this.source,
-          ),
-    );
+          );
+    });
     try {
       const receipt = await this.writePromise;
       this.writeReceipt = receipt;

@@ -191,9 +191,10 @@ export function TaskProgress({
                             : "仅停止此任务"
                         }
                         onClick={() =>
-                          void control(id, () =>
-                            requestHost("tasks.cancel", { kind, id }, 60000),
-                          )
+                          void control(id, async () => {
+                            const result = await requestHost<BasicJob>("tasks.cancel", { kind, id }, 60000);
+                            if (!image && result?.message) notify(result.message);
+                          })
                         }
                       >
                         {item.cancelFailed
@@ -238,6 +239,21 @@ export function TaskProgress({
                       </>
                     )}
                   </div>
+                  {!image && item.canDetach && (
+                    <div className="queue-detail">
+                      <span>后端可能继续运行。结束跟踪后不再回写此任务。</span>
+                      <button
+                        className="text-button"
+                        disabled={locked}
+                        onClick={() => void control(id, async () => {
+                          const result = await requestHost<BasicJob>("tasks.detach", { kind, id });
+                          notify(result.message);
+                        })}
+                      >
+                        结束跟踪并释放队列
+                      </button>
+                    </div>
+                  )}
                 </article>
               );
             })}

@@ -1,22 +1,26 @@
+const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const codes = Uint8Array.from(alphabet, char => char.charCodeAt(0));
+const paddingCode = "=".charCodeAt(0);
+
 export function encodeBase64(bytes: Uint8Array): string {
-  const alphabet =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  // UXP has no Node Buffer. Convert bounded chunks to strings so multi-MB
+  // images don't retain millions of tiny concatenated strings until join().
   const chunks: string[] = [];
-  let chunk = "";
+  const chunk = new Uint8Array(Math.min(8192, Math.ceil(bytes.length / 3) * 4));
+  let offset = 0;
   for (let i = 0; i < bytes.length; i += 3) {
     const v =
       (bytes[i] << 16) | ((bytes[i + 1] ?? 0) << 8) | (bytes[i + 2] ?? 0);
-    chunk +=
-      alphabet[(v >>> 18) & 63] +
-      alphabet[(v >>> 12) & 63] +
-      (i + 1 < bytes.length ? alphabet[(v >>> 6) & 63] : "=") +
-      (i + 2 < bytes.length ? alphabet[v & 63] : "=");
-    if (chunk.length >= 8192) {
-      chunks.push(chunk);
-      chunk = "";
+    chunk[offset++] = codes[v >>> 18];
+    chunk[offset++] = codes[(v >>> 12) & 63];
+    chunk[offset++] = i + 1 < bytes.length ? codes[(v >>> 6) & 63] : paddingCode;
+    chunk[offset++] = i + 2 < bytes.length ? codes[v & 63] : paddingCode;
+    if (offset === chunk.length) {
+      chunks.push(Reflect.apply(String.fromCharCode, null, chunk));
+      offset = 0;
     }
   }
-  chunks.push(chunk);
+  if (offset) chunks.push(Reflect.apply(String.fromCharCode, null, chunk.subarray(0, offset)));
   return chunks.join("");
 }
 
@@ -37,8 +41,6 @@ export function decodeBase64(
   const length = Math.floor((value.length * 3) / 4) - padding;
   if (!length || length > maxBytes)
     throw new Error("图片数据为空或超过大小限制。");
-  const alphabet =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   const lookup = new Int16Array(128).fill(-1);
   for (let i = 0; i < alphabet.length; i++) lookup[alphabet.charCodeAt(i)] = i;
   const output = new Uint8Array(length);

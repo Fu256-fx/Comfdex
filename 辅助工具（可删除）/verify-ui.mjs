@@ -403,6 +403,11 @@ try {
               : { status: "completed", progress: 100, message: "已回写测试图层" }),
           };
         }
+        if (op === "tasks.detach") {
+          if (payload.kind === "local" && payload.id === "stalled-job") {
+            window.simulatedJob = { ...window.simulatedJob, status: "cancelled", message: "已结束本地跟踪" };
+          }
+        }
         if (op === "tasks.clear") window.failedLogs = false;
         const taskSnapshot = {
           local: window.simulatedJob && window.simulatedJob.toolId !== "cloud" ? [window.simulatedJob] : [],
@@ -425,6 +430,7 @@ try {
           "chat.load": chat,
           "tasks.list": taskSnapshot,
           "tasks.cancel": window.simulatedJob,
+          "tasks.detach": window.simulatedJob,
           "tasks.retry": window.simulatedJob,
           "tasks.clear": taskSnapshot,
           "job.get": window.simulatedJob,
@@ -519,6 +525,14 @@ try {
   await emptyQueue.waitFor();
   assert.equal(await native.locator(".queue-caption").count(), 0);
   checks.push("Task interruption and retry writeback remain actionable with the narrow-panel footer");
+  await native.evaluate(() => {
+    window.simulatedJob = { id: "stalled-job", engine: "local", status: "cancelling", cancelFailed: true, canDetach: true, message: "后端打断未确认" };
+  });
+  await native.getByText(/后端可能继续运行/).waitFor();
+  await native.getByRole("button", { name: "重试打断", exact: true }).waitFor();
+  await native.getByRole("button", { name: "结束跟踪并释放队列", exact: true }).click();
+  await emptyQueue.waitFor();
+  checks.push("Failed interruption offers explicit local release alongside retry with a backend warning");
   await native.close();
 
   const chatPage = await context.newPage();
